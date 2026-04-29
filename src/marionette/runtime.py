@@ -8,6 +8,7 @@ from marionette.results import RunResult
 from marionette.sandbox import Sandbox
 from marionette.artifacts import ArtifactStore
 from marionette.dependencies import DependencyManager
+from marionette.storage import Storage
 from marionette.tools import ToolProvider, ToolRegistry, ToolMiddleware
 from marionette.workflows import WorkflowLibrary
 
@@ -23,13 +24,15 @@ class CodeRuntime:
         artifacts: ArtifactStore | None = None,
         workflows: WorkflowLibrary | None = None,
         deps: DependencyManager | None = None,
+        storage: Storage | None = None,
     ) -> None:
         self.executor = executor
         self.sandbox = sandbox or Sandbox.locked()
         self.tool_registry = ToolRegistry(tools, middleware)
-        self.artifacts = artifacts
-        self.workflows = workflows
-        self.deps = deps
+        self.storage = storage
+        self.artifacts = artifacts if artifacts is not None else storage.artifact_store() if storage is not None else None
+        self.workflows = workflows if workflows is not None else storage.workflow_library() if storage is not None else None
+        self.deps = deps if deps is not None else storage.dependency_manager() if storage is not None else None
         self.session_id = f"session-{uuid4()}"
         self._session: Any | None = None
 

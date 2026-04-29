@@ -1,0 +1,285 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from marionette.artifacts import ArtifactStore
+from marionette.dependencies import DependencyManager
+from marionette.results import ErrorInfo, RunResult
+from marionette.sandbox import Sandbox
+from marionette.tools import ToolContext, ToolRegistry, ToolRequest
+from marionette.workflows import WorkflowLibrary
+
+
+@dataclass(frozen=True, slots=True)
+class DenoPyodideExecutor:
+    deno_executable: str = "deno"
+    deno_dir: Path | None = None
+    startup_timeout: float = 120.0
+
+    async def open(
+        self,
+        *,
+        session_id: str,
+        sandbox: Sandbox,
+        tool_registry: ToolRegistry,
+        artifacts: ArtifactStore | None,
+        workflows: WorkflowLibrary | None,
+        deps: DependencyManager | None,
+    ) -> DenoPyodideSession:
+        if shutil.which(self.deno_executable) is None and not Path(self.deno_executable).exists():
+            raise RuntimeError(f"Deno executable not found: {self.deno_executable}")
+        deno_dir = (self.deno_dir or Path(".deno")).resolve()
+        deno_dir.mkdir(parents=True, exist_ok=True)
+        runner = Path(__file__).with_name("deno_runner").joinpath("main.ts")
+        worker = runner.with_name("worker.ts")
+        env = {**os.environ, "DENO_DIR": str(deno_dir)}
+        await _run(
+            [self.deno_executable, "cache", "--quiet", "--no-check", str(runner), str(worker)],
+            env=env,
+            timeout=self.startup_timeout,
+        )
+        process = await asyncio.create_subprocess_exec(
+            *self._run_argv(runner, deno_dir, sandbox),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        session = DenoPyodideSession(
+            process=process,
+            session_id=session_id,
+            tool_registry=tool_registry,
+            artifacts=artifacts,
+            workflows=workflows,
+            deps=deps,
+            startup_timeout=self.startup_timeout,
+        )
+        manifest = await tool_registry.manifest()
+        if workflows is not None:
+            manifest["workflows"] = workflows.list()
+        await session.request({"type": "init", "manifest": manifest}, timeout=self.startup_timeout)
+        return session
+
+    def _run_argv(self, runner: Path, deno_dir: Path, sandbox: Sandbox) -> list[str]:
+        argv = [
+            self.deno_executable,
+            "run",
+            "--quiet",
+            "--no-check",
+            "--no-prompt",
+            "--cached-only",
+            "--deny-env",
+            "--deny-run",
+            f"--allow-read={runner.parent},{deno_dir}",
+            f"--allow-write={deno_dir}",
+        ]
+        if sandbox.network == "deny":
+            argv.append("--deny-net")
+        elif sandbox.network == "deps-only":
+            argv.append("--allow-net=cdn.jsdelivr.net,pypi.org,files.pythonhosted.org")
+        elif sandbox.network == "allow":
+            argv.append("--allow-net")
+        argv.append(str(runner))
+        return argv
+
+
+@dataclass(slots=True)
+class DenoPyodideSession:
+    process: asyncio.subprocess.Process
+    session_id: str
+    tool_registry: ToolRegistry
+    artifacts: ArtifactStore | None
+    workflows: WorkflowLibrary | None
+    deps: DependencyManager | None
+    startup_timeout: float
+
+    async def run(self, code: str, *, timeout: float | None) -> RunResult:
+        response = await self.request({"type": "exec", "code": code}, timeout=timeout or self.startup_timeout)
+        if response.get("type") != "exec.result":
+            return RunResult(
+                status="error",
+                error=ErrorInfo(kind="protocol", message=f"Unexpected Deno response: {response!r}"),
+            )
+        if response.get("error"):
+            return RunResult(
+                status="error",
+                value=response.get("value"),
+                stdout=str(response.get("stdout", "")),
+                stderr=str(response.get("stderr", "")),
+                error=ErrorInfo(kind="execution", message=str(response["error"]), traceback=str(response["error"])),
+            )
+        return RunResult(
+            status="ok",
+            value=response.get("value"),
+            stdout=str(response.get("stdout", "")),
+            stderr=str(response.get("stderr", "")),
+        )
+
+    async def close(self) -> None:
+        if self.process.returncode is not None:
+            return
+        try:
+            await self.request({"type": "close"}, timeout=1.0)
+        except Exception:
+            pass
+        if self.process.returncode is None:
+            self.process.terminate()
+            await self.process.wait()
+
+    async def request(self, payload: dict[str, Any], *, timeout: float | None) -> dict[str, Any]:
+        if self.process.stdin is None or self.process.stdout is None:
+            raise RuntimeError("Deno process pipes are closed")
+        request_id = str(payload.get("id") or uuid4())
+        self.process.stdin.write((json.dumps({"id": request_id, **payload}) + "\n").encode())
+        await self.process.stdin.drain()
+
+        async def read_loop() -> dict[str, Any]:
+            while True:
+                line = await self.process.stdout.readline()
+                if not line:
+                    stderr = b""
+                    if self.process.stderr is not None:
+                        stderr = await self.process.stderr.read()
+                    raise RuntimeError(f"Deno worker exited: {stderr.decode(errors='replace')}")
+                message = json.loads(line)
+                if message.get("type") == "host.call":
+                    await self._host_call(message)
+                    continue
+                if message.get("id") == request_id:
+                    return message
+
+        return await asyncio.wait_for(read_loop(), timeout=timeout)
+
+    async def _host_call(self, message: dict[str, Any]) -> None:
+        if self.process.stdin is None:
+            raise RuntimeError("Deno process stdin is closed")
+        try:
+            target = message.get("target")
+            method = message.get("method")
+            kwargs = dict(message.get("kwargs") or {})
+            if target == "tools" and method == "call":
+                value = await self.tool_registry.call(
+                    ToolRequest(
+                        name=str(kwargs["name"]),
+                        arguments=dict(kwargs.get("arguments") or {}),
+                        request_id=str(message["id"]),
+                    ),
+                    ToolContext(caller="interpreter", session_id=self.session_id),
+                )
+            elif target == "artifacts":
+                value = self._artifact_call(str(method), kwargs)
+            elif target == "workflows":
+                value = self._workflow_call(str(method), kwargs)
+            elif target == "deps":
+                value = self._dependency_call(str(method), kwargs)
+            else:
+                raise ValueError(f"Unsupported host call {message!r}")
+            response = {"id": message["id"], "type": "host.result", "ok": True, "value": value}
+        except Exception as exc:
+            response = {
+                "id": message.get("id", "unknown"),
+                "type": "host.result",
+                "ok": False,
+                "error": {"kind": type(exc).__name__, "message": str(exc)},
+            }
+        self.process.stdin.write((json.dumps(response) + "\n").encode())
+        await self.process.stdin.drain()
+
+    def _artifact_call(self, method: str, kwargs: dict[str, Any]) -> Any:
+        if self.artifacts is None:
+            raise RuntimeError("No artifact store configured")
+        if method == "register":
+            return self.artifacts.register(
+                str(kwargs["name"]),
+                data=kwargs.get("data"),
+                description=str(kwargs.get("description") or ""),
+                metadata=dict(kwargs.get("metadata") or {}),
+            )
+        if method == "save":
+            return self.artifacts.save(
+                str(kwargs["name"]),
+                kwargs.get("data"),
+                description=str(kwargs.get("description") or ""),
+                metadata=dict(kwargs.get("metadata") or {}),
+            )
+        if method == "load":
+            return self.artifacts.load(str(kwargs["name"]))
+        if method == "list":
+            return self.artifacts.list()
+        if method == "get":
+            return self.artifacts.get(str(kwargs["name"]))
+        if method == "exists":
+            return self.artifacts.exists(str(kwargs["name"]))
+        if method == "delete":
+            self.artifacts.delete(str(kwargs["name"]))
+            return None
+        raise ValueError(f"Unsupported artifact method: {method}")
+
+    def _workflow_call(self, method: str, kwargs: dict[str, Any]) -> Any:
+        if self.workflows is None:
+            raise RuntimeError("No workflow library configured")
+        if method == "create":
+            return self.workflows.create(
+                name=str(kwargs["name"]),
+                source=str(kwargs["source"]),
+                description=str(kwargs.get("description") or ""),
+                tags=list(kwargs.get("tags") or ()),
+            )
+        if method == "update":
+            return self.workflows.update(
+                str(kwargs["name"]),
+                source=str(kwargs["source"]) if kwargs.get("source") is not None else None,
+                description=str(kwargs["description"]) if kwargs.get("description") is not None else None,
+                tags=list(kwargs["tags"]) if kwargs.get("tags") is not None else None,
+            )
+        if method == "search":
+            return self.workflows.search(str(kwargs["query"]), limit=int(kwargs.get("limit") or 5))
+        if method == "get":
+            return self.workflows.get(str(kwargs["name"]))
+        if method == "list":
+            return self.workflows.list()
+        if method == "delete":
+            return self.workflows.delete(str(kwargs["name"]))
+        raise ValueError(f"Unsupported workflow method: {method}")
+
+    def _dependency_call(self, method: str, kwargs: dict[str, Any]) -> Any:
+        if self.deps is None:
+            if method == "list":
+                return []
+            raise RuntimeError("No dependency manager configured")
+        if method == "list":
+            return self.deps.list()
+        if method == "add":
+            return self.deps.add(str(kwargs["package"]))
+        if method == "remove":
+            removed = self.deps.remove(str(kwargs["package"]))
+            return {
+                "removed": [str(kwargs["package"])] if removed else [],
+                "not_found": [] if removed else [str(kwargs["package"])],
+                "failed": [],
+                "removed_from_config": bool(removed),
+            }
+        raise ValueError(f"Unsupported dependency method: {method}")
+
+
+async def _run(argv: list[str], *, env: dict[str, str], timeout: float) -> None:
+    process = await asyncio.create_subprocess_exec(
+        *argv,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
+    if process.returncode != 0:
+        raise RuntimeError(
+            f"Command failed: {' '.join(argv)}\n"
+            f"stdout: {stdout.decode(errors='replace')}\n"
+            f"stderr: {stderr.decode(errors='replace')}"
+        )

@@ -1,37 +1,28 @@
+[project]
+name = "marionette"
+version = "0.1.0"
+description = "Sandboxed code-mode runtime for agent applications"
+requires-python = ">=3.12"
+dependencies = [
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+semantic = [
+    "sentence-transformers>=3.0",
+]
+testing = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
-[project]
-name = "marionette"
-version = "0.1.0"
-description = "Persistent code-interpreter sessions with tool orchestration"
-readme = "README.md"
-requires-python = ">=3.11"
-license = { text = "MIT" }
-classifiers = [
-    "Development Status :: 3 - Alpha",
-    "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
-    "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Typing :: Typed",
-]
-dependencies = []   # zero hard dependencies for the default local executor
-
-[project.optional-dependencies]
-docker  = ["docker>=7.0"]
-s3      = ["boto3>=1.34"]
-http    = ["httpx>=0.27"]
-uv      = ["uv>=0.2"]
-testing = ["pytest>=8.0", "pytest-asyncio>=0.23"]
-all     = ["marionette[docker,s3,http,uv,testing]"]
-
 [tool.pytest.ini_options]
-testpaths = ["tests", "examples"]
 asyncio_mode = "auto"
+testpaths = ["tests"]
 
-[tool.mypy]
-python_version = "3.12"
-strict = true
+[tool.hatch.build.targets.wheel]
+packages = ["src/marionette"]

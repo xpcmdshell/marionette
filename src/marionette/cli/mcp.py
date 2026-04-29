@@ -224,7 +224,8 @@ async def dispatch(server: MarionetteMCPServer, method: str, params: dict[str, A
     if method == "tools/list":
         return {"tools": [_mcp_tool(tool) for tool in await server.list_tools()]}, False
     if method == "tools/call":
-        return await server.call_tool(str(params["name"]), dict(params.get("arguments") or {})), False
+        result = await server.call_tool(str(params["name"]), dict(params.get("arguments") or {}))
+        return _mcp_call_tool_result(result), False
     if method == "resources/list":
         return {"resources": []}, False
     if method == "prompts/list":
@@ -239,6 +240,25 @@ def _mcp_tool(tool: dict[str, Any]) -> dict[str, Any]:
     if "input_schema" in converted:
         converted["inputSchema"] = converted.pop("input_schema")
     return converted
+
+
+def _mcp_call_tool_result(result: dict[str, Any]) -> dict[str, Any]:
+    is_error = result.get("status") == "error"
+    text = _mcp_tool_result_text(result)
+    return {
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": result,
+        "isError": is_error,
+    }
+
+
+def _mcp_tool_result_text(result: dict[str, Any]) -> str:
+    if result.get("status") == "error":
+        error = dict(result.get("error") or {})
+        message = str(error.get("message") or "Marionette tool call failed")
+        kind = str(error.get("kind") or "error")
+        return f"{kind}: {message}"
+    return json.dumps(result, separators=(",", ":"), sort_keys=True)
 
 
 def _http_server(

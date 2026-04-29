@@ -103,16 +103,18 @@ await artifacts.save("reports/summary.json", {"slug": slug, "formatted": formatt
 
         assert initialized["serverInfo"]["name"] == "marionette"
         assert {tool["name"] for tool in listed["tools"]} >= {"run_code", "list_tools", "list_workflows"}
-        assert run["status"] == "ok"
-        assert run["value"] == {
+        assert run["structuredContent"]["status"] == "ok"
+        assert run["structuredContent"]["value"] == {
             "slug": "mcp-cli-report",
             "formatted": "report:mcp-cli-report",
             "deps": ["packaging"],
         }
-        assert artifacts["value"][0]["name"] == "reports/summary.json"
-        assert deps["value"] == ["packaging"]
-        assert denied_dep["status"] == "error"
-        assert denied_dep["error"]["kind"] == "RuntimeDependenciesDisabledError"
+        assert json.loads(run["content"][0]["text"])["value"]["formatted"] == "report:mcp-cli-report"
+        assert artifacts["structuredContent"]["value"][0]["name"] == "reports/summary.json"
+        assert deps["structuredContent"]["value"] == ["packaging"]
+        assert denied_dep["isError"] is True
+        assert denied_dep["structuredContent"]["status"] == "error"
+        assert denied_dep["structuredContent"]["error"]["kind"] == "RuntimeDependenciesDisabledError"
         assert shutdown == {"ok": True}
         assert process.wait(timeout=5) == 0
     finally:
@@ -168,8 +170,9 @@ def test_marionette_mcp_http_transport_exposes_health_and_rpc(tmp_path: Path) ->
         )
 
         assert listed["result"]["tools"][0]["name"] == "run_code"
-        assert run["result"]["status"] == "ok"
-        assert run["result"]["value"] == "report:http"
+        assert run["result"]["structuredContent"]["status"] == "ok"
+        assert run["result"]["structuredContent"]["value"] == "report:http"
+        assert json.loads(run["result"]["content"][0]["text"])["value"] == "report:http"
         shutdown = post_json(
             f"http://127.0.0.1:{port}/rpc",
             {"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": {}},

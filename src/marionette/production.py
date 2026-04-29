@@ -7,6 +7,7 @@ from threading import Lock
 from typing import Any
 from uuid import uuid4
 
+from marionette.boundary import BoundaryContext, BoundaryNext, BoundaryRequest, BoundaryResult
 from marionette.tools import ToolContext, ToolRequest, ToolResult
 
 
@@ -41,6 +42,20 @@ class PolicyDeniedError(PermissionError):
         return {"tool": self.tool, "request_id": self.request_id, "decision": self.decision.to_dict()}
 
 
+class BoundaryPolicyDeniedError(PermissionError):
+    kind = "policy_denied"
+
+    def __init__(self, *, action: str, decision: PolicyDecision, request_id: str | None = None) -> None:
+        self.action = action
+        self.decision = decision
+        self.request_id = request_id
+        super().__init__(f"Policy denied boundary action {action}: {decision.rule_id}: {decision.reason}")
+
+    @property
+    def evidence(self) -> dict[str, Any]:
+        return {"action": self.action, "request_id": self.request_id, "decision": self.decision.to_dict()}
+
+
 class AuditLog:
     def __init__(self) -> None:
         self._entries: list[dict[str, Any]] = []
@@ -50,17 +65,22 @@ class AuditLog:
         self,
         *,
         kind: str,
-        request: ToolRequest,
-        context: ToolContext,
+        request: Any,
+        context: Any,
         decision: PolicyDecision | None = None,
         error: BaseException | None = None,
+        arguments: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        action = str(getattr(request, "name"))
         entry = {
             "id": f"audit-{uuid4()}",
             "kind": kind,
             "timestamp": datetime.now(UTC).isoformat(),
-            "tool": request.name,
-            "arguments": dict(request.arguments),
+            "tool": action,
+            "action": action,
+            "target": getattr(request, "target", None),
+            "method": getattr(request, "method", None),
+            "arguments": dict(arguments if arguments is not None else request.arguments),
             "caller": context.caller,
             "session_id": context.session_id,
             "request_id": request.request_id,
@@ -78,6 +98,8 @@ class AuditLog:
 
 Policy = Callable[[ToolRequest, ToolContext], PolicyDecision]
 ToolNext = Callable[[ToolRequest, ToolContext], Awaitable[ToolResult]]
+BoundaryPolicy = Callable[[BoundaryRequest, BoundaryContext], PolicyDecision]
+BoundaryRedactor = Callable[[BoundaryRequest], dict[str, Any]]
 
 
 def policy_middleware(policy: Policy, *, audit_log: AuditLog) -> Callable[[ToolRequest, ToolContext, ToolNext], Awaitable[ToolResult]]:
@@ -93,6 +115,57 @@ def policy_middleware(policy: Policy, *, audit_log: AuditLog) -> Callable[[ToolR
             audit_log.record(kind="tool.call.failed", request=request, context=context, decision=decision, error=exc)
             raise
         audit_log.record(kind="tool.call.completed", request=request, context=context, decision=decision)
+        return result
+
+    return middleware
+
+
+def boundary_policy_middleware(
+    policy: BoundaryPolicy,
+    *,
+    audit_log: AuditLog,
+    redact_arguments: BoundaryRedactor | None = None,
+) -> Callable[[BoundaryRequest, BoundaryContext, BoundaryNext], Awaitable[BoundaryResult]]:
+    def audit_arguments(request: BoundaryRequest) -> dict[str, Any]:
+        return dict(request.arguments if redact_arguments is None else redact_arguments(request))
+
+    async def middleware(request: BoundaryRequest, context: BoundaryContext, call_next: BoundaryNext) -> BoundaryResult:
+        decision = policy(request, context)
+        if not decision.allowed:
+            audit_log.record(
+                kind="boundary.policy.denied",
+                request=request,
+                context=context,
+                decision=decision,
+                arguments=audit_arguments(request),
+            )
+            raise BoundaryPolicyDeniedError(action=request.name, request_id=request.request_id, decision=decision)
+        audit_log.record(
+            kind="boundary.policy.allowed",
+            request=request,
+            context=context,
+            decision=decision,
+            arguments=audit_arguments(request),
+        )
+        try:
+            result = await call_next(request, context)
+        except Exception as exc:
+            audit_log.record(
+                kind="boundary.call.failed",
+                request=request,
+                context=context,
+                decision=decision,
+                error=exc,
+                arguments=audit_arguments(request),
+            )
+            raise
+        audit_log.record(
+            kind="boundary.call.completed",
+            request=request,
+            context=context,
+            decision=decision,
+            arguments=audit_arguments(request),
+        )
         return result
 
     return middleware

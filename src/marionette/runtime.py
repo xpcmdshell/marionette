@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import inspect
+import asyncio
+from collections.abc import AsyncIterator
 from pathlib import Path
 from types import TracebackType
-from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any, Self
 from uuid import uuid4
 
+from marionette.boundary import BoundaryContext, BoundaryMiddleware, BoundaryRequest, BoundaryResult, call_boundary
 from marionette.results import ErrorInfo, RunEvent, RunResult, collect_events
 from marionette.sandbox import Sandbox
 from marionette.artifacts import ArtifactStore
@@ -32,6 +35,7 @@ class CodeRuntime:
         storage: Storage | None = None,
         default_timeout: float | None = None,
         sync_deps_on_start: bool = False,
+        boundary_middleware: list[BoundaryMiddleware] | tuple[BoundaryMiddleware, ...] = (),
     ) -> None:
         self.executor = executor
         self.sandbox = sandbox or Sandbox.locked()
@@ -42,6 +46,7 @@ class CodeRuntime:
         self.deps = deps if deps is not None else storage.dependency_manager() if storage is not None else None
         self.default_timeout = default_timeout
         self.sync_deps_on_start = sync_deps_on_start
+        self.boundary_middleware = tuple(boundary_middleware)
         self.session_id = f"session-{uuid4()}"
         self._session: Any | None = None
 
@@ -61,6 +66,7 @@ class CodeRuntime:
         sandbox: Sandbox | None = None,
         tools: list[ToolProvider] | tuple[ToolProvider, ...] = (),
         middleware: list[ToolMiddleware] | tuple[ToolMiddleware, ...] = (),
+        boundary_middleware: list[BoundaryMiddleware] | tuple[BoundaryMiddleware, ...] = (),
         storage: Storage | None = None,
         artifacts: ArtifactStore | None = None,
         workflows: WorkflowLibrary | None = None,
@@ -79,6 +85,7 @@ class CodeRuntime:
             sandbox=sandbox,
             tools=tools,
             middleware=middleware,
+            boundary_middleware=boundary_middleware,
             storage=storage,
             artifacts=artifacts,
             workflows=workflows,
@@ -101,6 +108,7 @@ class CodeRuntime:
         sandbox: Sandbox | None = None,
         tools: list[ToolProvider] | tuple[ToolProvider, ...] = (),
         middleware: list[ToolMiddleware] | tuple[ToolMiddleware, ...] = (),
+        boundary_middleware: list[BoundaryMiddleware] | tuple[BoundaryMiddleware, ...] = (),
         storage: Storage | None = None,
         artifacts: ArtifactStore | None = None,
         workflows: WorkflowLibrary | None = None,
@@ -130,6 +138,7 @@ class CodeRuntime:
             sandbox=sandbox,
             tools=(*discovered_tools, *tools),
             middleware=middleware,
+            boundary_middleware=boundary_middleware,
             artifacts=artifacts,
             workflows=workflows,
             deps=deps,
@@ -153,6 +162,7 @@ class CodeRuntime:
         sandbox: Sandbox | None = None,
         tools: list[ToolProvider] | tuple[ToolProvider, ...] = (),
         middleware: list[ToolMiddleware] | tuple[ToolMiddleware, ...] = (),
+        boundary_middleware: list[BoundaryMiddleware] | tuple[BoundaryMiddleware, ...] = (),
         storage: Storage | None = None,
         artifacts: ArtifactStore | None = None,
         workflows: WorkflowLibrary | None = None,
@@ -180,6 +190,7 @@ class CodeRuntime:
             sandbox=sandbox or Sandbox.locked(),
             tools=(*discovered_tools, *tools),
             middleware=middleware,
+            boundary_middleware=boundary_middleware,
             artifacts=artifacts,
             workflows=workflows,
             deps=deps,
@@ -200,6 +211,7 @@ class CodeRuntime:
         executor: Any | None = None,
         tools: list[ToolProvider] | tuple[ToolProvider, ...] = (),
         middleware: list[ToolMiddleware] | tuple[ToolMiddleware, ...] = (),
+        boundary_middleware: list[BoundaryMiddleware] | tuple[BoundaryMiddleware, ...] = (),
         artifacts: ArtifactStore | None = None,
         workflows: WorkflowLibrary | None = None,
         deps: DependencyManager | None = None,
@@ -214,6 +226,7 @@ class CodeRuntime:
             sandbox=sandbox,
             tools=tools,
             middleware=middleware,
+            boundary_middleware=boundary_middleware,
             artifacts=artifacts,
             workflows=workflows,
             deps=deps,
@@ -232,17 +245,22 @@ class CodeRuntime:
 
     async def start(self) -> Self:
         if self._session is None:
+            open_kwargs = {
+                "session_id": self.session_id,
+                "sandbox": self.sandbox,
+                "tool_registry": self.tool_registry,
+                "artifacts": self.artifacts,
+                "workflows": self.workflows,
+                "deps": self.deps,
+            }
+            if "boundary_middleware" in inspect.signature(self.executor.open).parameters:
+                open_kwargs["boundary_middleware"] = self.boundary_middleware
             self._session = await self.executor.open(
-                session_id=self.session_id,
-                sandbox=self.sandbox,
-                tool_registry=self.tool_registry,
-                artifacts=self.artifacts,
-                workflows=self.workflows,
-                deps=self.deps,
+                **open_kwargs,
             )
             if self.sync_deps_on_start and self.deps is not None:
                 try:
-                    result = await self._session.run("await deps.sync()", timeout=self.default_timeout)
+                    result = await self.run("await deps.sync()", timeout=self.default_timeout)
                     if result.status != "ok":
                         message = result.error.message if result.error is not None else "dependency sync failed"
                         raise RuntimeError(message)
@@ -267,14 +285,71 @@ class CodeRuntime:
             self._session = None
 
     async def run(self, code: str, *, timeout: float | None = None) -> RunResult:
+        timeout = self.default_timeout if timeout is None else timeout
         return collect_events([event async for event in self.stream(code, timeout=timeout)])
 
     async def stream(self, code: str, *, timeout: float | None = None) -> AsyncIterator[RunEvent]:
+        if self.boundary_middleware:
+            async for event in self._stream_with_boundary(code, timeout=timeout):
+                yield event
+            return
+
+        async for event in self._stream_unchecked(code, timeout=timeout):
+            yield event
+
+    async def _stream_with_boundary(self, code: str, *, timeout: float | None = None) -> AsyncIterator[RunEvent]:
+        timeout = self.default_timeout if timeout is None else timeout
+        request = BoundaryRequest(target="code", method="run", arguments={"code": code, "timeout": timeout})
+        context = BoundaryContext(caller="interpreter", session_id=self.session_id)
+        events: list[RunEvent] = []
+        done = object()
+        queue: asyncio.Queue[RunEvent | object] = asyncio.Queue()
+
+        async def call_next(next_request: BoundaryRequest, _: BoundaryContext) -> BoundaryResult:
+            next_code = str(next_request.arguments["code"])
+            next_timeout = next_request.arguments.get("timeout", timeout)
+            async for event in self._stream_unchecked(next_code, timeout=None if next_timeout is None else float(next_timeout)):
+                events.append(event)
+                await queue.put(event)
+            return BoundaryResult(collect_events(events))
+
+        async def run_boundary() -> None:
+            try:
+                result = await call_boundary(self.boundary_middleware, request, context, call_next)
+                if not events and isinstance(result.value, RunResult):
+                    await queue.put(RunEvent(kind="run.started", data={"code": code, "timeout": timeout}))
+                    await queue.put(result.value.completed_event())
+            except Exception as exc:
+                kind = str(getattr(exc, "kind", type(exc).__name__))
+                if not events:
+                    await queue.put(RunEvent(kind="run.started", data={"code": code, "timeout": timeout}))
+                await queue.put(
+                    RunResult(
+                        status="error",
+                        error=ErrorInfo(kind=kind, message=str(exc), traceback=str(exc)),
+                    ).completed_event()
+                )
+            finally:
+                await queue.put(done)
+
+        task = asyncio.create_task(run_boundary())
+        try:
+            while True:
+                event = await queue.get()
+                if event is done:
+                    break
+                yield event  # type: ignore[misc]
+            await task
+        finally:
+            if not task.done():
+                task.cancel()
+
+    async def _stream_unchecked(self, code: str, *, timeout: float | None = None) -> AsyncIterator[RunEvent]:
         timeout = self.default_timeout if timeout is None else timeout
         if self._session is None:
             try:
                 async with self:
-                    async for event in self.stream(code, timeout=timeout):
+                    async for event in self._stream_unchecked(code, timeout=timeout):
                         yield event
             except Exception as exc:
                 kind = str(getattr(exc, "kind", type(exc).__name__))

@@ -2,8 +2,17 @@ from __future__ import annotations
 
 from marionette.runtime import CodeRuntime
 from marionette.agent_tool import CodeExecutionTool, create_code_execution_tool
+from marionette.boundary import BoundaryContext, BoundaryMiddleware, BoundaryRequest, BoundaryResult
 from marionette.results import ErrorInfo, RunEvent, RunResult
-from marionette.production import AuditLog, PolicyDecision, PolicyDeniedError, check_runtime_health, policy_middleware
+from marionette.production import (
+    AuditLog,
+    BoundaryPolicyDeniedError,
+    PolicyDecision,
+    PolicyDeniedError,
+    boundary_policy_middleware,
+    check_runtime_health,
+    policy_middleware,
+)
 from marionette.sandbox import Sandbox
 from marionette.artifacts import ArtifactStore, FileArtifactStore, MemoryArtifactStore
 from marionette.dependencies import DependencyManager, DependencyStore, FileDependencyStore, MemoryDependencyStore
@@ -44,6 +53,11 @@ from marionette.workflows import (
 __all__ = [
     "ArtifactStore",
     "AuditLog",
+    "BoundaryContext",
+    "BoundaryMiddleware",
+    "BoundaryPolicyDeniedError",
+    "BoundaryRequest",
+    "BoundaryResult",
     "CLICommand",
     "CLIToolProvider",
     "CodeExecutionTool",
@@ -89,6 +103,7 @@ __all__ = [
     "WorkflowStore",
     "create_code_execution_tool",
     "create_mcp_server",
+    "boundary_policy_middleware",
     "check_runtime_health",
     "policy_middleware",
     "SentenceTransformerEmbedder",

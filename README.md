@@ -96,7 +96,7 @@ runtime = CodeRuntime.remote(
 
 ## Production policy and audit
 
-`policy_middleware` lets you approve, deny, rewrite, and audit boundary calls before providers execute. This example proves allowed and denied tool calls and prints the structured audit evidence:
+`policy_middleware` lets you approve, deny, rewrite, and audit tool calls before providers execute. Use `boundary_policy_middleware` when policy needs to cover the whole host boundary: code execution, tools, artifacts, workflows, and dependency mutations. This example proves allowed and denied tool calls and prints the structured audit evidence:
 
 ```bash
 python examples/production_policy.py --workspace .marionette-production

@@ -10,6 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from marionette.artifacts import ArtifactStore
+from marionette.boundary import BoundaryContext, BoundaryMiddleware, BoundaryRequest, BoundaryResult, call_boundary
 from marionette.dependencies import DependencyManager
 from marionette.results import ErrorInfo, RunResult
 from marionette.sandbox import Sandbox
@@ -32,6 +33,7 @@ class DenoPyodideExecutor:
         artifacts: ArtifactStore | None,
         workflows: WorkflowLibrary | None,
         deps: DependencyManager | None,
+        boundary_middleware: tuple[BoundaryMiddleware, ...] = (),
     ) -> DenoPyodideSession:
         if shutil.which(self.deno_executable) is None and not Path(self.deno_executable).exists():
             raise RuntimeError(f"Deno executable not found: {self.deno_executable}")
@@ -59,6 +61,7 @@ class DenoPyodideExecutor:
             artifacts=artifacts,
             workflows=workflows,
             deps=deps,
+            boundary_middleware=tuple(boundary_middleware),
             startup_timeout=self.startup_timeout,
         )
         manifest = await tool_registry.manifest()
@@ -116,6 +119,7 @@ class DenoPyodideSession:
     artifacts: ArtifactStore | None
     workflows: WorkflowLibrary | None
     deps: DependencyManager | None
+    boundary_middleware: tuple[BoundaryMiddleware, ...]
     startup_timeout: float
 
     async def run(self, code: str, *, timeout: float | None) -> RunResult:
@@ -182,23 +186,14 @@ class DenoPyodideSession:
             target = message.get("target")
             method = message.get("method")
             kwargs = dict(message.get("kwargs") or {})
-            if target == "tools" and method == "call":
-                value = await self.tool_registry.call(
-                    ToolRequest(
-                        name=str(kwargs["name"]),
-                        arguments=dict(kwargs.get("arguments") or {}),
-                        request_id=str(message["id"]),
-                    ),
-                    ToolContext(caller="interpreter", session_id=self.session_id),
-                )
-            elif target == "artifacts":
-                value = self._artifact_call(str(method), kwargs)
-            elif target == "workflows":
-                value = self._workflow_call(str(method), kwargs)
-            elif target == "deps":
-                value = self._dependency_call(str(method), kwargs)
-            else:
-                raise ValueError(f"Unsupported host call {message!r}")
+            request = BoundaryRequest(
+                target=str(target),
+                method=str(method),
+                arguments=kwargs,
+                request_id=str(message["id"]),
+            )
+            context = BoundaryContext(caller="interpreter", session_id=self.session_id)
+            value = (await call_boundary(self.boundary_middleware, request, context, self._dispatch_host_call)).value
             response = {"id": message["id"], "type": "host.result", "ok": True, "value": value}
         except Exception as exc:
             response = {
@@ -209,6 +204,25 @@ class DenoPyodideSession:
             }
         self.process.stdin.write((json.dumps(response) + "\n").encode())
         await self.process.stdin.drain()
+
+    async def _dispatch_host_call(self, request: BoundaryRequest, context: BoundaryContext) -> BoundaryResult:
+        if request.target == "tools" and request.method == "call":
+            value = await self.tool_registry.call(
+                ToolRequest(
+                    name=str(request.arguments["name"]),
+                    arguments=dict(request.arguments.get("arguments") or {}),
+                    request_id=request.request_id,
+                ),
+                ToolContext(caller=context.caller, session_id=context.session_id),
+            )
+            return BoundaryResult(value)
+        if request.target == "artifacts":
+            return BoundaryResult(self._artifact_call(request.method, request.arguments))
+        if request.target == "workflows":
+            return BoundaryResult(self._workflow_call(request.method, request.arguments))
+        if request.target == "deps":
+            return BoundaryResult(self._dependency_call(request.method, request.arguments))
+        raise ValueError(f"Unsupported host call {request!r}")
 
     def _artifact_call(self, method: str, kwargs: dict[str, Any]) -> Any:
         if self.artifacts is None:

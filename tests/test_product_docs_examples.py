@@ -61,6 +61,8 @@ def test_readme_documents_only_tested_product_paths() -> None:
         "marionette-satellite serve",
         'auth_token=os.environ["MARIONETTE_AUTH_TOKEN"]',
         "policy_middleware",
+        "boundary_policy_middleware",
+        "code execution, tools, artifacts, workflows, and dependency mutations",
         "examples/quickstart.py",
         "examples/production_policy.py",
         "examples/copilot_sdk_agent/agent.py --smoke --satellite",

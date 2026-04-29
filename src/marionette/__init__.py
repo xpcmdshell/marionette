@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from marionette.runtime import CodeRuntime
+from marionette.agent_tool import CodeExecutionTool, create_code_execution_tool
 from marionette.sandbox import Sandbox
 from marionette.artifacts import ArtifactStore, FileArtifactStore, MemoryArtifactStore
 from marionette.dependencies import DependencyManager, DependencyStore, FileDependencyStore, MemoryDependencyStore
@@ -38,6 +39,7 @@ __all__ = [
     "ArtifactStore",
     "CLICommand",
     "CLIToolProvider",
+    "CodeExecutionTool",
     "CodeRuntime",
     "DenoPyodideExecutor",
     "DependencyManager",
@@ -68,6 +70,7 @@ __all__ = [
     "WorkflowLibrary",
     "WorkflowSearch",
     "WorkflowStore",
+    "create_code_execution_tool",
     "SentenceTransformerEmbedder",
     "load_tool_providers",
 ]

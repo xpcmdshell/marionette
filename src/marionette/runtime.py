@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from types import TracebackType
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 from uuid import uuid4
 
 from marionette.results import RunResult
@@ -11,6 +11,9 @@ from marionette.dependencies import DependencyManager
 from marionette.storage import Storage
 from marionette.tools import ToolProvider, ToolRegistry, ToolMiddleware
 from marionette.workflows import WorkflowLibrary
+
+if TYPE_CHECKING:
+    from marionette.agent_tool import CodeExecutionTool
 
 
 class CodeRuntime:
@@ -36,7 +39,13 @@ class CodeRuntime:
         self.session_id = f"session-{uuid4()}"
         self._session: Any | None = None
 
+    @property
+    def is_running(self) -> bool:
+        return self._session is not None
+
     async def __aenter__(self) -> Self:
+        if self._session is not None:
+            return self
         self._session = await self.executor.open(
             session_id=self.session_id,
             sandbox=self.sandbox,
@@ -71,3 +80,14 @@ class CodeRuntime:
         if restart is None:
             raise RuntimeError("Current executor session does not support restart")
         await restart()
+
+    def as_tool(
+        self,
+        *,
+        name: str = "python_code",
+        description: str | None = None,
+        timeout: float | None = None,
+    ) -> CodeExecutionTool:
+        from marionette.agent_tool import create_code_execution_tool
+
+        return create_code_execution_tool(self, name=name, description=description, timeout=timeout)

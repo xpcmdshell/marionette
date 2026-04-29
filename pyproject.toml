@@ -7,6 +7,9 @@ dependencies = [
     "PyYAML>=6.0",
 ]
 
+[project.scripts]
+marionette-mcp = "marionette.cli.mcp:main"
+
 [project.optional-dependencies]
 semantic = [
     "sentence-transformers>=3.0",

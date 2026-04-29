@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import Any
@@ -20,12 +20,14 @@ class RedisStorage:
     prefix: str = "marionette"
     workspace_id: str = "default"
     allow_runtime_deps: bool = False
+    _owns_client: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "workspace_id", _validate_workspace_id(self.workspace_id))
         object.__setattr__(self, "prefix", self.prefix.strip(":"))
         if self.client is None:
             object.__setattr__(self, "client", _redis_client(self.url or "redis://localhost:6379/0"))
+            object.__setattr__(self, "_owns_client", True)
 
     @property
     def key_prefix(self) -> str:
@@ -48,6 +50,10 @@ class RedisStorage:
 
     def vector_store(self) -> RedisVectorStore:
         return RedisVectorStore(self.client, f"{self.key_prefix}:vectors")
+
+    def close(self) -> None:
+        if self._owns_client and hasattr(self.client, "close"):
+            self.client.close()
 
 
 class RedisArtifactStore:

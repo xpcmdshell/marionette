@@ -248,6 +248,97 @@ recipes:
             process.wait(timeout=5)
 
 
+@pytest.mark.asyncio
+async def test_satellite_cli_declarative_mcp_factories_are_session_scoped(tmp_path: Path) -> None:
+    port = free_port()
+    storage_root = tmp_path / "storage"
+    module_root = tmp_path / "modules"
+    module_root.mkdir()
+    count_path = tmp_path / "factory-count.txt"
+    (module_root / "counting_mcp.py").write_text(
+        """
+from pathlib import Path
+
+class CountingSession:
+    def __init__(self, session_id: int) -> None:
+        self.session_id = session_id
+
+    async def list_tools(self):
+        return [
+            {
+                "name": "identity",
+                "description": "Return the backing MCP session identity.",
+                "input_schema": {"type": "object", "properties": {}},
+            }
+        ]
+
+    async def call_tool(self, name, arguments):
+        return {"session_id": self.session_id}
+
+def create_session(count_path: str):
+    path = Path(count_path)
+    current = int(path.read_text()) if path.exists() else 0
+    session_id = current + 1
+    path.write_text(str(session_id))
+    return CountingSession(session_id)
+""".strip()
+    )
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    (tools_dir / "clock.yaml").write_text(
+        f"""
+name: clock
+type: mcp
+description: Counting MCP session
+session_factory: counting_mcp:create_session
+session_kwargs:
+  count_path: {count_path}
+""".strip()
+    )
+    env = {**os.environ, "PYTHONPATH": f"{module_root}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "marionette.cli.satellite",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--storage-root",
+            str(storage_root),
+            "--tools",
+            str(tools_dir),
+            "--venv",
+            "none",
+            "--insecure-local-dev",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    url = f"http://127.0.0.1:{port}"
+    try:
+        wait_for_health(url)
+        first = CodeRuntime.remote(url)
+        second = CodeRuntime.remote(url)
+        async with first:
+            first_result = await first.run("await tools.clock.identity()", timeout=5.0)
+        async with second:
+            second_result = await second.run("await tools.clock.identity()", timeout=5.0)
+
+        assert first_result.status == "ok"
+        assert second_result.status == "ok"
+        assert first_result.value == {"session_id": 1}
+        assert second_result.value == {"session_id": 2}
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+
+
 def test_satellite_cli_requires_bearer_token_when_auth_enabled(tmp_path: Path) -> None:
     port = free_port()
     process = subprocess.Popen(

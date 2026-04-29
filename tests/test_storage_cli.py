@@ -133,6 +133,29 @@ async def run(prefix: str) -> str:
     assert diff["deps"] == {"=": ["packaging"], "+": ["attrs"], "-": [], "~": []}
 
 
+def test_store_cli_includes_yaml_yml_and_json_tool_definitions(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    pulled = tmp_path / "pulled"
+    tools = source / "tools"
+    tools.mkdir(parents=True)
+    (tools / "cli.yaml").write_text("name: cli\ncommand: [python, -c, print('ok')]\n")
+    (tools / "http.yml").write_text("name: api\ntype: http\nbase_url: http://127.0.0.1\nendpoints: {}\n")
+    (tools / "mcp.json").write_text(json.dumps({"name": "clock", "type": "mcp", "session_factory": "myapp:create"}))
+
+    bootstrapped = run_store("bootstrap", "--source", str(source), "--target", str(target), "--type", "tools", "--clear")
+    listed = run_store("list", "--target", str(target), "--type", "tools")
+    unchanged = run_store("diff", "--source", str(source), "--target", str(target), "--type", "tools")
+    pulled_result = run_store("pull", "--target", str(target), "--dest", str(pulled), "--type", "tools")
+
+    expected = ["cli.yaml", "http.yml", "mcp.json"]
+    assert json.loads(bootstrapped.stdout) == {"tools": expected}
+    assert json.loads(listed.stdout) == {"tools": expected}
+    assert json.loads(unchanged.stdout) == {"tools": {"=": expected, "+": [], "-": [], "~": []}}
+    assert json.loads(pulled_result.stdout) == {"tools": expected}
+    assert sorted(path.name for path in (pulled / "tools").iterdir()) == expected
+
+
 def test_store_cli_rejects_paths_that_escape_workspace(tmp_path: Path) -> None:
     completed = subprocess.run(
         [

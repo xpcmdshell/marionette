@@ -111,11 +111,13 @@ async def serve(args: argparse.Namespace) -> None:
         for path in (candidate.expanduser().resolve() for candidate in (args.tools or ()))
         if path != auto_tool_path
     )
-    tool_providers = tuple(provider for path in tool_paths for provider in load_tool_providers(path))
-    health_tool_providers = tuple(load_tool_providers(auto_tool_path)) + tool_providers
+    health_tool_providers = tuple(load_tool_providers(auto_tool_path)) + tuple(
+        provider for path in tool_paths for provider in load_tool_providers(path)
+    )
     tool_namespaces = sorted({provider.namespace for provider in health_tool_providers})
 
     def runtime_factory(session_id: str) -> CodeRuntime:
+        tool_providers = tuple(provider for path in tool_paths for provider in load_tool_providers(path))
         return CodeRuntime.local(
             base,
             executor=LocalSubprocessExecutor(

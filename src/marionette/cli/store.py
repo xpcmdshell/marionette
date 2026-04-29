@@ -10,6 +10,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from marionette import FileStorage
+from marionette.tools import supported_tool_definition_paths
 from marionette.workflows import Workflow
 
 
@@ -175,14 +176,14 @@ def _ordered_result(value: dict[str, Any], types: tuple[str, ...]) -> dict[str, 
 
 def _copy_tools(source: Path, dest: Path, *, only: str | None = None) -> None:
     dest.mkdir(parents=True, exist_ok=True)
-    for path in sorted(source.glob("*.yaml")) if source.exists() else []:
+    for path in supported_tool_definition_paths(source):
         if only is not None and path.name != only:
             continue
         shutil.copy2(path, dest / path.name)
 
 
 def _tool_names(path: Path) -> list[str]:
-    return sorted(item.name for item in path.glob("*.yaml")) if path.exists() else []
+    return [item.name for item in supported_tool_definition_paths(path)]
 
 
 def _select_workflows(workflows: list[Workflow], name: str | None) -> list[Workflow]:
@@ -222,7 +223,7 @@ def _fingerprints(root: Path, item_type: str) -> dict[str, str]:
         return {dep: _hash_text(dep) for dep in storage.dependency_store().list()}
     if item_type == "tools":
         tools_path = root / "tools"
-        return {path.name: _hash_text(path.read_text()) for path in sorted(tools_path.glob("*.yaml"))} if tools_path.exists() else {}
+        return {path.name: _hash_text(path.read_text()) for path in supported_tool_definition_paths(tools_path)}
     raise ValueError(f"unknown item type: {item_type}")
 
 

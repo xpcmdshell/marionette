@@ -209,6 +209,252 @@ value = await tools.text.upper(text="hello")
     assert result.value["value"] == "YAML:HELLO"
 
 
+@pytest.mark.asyncio
+async def test_yaml_http_tool_definitions_load_endpoints_and_discovery(tmp_path: Path) -> None:
+    server = _JsonServer()
+    try:
+        tools_path = tmp_path / "tools"
+        tools_path.mkdir()
+        (tools_path / "api.yaml").write_text(
+            f"""
+name: api
+type: http
+description: HTTP API tools from YAML
+base_url: {server.url}
+headers:
+  x-example: yaml
+endpoints:
+  get_user:
+    method: GET
+    path: /users/{{user_id}}
+    description: Fetch a user by ID.
+    params:
+      user_id: {{}}
+      verbose:
+        required: false
+    tags: [users]
+  current_user:
+    method: GET
+    path: /users/{{user_id}}
+    description: Fetch the default current user.
+    params:
+      user_id:
+        default: me
+""".strip()
+        )
+
+        runtime = CodeRuntime(
+            executor=DenoPyodideExecutor(deno_dir=tmp_path / "deno-cache"),
+            sandbox=Sandbox.locked(),
+            tools=load_tool_providers(tools_path),
+        )
+
+        async with runtime:
+            result = await runtime.run(
+                '''
+matches = await tools.search("HTTP users", limit=3)
+callables = await tools.api.list()
+user = await tools.api.get_user(user_id="42", verbose="true")
+current_user = await tools.api.current_user()
+
+{
+    "matches": [tool["name"] for tool in matches],
+    "callables": callables,
+    "user": user,
+    "current_user": current_user,
+}
+''',
+                timeout=120.0,
+            )
+    finally:
+        server.close()
+
+    assert result.status == "ok"
+    assert result.value["matches"] == ["api"]
+    assert result.value["callables"] == [
+        {
+            "name": "get_user",
+            "description": "Fetch a user by ID.",
+            "parameters": ["user_id", "verbose", "query_params"],
+            "required": ["user_id"],
+            "tags": ["http", "users"],
+        },
+        {
+            "name": "current_user",
+            "description": "Fetch the default current user.",
+            "parameters": ["user_id", "query_params"],
+            "required": [],
+            "tags": ["http"],
+        }
+    ]
+    assert result.value["user"] == {
+        "method": "GET",
+        "path": "/users/42",
+        "query": {"verbose": ["true"]},
+    }
+    assert result.value["current_user"] == {
+        "method": "GET",
+        "path": "/users/me",
+        "query": {},
+    }
+
+
+@pytest.mark.asyncio
+async def test_yaml_mcp_tool_definitions_load_session_factory_and_discovery(tmp_path: Path) -> None:
+    tools_path = tmp_path / "tools"
+    tools_path.mkdir()
+    (tools_path / "clock.yaml").write_text(
+        f"""
+name: clock
+type: mcp
+description: Clock MCP tools from YAML
+session_factory: {__name__}:create_fake_mcp_session
+tags: [time]
+""".strip()
+    )
+
+    runtime = CodeRuntime(
+        executor=DenoPyodideExecutor(deno_dir=tmp_path / "deno-cache"),
+        sandbox=Sandbox.locked(),
+        tools=load_tool_providers(tools_path),
+    )
+
+    async with runtime:
+        result = await runtime.run(
+            '''
+matches = await tools.search("current time", limit=3)
+callables = await tools.clock.list()
+now = await tools.clock.now(zone="UTC")
+
+{
+    "matches": [tool["name"] for tool in matches],
+    "callables": callables,
+    "now": now,
+}
+''',
+            timeout=120.0,
+        )
+
+    assert result.status == "ok"
+    assert result.value["matches"] == ["clock"]
+    assert result.value["callables"] == [
+        {
+            "name": "now",
+            "description": "Return the current time",
+            "parameters": ["zone"],
+            "required": ["zone"],
+            "tags": ["mcp", "time"],
+        }
+    ]
+    assert result.value["now"] == {"tool": "now", "arguments": {"zone": "UTC"}, "time": "12:00"}
+
+
+@pytest.mark.asyncio
+async def test_json_http_tool_definitions_load_post_endpoints(tmp_path: Path) -> None:
+    server = _JsonServer()
+    try:
+        tools_path = tmp_path / "tools"
+        tools_path.mkdir()
+        (tools_path / "api.json").write_text(
+            json.dumps(
+                {
+                    "name": "api",
+                    "type": "http",
+                    "description": "JSON HTTP API tools",
+                    "base_url": server.url,
+                    "endpoints": {
+                        "create_user": {
+                            "method": "POST",
+                            "path": "/users",
+                            "description": "Create a user.",
+                            "params": {"name": {}},
+                        }
+                    },
+                }
+            )
+        )
+
+        runtime = CodeRuntime(
+            executor=DenoPyodideExecutor(deno_dir=tmp_path / "deno-cache"),
+            sandbox=Sandbox.locked(),
+            tools=load_tool_providers(tools_path),
+        )
+
+        async with runtime:
+            result = await runtime.run('await tools.api.create_user(name="Ada")', timeout=120.0)
+    finally:
+        server.close()
+
+    assert result.status == "ok"
+    assert result.value == {"method": "POST", "path": "/users", "body": {"name": "Ada"}}
+
+
+def test_declarative_tool_definitions_fail_loudly_for_invalid_configs(tmp_path: Path) -> None:
+    tools_path = tmp_path / "tools"
+    tools_path.mkdir()
+    (tools_path / "api.yaml").write_text(
+        """
+name: api
+type: http
+base_url: http://127.0.0.1
+endpoints:
+  broken:
+    method: TRACE
+    path: /broken
+""".strip()
+    )
+
+    with pytest.raises(ValueError, match="unsupported method 'TRACE'"):
+        load_tool_providers(tools_path)
+
+    (tools_path / "api.yaml").unlink()
+    (tools_path / "api.yaml").write_text(
+        """
+name: api
+type: http
+base_url: http://127.0.0.1
+endpoints:
+  broken:
+    method: GET
+    path: /users/{user_id}
+    params: {}
+""".strip()
+    )
+
+    with pytest.raises(ValueError, match="path parameter 'user_id'.*params"):
+        load_tool_providers(tools_path)
+
+    (tools_path / "api.yaml").unlink()
+    (tools_path / "api.yaml").write_text(
+        """
+name: api
+type: http
+base_url: http://127.0.0.1
+endpoints:
+  broken:
+    method: GET
+    path: /users/{user-id}
+    params:
+      user_id: {}
+""".strip()
+    )
+
+    with pytest.raises(ValueError, match="Invalid HTTP path parameter"):
+        load_tool_providers(tools_path)
+
+    (tools_path / "api.yaml").unlink()
+    (tools_path / "clock.yaml").write_text(
+        """
+name: clock
+type: mcp
+description: Missing required factory
+""".strip()
+    )
+
+    with pytest.raises(ValueError, match="session_factory"):
+        load_tool_providers(tools_path)
+
+
 class FakeMCPSession:
     async def list_tools(self) -> list[dict[str, Any]]:
         return [
@@ -226,6 +472,10 @@ class FakeMCPSession:
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         return {"tool": name, "arguments": arguments, "time": "12:00"}
+
+
+def create_fake_mcp_session() -> FakeMCPSession:
+    return FakeMCPSession()
 
 
 class _JsonServer:
@@ -251,6 +501,24 @@ class _JsonHandler(BaseHTTPRequestHandler):
             "method": "GET",
             "path": parsed.path,
             "query": parse_qs(parsed.query),
+        }
+        body = json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self) -> None:
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(self.path)
+        length = int(self.headers.get("content-length") or "0")
+        raw_body = self.rfile.read(length)
+        payload = {
+            "method": "POST",
+            "path": parsed.path,
+            "body": json.loads(raw_body.decode() or "{}"),
         }
         body = json.dumps(payload).encode()
         self.send_response(200)

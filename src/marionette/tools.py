@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import inspect
 import json
+import re
 import subprocess
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -10,6 +12,8 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
+
+TOOL_DEFINITION_SUFFIXES = (".yaml", ".yml", ".json")
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +193,7 @@ class HTTPEndpoint:
     description: str = ""
     parameters: tuple[str, ...] = ()
     required: tuple[str, ...] | None = None
+    preset: Mapping[str, Any] = field(default_factory=dict)
     tags: tuple[str, ...] = ("http",)
 
     def required_parameters(self) -> tuple[str, ...]:
@@ -235,7 +240,8 @@ class HTTPToolProvider:
             endpoint = self.endpoints[endpoint_name]
         except KeyError as exc:
             raise LookupError(f"Tool not found: {request.name}") from exc
-        return ToolResult(value=await asyncio.to_thread(self._call_sync, endpoint, request.arguments))
+        arguments = {**dict(endpoint.preset), **request.arguments}
+        return ToolResult(value=await asyncio.to_thread(self._call_sync, endpoint, arguments))
 
     def _call_sync(self, endpoint: HTTPEndpoint, arguments: dict[str, Any]) -> Any:
         url = self._url(endpoint, arguments)
@@ -323,6 +329,43 @@ class MCPToolProvider:
         return ToolResult(value=_normalize_mcp_result(result))
 
 
+class _DeclarativeMCPToolProvider:
+    def __init__(
+        self,
+        *,
+        namespace: str,
+        session_factory: Callable[..., Any],
+        session_kwargs: Mapping[str, Any],
+        description: str = "",
+        tags: Sequence[str] = ("mcp",),
+    ) -> None:
+        self.namespace = namespace
+        self.session_factory = session_factory
+        self.session_kwargs = dict(session_kwargs)
+        self.description = description
+        self.tags = tuple(tags)
+        self._provider: MCPToolProvider | None = None
+
+    async def specs(self) -> list[ToolSpec]:
+        return await (await self._provider_instance()).specs()
+
+    async def call(self, request: ToolRequest, context: ToolContext) -> ToolResult:
+        return await (await self._provider_instance()).call(request, context)
+
+    async def _provider_instance(self) -> MCPToolProvider:
+        if self._provider is None:
+            session = self.session_factory(**self.session_kwargs)
+            if inspect.isawaitable(session):
+                session = await session
+            self._provider = MCPToolProvider(
+                namespace=self.namespace,
+                session=session,
+                description=self.description,
+                tags=self.tags,
+            )
+        return self._provider
+
+
 class ToolRegistry:
     def __init__(self, providers: Sequence[ToolProvider], middleware: Sequence[ToolMiddleware]) -> None:
         self.providers = tuple(providers)
@@ -365,12 +408,33 @@ def load_tool_providers(path: str | Path) -> list[ToolProvider]:
     except ImportError as exc:
         raise ImportError("YAML tool definitions require PyYAML") from exc
     providers: list[ToolProvider] = []
-    for definition_path in sorted(Path(path).glob("*.yaml")):
-        definition = yaml.safe_load(definition_path.read_text()) or {}
-        if str(definition.get("type") or "cli") != "cli":
+    for definition_path in supported_tool_definition_paths(path):
+        definition = _load_tool_definition(definition_path, yaml)
+        definition_type = str(definition.get("type") or "cli").lower()
+        if definition_type == "cli":
+            providers.append(_cli_provider_from_yaml(definition, definition_path))
+        elif definition_type == "http":
+            providers.append(_http_provider_from_yaml(definition, definition_path))
+        elif definition_type == "mcp":
+            providers.append(_mcp_provider_from_yaml(definition, definition_path))
+        else:
             raise ValueError(f"Unsupported tool definition type in {definition_path}: {definition.get('type')!r}")
-        providers.append(_cli_provider_from_yaml(definition, definition_path))
     return providers
+
+
+def supported_tool_definition_paths(path: str | Path) -> list[Path]:
+    root = Path(path)
+    return sorted(item for item in root.iterdir() if item.is_file() and item.suffix in TOOL_DEFINITION_SUFFIXES) if root.exists() else []
+
+
+def _load_tool_definition(definition_path: Path, yaml_module: Any) -> dict[str, Any]:
+    if definition_path.suffix == ".json":
+        raw_definition = json.loads(definition_path.read_text())
+    else:
+        raw_definition = yaml_module.safe_load(definition_path.read_text()) or {}
+    if not isinstance(raw_definition, dict):
+        raise ValueError(f"Tool definition in {definition_path} must be an object")
+    return raw_definition
 
 
 def _cli_provider_from_yaml(definition: dict[str, Any], definition_path: Path) -> CLIToolProvider:
@@ -418,6 +482,107 @@ def _cli_provider_from_yaml(definition: dict[str, Any], definition_path: Path) -
     )
 
 
+def _http_provider_from_yaml(definition: dict[str, Any], definition_path: Path) -> HTTPToolProvider:
+    name = _required_string(definition, "name", definition_path)
+    base_url = _required_string(definition, "base_url", definition_path)
+    raw_endpoints = definition.get("endpoints")
+    if not isinstance(raw_endpoints, dict) or not raw_endpoints:
+        raise ValueError(f"HTTP tool definition {definition_path} must define one or more endpoints")
+    endpoints = [
+        _http_endpoint_from_yaml(endpoint_name=str(endpoint_name), definition=dict(endpoint_definition or {}), path=definition_path)
+        for endpoint_name, endpoint_definition in raw_endpoints.items()
+    ]
+    return HTTPToolProvider(
+        namespace=name,
+        base_url=base_url,
+        endpoints=endpoints,
+        description=str(definition.get("description") or f"HTTP tools from {definition_path.name}"),
+        headers={str(key): str(value) for key, value in dict(definition.get("headers") or {}).items()},
+        timeout=float(definition.get("timeout") or 30.0),
+        tags=("http", *tuple(str(tag) for tag in definition.get("tags") or ())),
+    )
+
+
+def _http_endpoint_from_yaml(*, endpoint_name: str, definition: dict[str, Any], path: Path) -> HTTPEndpoint:
+    http_path = _required_string(definition, "path", path)
+    method = str(definition.get("method") or "GET").upper()
+    if method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+        raise ValueError(f"HTTP endpoint {endpoint_name!r} in {path} has unsupported method {method!r}")
+    raw_params = dict(definition.get("params") or definition.get("parameters") or {})
+    params = {key: _parameter_config(value, path) for key, value in raw_params.items()}
+    for path_parameter in _path_parameters(http_path):
+        if path_parameter not in params:
+            raise ValueError(
+                f"HTTP endpoint {endpoint_name!r} in {path} uses path parameter "
+                f"{path_parameter!r} but does not declare it in params"
+            )
+    parameters = tuple(str(key) for key in params.keys())
+    required = tuple(
+        str(key)
+        for key, value in params.items()
+        if bool(dict(value or {}).get("required", True)) and "default" not in dict(value or {})
+    )
+    return HTTPEndpoint(
+        name=endpoint_name,
+        method=method,
+        path=http_path,
+        description=str(definition.get("description") or ""),
+        parameters=parameters,
+        required=required,
+        preset={str(key): value["default"] for key, value in params.items() if "default" in value},
+        tags=("http", *tuple(str(tag) for tag in definition.get("tags") or ())),
+    )
+
+
+def _mcp_provider_from_yaml(definition: dict[str, Any], definition_path: Path) -> MCPToolProvider:
+    name = _required_string(definition, "name", definition_path)
+    session_factory_path = _required_string(definition, "session_factory", definition_path)
+    session_factory = _load_dotted_object(session_factory_path, definition_path)
+    if not callable(session_factory):
+        raise ValueError(f"MCP session_factory in {definition_path} must resolve to a callable")
+    session_kwargs = definition.get("session_kwargs") or {}
+    if not isinstance(session_kwargs, dict):
+        raise ValueError(f"MCP session_kwargs in {definition_path} must be an object")
+    return _DeclarativeMCPToolProvider(
+        namespace=name,
+        session_factory=session_factory,
+        session_kwargs=session_kwargs,
+        description=str(definition.get("description") or f"MCP tools from {definition_path.name}"),
+        tags=("mcp", *tuple(str(tag) for tag in definition.get("tags") or ())),
+    )
+
+
+def _required_string(definition: Mapping[str, Any], key: str, definition_path: Path) -> str:
+    value = definition.get(key)
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Tool definition {definition_path} must define a non-empty {key!r}")
+    return value
+
+
+def _parameter_config(value: Any, definition_path: Path) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(f"Tool parameter entries in {definition_path} must be objects")
+    return dict(value)
+
+
+def _load_dotted_object(dotted_path: str, definition_path: Path) -> Any:
+    module_name, separator, attribute_name = dotted_path.partition(":")
+    if not separator:
+        module_name, separator, attribute_name = dotted_path.rpartition(".")
+    if not module_name or not attribute_name:
+        raise ValueError(f"Invalid dotted path {dotted_path!r} in {definition_path}")
+    try:
+        module = importlib.import_module(module_name)
+    except ImportError as exc:
+        raise ValueError(f"Could not import {module_name!r} from {definition_path}") from exc
+    try:
+        return getattr(module, attribute_name)
+    except AttributeError as exc:
+        raise ValueError(f"Could not find {attribute_name!r} in {module_name!r} from {definition_path}") from exc
+
+
 def _local_tool_name(namespace: str, name: str) -> str:
     prefix = f"{namespace}."
     if not name.startswith(prefix):
@@ -450,9 +615,24 @@ def _parse_cli_output(stdout: str) -> Any:
 
 
 def _path_parameters(path: str) -> list[str]:
-    import re
-
-    return re.findall(r"{([A-Za-z_][A-Za-z0-9_]*)}", path)
+    parameters: list[str] = []
+    position = 0
+    while position < len(path):
+        start = path.find("{", position)
+        close = path.find("}", position)
+        if close != -1 and (start == -1 or close < start):
+            raise ValueError(f"Invalid HTTP path parameter in {path!r}: unmatched '}}'")
+        if start == -1:
+            break
+        end = path.find("}", start + 1)
+        if end == -1:
+            raise ValueError(f"Invalid HTTP path parameter in {path!r}: unmatched '{{'")
+        name = path[start + 1 : end]
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise ValueError(f"Invalid HTTP path parameter {name!r} in {path!r}")
+        parameters.append(name)
+        position = end + 1
+    return parameters
 
 
 def _object_to_dict(value: Any) -> dict[str, Any]:

@@ -39,6 +39,34 @@ open_for_host_access = CodeRuntime.sandboxed(".marionette-sandbox", sandbox=Sand
 
 Deno/Pyodide is the local sandbox path: locked mode uses Deno permissions to deny raw host file, network, and command access, while open mode intentionally allows that host access. Local subprocess execution remains the trusted convenience path and is not a hard adversarial sandbox.
 
+## Declarative tools
+
+Workspace `tools/` directories can contain YAML, YML, or JSON definitions. CLI recipes, HTTP endpoints, and MCP sessions all become generated bindings such as `await tools.text.slugify(...)`, `await tools.api.get_user(...)`, and `await tools.clock.now(...)`.
+
+```yaml
+name: api
+type: http
+description: Internal API tools
+base_url: http://127.0.0.1:8080
+endpoints:
+  get_user:
+    method: GET
+    path: /users/{user_id}
+    params:
+      user_id: {}
+      verbose:
+        required: false
+```
+
+```yaml
+name: clock
+type: mcp
+description: Existing MCP client/session tools
+session_factory: myapp.mcp:create_clock_session
+```
+
+The MCP `session_factory` is a dotted Python callable that returns an initialized session object with `list_tools()` and `call_tool(...)`; this keeps secrets and client setup in application code rather than embedding executable code in declarative files.
+
 ## MCP/server path
 
 Expose the same runtime to MCP-style clients with one command:

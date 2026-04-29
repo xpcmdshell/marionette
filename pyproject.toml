@@ -19,6 +19,9 @@ testing = [
 redis = [
     "redis>=5.0",
 ]
+copilot = [
+    "github-copilot-sdk>=0.3.0",
+]
 
 [build-system]
 requires = ["hatchling"]

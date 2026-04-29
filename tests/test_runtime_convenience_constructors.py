@@ -102,6 +102,64 @@ await artifacts.save("reports/summary.json", {"slug": slug, "greeting": greeting
     }
 
 
+@pytest.mark.asyncio
+async def test_runtime_sdk_convenience_methods_mirror_agent_namespaces(tmp_path: Path) -> None:
+    base = tmp_path / ".marionette"
+    write_workspace(base)
+
+    offline_runtime = CodeRuntime.from_base(base, venv="none", allow_runtime_deps=True)
+    offline_added_dep = await offline_runtime.add_dep("packaging")
+    assert offline_added_dep == {
+        "package": "packaging",
+        "synced": False,
+        "installed": [],
+        "already_present": [],
+        "failed": [],
+        "diagnostics": [],
+    }
+
+    runtime = CodeRuntime.from_base(base, venv="none", allow_runtime_deps=True)
+    async with runtime:
+        tools = await runtime.list_tools()
+        matching_tools = await runtime.search_tools("slug", limit=1)
+        created_workflow = await runtime.create_workflow(
+            name="farewell",
+            source='''"""Say goodbye."""
+
+async def run(name: str) -> str:
+    return f"goodbye {name}"
+''',
+            description="Say goodbye to a person.",
+            tags=("demo",),
+        )
+        workflow_result = await runtime.run('await workflows.farewell(name="Ada")', timeout=30.0)
+        matching_workflows = await runtime.search_workflows("goodbye", limit=1)
+        saved_artifact = await runtime.save_artifact(
+            "sdk/report.json",
+            {"workflow": workflow_result.value},
+            description="SDK-created report",
+        )
+        loaded_artifact = await runtime.load_artifact("sdk/report.json")
+        added_dep = await runtime.add_dep("packaging")
+        imported_dep = await runtime.run('from packaging.version import parse\nstr(parse("1.2.3"))', timeout=30.0)
+        deps_status = await runtime.deps_status()
+        removed_dep = await runtime.remove_dep("packaging")
+        deleted_workflow = await runtime.delete_workflow("farewell")
+
+    assert [tool["name"] for tool in tools] == ["text.slugify"]
+    assert [tool["name"] for tool in matching_tools] == ["text.slugify"]
+    assert created_workflow["name"] == "farewell"
+    assert workflow_result.value == "goodbye Ada"
+    assert [workflow["name"] for workflow in matching_workflows] == ["farewell"]
+    assert saved_artifact["name"] == "sdk/report.json"
+    assert loaded_artifact == {"workflow": "goodbye Ada"}
+    assert added_dep["failed"] == []
+    assert imported_dep.value == "1.2.3"
+    assert deps_status["packages"] == ["packaging"]
+    assert removed_dep is True
+    assert deleted_workflow is True
+
+
 def test_from_base_uses_nested_storage_for_named_workspaces(tmp_path: Path) -> None:
     base = tmp_path / ".marionette"
     runtime = CodeRuntime.from_base(base, workspace_id="tenant-a", venv="none")

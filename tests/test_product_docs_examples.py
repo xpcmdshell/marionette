@@ -135,6 +135,7 @@ def test_readme_documents_only_tested_product_paths() -> None:
     readme = Path("README.md").read_text()
 
     expected_fragments = [
+        "docs/migrating_from_py_code_mode.md",
         "CodeRuntime.from_base",
         "CodeRuntime.sandboxed",
         "marionette-mcp --base",
@@ -172,6 +173,40 @@ def test_readme_documents_only_tested_product_paths() -> None:
     ]
     for fragment in expected_fragments:
         assert fragment in readme
+
+
+def test_migration_guide_maps_pycodemode_user_journeys_to_marionette() -> None:
+    guide = Path("docs/migrating_from_py_code_mode.md").read_text()
+
+    expected_fragments = [
+        "py_code_mode.Session.from_base",
+        "marionette.CodeRuntime.from_base",
+        "Session.subprocess",
+        "CodeRuntime.local",
+        "Deno/Pyodide",
+        "CodeRuntime.sandboxed",
+        "ContainerExecutor",
+        "marionette-satellite serve",
+        "CodeRuntime.remote",
+        "py-code-mode-mcp",
+        "marionette-mcp",
+        "tools.list()",
+        "await tools.list()",
+        "workflows.create",
+        "await workflows.create",
+        "artifacts.save",
+        "await artifacts.save",
+        "deps.add",
+        "await deps.add",
+        "CodeRuntime.list_tools",
+        "CodeRuntime.search_workflows",
+        "CodeRuntime.save_artifact",
+        "CodeRuntime.deps_status",
+        "runtime.as_tool",
+        "not a hard adversarial sandbox",
+    ]
+    for fragment in expected_fragments:
+        assert fragment in guide
 
 
 def test_documented_cli_entrypoints_have_help() -> None:

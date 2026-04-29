@@ -7,6 +7,7 @@ import pytest
 
 from marionette import (
     AuditLog,
+    BoundaryPolicyDeniedError,
     BoundaryRequest,
     CodeRuntime,
     FileStorage,
@@ -155,6 +156,82 @@ await workflows.create(
     assert ("boundary.policy.denied", "code.run") in kinds_by_action
     assert all("secret-value" not in str(entry["arguments"]) for entry in entries)
     assert any(entry["arguments"].get("data") == "<redacted>" for entry in entries if entry["action"] == "artifacts.save")
+
+
+@pytest.mark.asyncio
+async def test_boundary_policy_middleware_guards_sdk_convenience_methods(tmp_path: Path) -> None:
+    audit = AuditLog()
+
+    def policy(request: BoundaryRequest, context: Any) -> PolicyDecision:
+        assert context.caller == "sdk"
+        if request.name == "artifacts.save" and request.arguments.get("name") == "secret.json":
+            return PolicyDecision.deny(rule_id="no-sdk-secrets", reason="SDK artifact is sensitive")
+        if request.name == "deps.add":
+            return PolicyDecision.deny(rule_id="locked-sdk-deps", reason="SDK dependency mutation is locked")
+        return PolicyDecision.allow(rule_id="allowed-sdk-boundary", reason="SDK boundary action is allowed")
+
+    runtime = CodeRuntime.local(
+        tmp_path / ".marionette",
+        venv="none",
+        storage=FileStorage(tmp_path / "storage", workspace_id="prod", allow_runtime_deps=True),
+        boundary_middleware=[boundary_policy_middleware(policy, audit_log=audit)],
+    )
+
+    public_artifact = await runtime.save_artifact("public.json", {"value": "ok"})
+    created_workflow = await runtime.create_workflow(
+        name="sdk_summary",
+        source='''async def run() -> str:
+    return "summary"
+''',
+    )
+    with pytest.raises(BoundaryPolicyDeniedError, match="no-sdk-secrets"):
+        await runtime.save_artifact("secret.json", {"token": "secret-value"})
+    with pytest.raises(BoundaryPolicyDeniedError, match="locked-sdk-deps"):
+        await runtime.add_dep("requests")
+
+    assert public_artifact["name"] == "public.json"
+    assert created_workflow["name"] == "sdk_summary"
+    kinds_by_action = [(entry["kind"], entry["action"]) for entry in audit.entries()]
+    assert ("boundary.call.completed", "artifacts.save") in kinds_by_action
+    assert ("boundary.call.completed", "workflows.create") in kinds_by_action
+    assert ("boundary.policy.denied", "artifacts.save") in kinds_by_action
+    assert ("boundary.policy.denied", "deps.add") in kinds_by_action
+    assert all(entry["caller"] == "sdk" for entry in audit.entries())
+
+
+@pytest.mark.asyncio
+async def test_sdk_convenience_internal_refresh_and_sync_do_not_reenter_interpreter_policy(tmp_path: Path) -> None:
+    audit = AuditLog()
+
+    def policy(request: BoundaryRequest, context: Any) -> PolicyDecision:
+        if context.caller == "interpreter" and request.name in {"workflows.list", "deps.list"}:
+            return PolicyDecision.deny(rule_id="no-interpreter-refresh", reason="internal SDK maintenance only")
+        return PolicyDecision.allow(rule_id="allowed", reason="allowed")
+
+    runtime = CodeRuntime.local(
+        tmp_path / ".marionette",
+        venv="none",
+        storage=FileStorage(tmp_path / "storage", workspace_id="prod", allow_runtime_deps=True),
+        boundary_middleware=[boundary_policy_middleware(policy, audit_log=audit)],
+    )
+
+    async with runtime:
+        created = await runtime.create_workflow(
+            name="sdk_ok",
+            source='''async def run() -> str:
+    return "ok"
+''',
+        )
+        synced = await runtime.add_dep("packaging")
+        invoked = await runtime.run("await workflows.sdk_ok()", timeout=10.0)
+        imported = await runtime.run('from packaging.version import parse\nstr(parse("2.0"))', timeout=10.0)
+
+    assert created["name"] == "sdk_ok"
+    assert synced["package"] == "packaging"
+    assert synced["failed"] == []
+    assert invoked.value == "ok"
+    assert imported.value == "2.0"
+    assert not any(entry["kind"] == "boundary.policy.denied" for entry in audit.entries())
 
 
 @pytest.mark.asyncio

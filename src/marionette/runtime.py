@@ -288,6 +288,112 @@ class CodeRuntime:
         timeout = self.default_timeout if timeout is None else timeout
         return collect_events([event async for event in self.stream(code, timeout=timeout)])
 
+    async def list_tools(self) -> list[dict[str, Any]]:
+        return await self._call_sdk_boundary("tools", "list", {})
+
+    async def search_tools(self, query: str, *, limit: int = 10) -> list[dict[str, Any]]:
+        return await self._call_sdk_boundary("tools", "search", {"query": query, "limit": limit})
+
+    async def list_workflows(self) -> list[dict[str, Any]]:
+        return await self._call_sdk_boundary("workflows", "list", {})
+
+    async def search_workflows(self, query: str, *, limit: int = 5) -> list[dict[str, Any]]:
+        return await self._call_sdk_boundary(
+            "workflows",
+            "search",
+            {"query": query, "limit": limit},
+        )
+
+    async def get_workflow(self, name: str) -> dict[str, Any] | None:
+        return await self._call_sdk_boundary("workflows", "get", {"name": name})
+
+    async def create_workflow(
+        self,
+        *,
+        name: str,
+        source: str,
+        description: str = "",
+        tags: list[str] | tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        created = await self._call_sdk_boundary(
+            "workflows",
+            "create",
+            {"name": name, "source": source, "description": description, "tags": list(tags)},
+        )
+        await self._refresh_workflow_bindings_if_running()
+        return created
+
+    async def update_workflow(
+        self,
+        name: str,
+        *,
+        source: str | None = None,
+        description: str | None = None,
+        tags: list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        updated = await self._call_sdk_boundary(
+            "workflows",
+            "update",
+            {"name": name, "source": source, "description": description, "tags": None if tags is None else list(tags)},
+        )
+        await self._refresh_workflow_bindings_if_running()
+        return updated
+
+    async def delete_workflow(self, name: str) -> bool:
+        deleted = await self._call_sdk_boundary("workflows", "delete", {"name": name})
+        if deleted:
+            await self._refresh_workflow_bindings_if_running()
+        return deleted
+
+    async def list_artifacts(self) -> list[dict[str, Any]]:
+        return await self._call_sdk_boundary("artifacts", "list", {})
+
+    async def save_artifact(
+        self,
+        name: str,
+        data: Any,
+        *,
+        description: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return await self._call_sdk_boundary(
+            "artifacts",
+            "save",
+            {"name": name, "data": data, "description": description, "metadata": metadata or {}},
+        )
+
+    async def load_artifact(self, name: str) -> Any:
+        return await self._call_sdk_boundary("artifacts", "load", {"name": name})
+
+    async def get_artifact(self, name: str) -> dict[str, Any] | None:
+        return await self._call_sdk_boundary("artifacts", "get", {"name": name})
+
+    async def delete_artifact(self, name: str) -> None:
+        await self._call_sdk_boundary("artifacts", "delete", {"name": name})
+
+    async def list_deps(self) -> list[str]:
+        return await self._call_sdk_boundary("deps", "list", {})
+
+    async def add_dep(self, package: str) -> Any:
+        normalized = await self._call_sdk_boundary("deps", "add", {"package": package})
+        if self.is_running:
+            synced = await self._sync_deps_if_running()
+            return {"package": normalized, "synced": True, **dict(synced)}
+        return {
+            "package": normalized,
+            "synced": False,
+            "installed": [],
+            "already_present": [],
+            "failed": [],
+            "diagnostics": [],
+        }
+
+    async def remove_dep(self, package: str) -> bool:
+        return await self._call_sdk_boundary("deps", "remove", {"package": package})
+
+    async def deps_status(self) -> dict[str, Any]:
+        return await self._call_sdk_boundary("deps", "status", {})
+
     async def stream(self, code: str, *, timeout: float | None = None) -> AsyncIterator[RunEvent]:
         if self.boundary_middleware:
             async for event in self._stream_with_boundary(code, timeout=timeout):
@@ -392,6 +498,134 @@ class CodeRuntime:
             raise RuntimeError("Current executor session does not support interrupt")
         await interrupt()
 
+    def _require_workflows(self) -> WorkflowLibrary:
+        if self.workflows is None:
+            raise RuntimeError("No workflow library configured")
+        return self.workflows
+
+    def _require_artifacts(self) -> ArtifactStore:
+        if self.artifacts is None:
+            raise RuntimeError("No artifact store configured")
+        return self.artifacts
+
+    def _require_deps(self) -> DependencyManager:
+        if self.deps is None:
+            raise RuntimeError("No dependency manager configured")
+        return self.deps
+
+    async def _call_sdk_boundary(self, target: str, method: str, arguments: dict[str, Any]) -> Any:
+        request = BoundaryRequest(target=target, method=method, arguments=arguments)
+        context = BoundaryContext(caller="sdk", session_id=self.session_id)
+        return (await call_boundary(self.boundary_middleware, request, context, self._dispatch_sdk_boundary)).value
+
+    async def _dispatch_sdk_boundary(self, request: BoundaryRequest, context: BoundaryContext) -> BoundaryResult:
+        del context
+        if request.target == "tools":
+            if request.method == "list":
+                return BoundaryResult(list((await self.tool_registry.manifest()).get("tools", [])))
+            if request.method == "search":
+                records = list((await self.tool_registry.manifest()).get("tools", []))
+                return BoundaryResult(
+                    _search_records(
+                        records,
+                        str(request.arguments["query"]),
+                        limit=int(request.arguments.get("limit") or 10),
+                    )
+                )
+        if request.target == "workflows":
+            workflows = self._require_workflows()
+            if request.method == "list":
+                return BoundaryResult(workflows.list())
+            if request.method == "search":
+                return BoundaryResult(
+                    workflows.search(str(request.arguments["query"]), limit=int(request.arguments.get("limit") or 5))
+                )
+            if request.method == "get":
+                return BoundaryResult(workflows.get(str(request.arguments["name"])))
+            if request.method == "create":
+                return BoundaryResult(
+                    workflows.create(
+                        name=str(request.arguments["name"]),
+                        source=str(request.arguments["source"]),
+                        description=str(request.arguments.get("description") or ""),
+                        tags=list(request.arguments.get("tags") or ()),
+                    )
+                )
+            if request.method == "update":
+                return BoundaryResult(
+                    workflows.update(
+                        str(request.arguments["name"]),
+                        source=str(request.arguments["source"]) if request.arguments.get("source") is not None else None,
+                        description=str(request.arguments["description"])
+                        if request.arguments.get("description") is not None
+                        else None,
+                        tags=list(request.arguments["tags"]) if request.arguments.get("tags") is not None else None,
+                    )
+                )
+            if request.method == "delete":
+                return BoundaryResult(workflows.delete(str(request.arguments["name"])))
+        if request.target == "artifacts":
+            artifacts = self._require_artifacts()
+            if request.method == "list":
+                return BoundaryResult(artifacts.list())
+            if request.method == "save":
+                return BoundaryResult(
+                    artifacts.save(
+                        str(request.arguments["name"]),
+                        request.arguments.get("data"),
+                        description=str(request.arguments.get("description") or ""),
+                        metadata=dict(request.arguments.get("metadata") or {}),
+                    )
+                )
+            if request.method == "load":
+                return BoundaryResult(artifacts.load(str(request.arguments["name"])))
+            if request.method == "get":
+                return BoundaryResult(artifacts.get(str(request.arguments["name"])))
+            if request.method == "delete":
+                artifacts.delete(str(request.arguments["name"]))
+                return BoundaryResult(None)
+        if request.target == "deps":
+            deps = self._require_deps()
+            if request.method == "list":
+                return BoundaryResult(deps.list())
+            if request.method == "add":
+                return BoundaryResult(deps.add(str(request.arguments["package"])))
+            if request.method == "remove":
+                return BoundaryResult(deps.remove(str(request.arguments["package"])))
+            if request.method == "status":
+                return BoundaryResult(deps.status())
+        raise ValueError(f"Unsupported SDK boundary call {request.name}")
+
+    async def _refresh_workflow_bindings_if_running(self) -> None:
+        if not self.is_running:
+            return
+        refresh_manifest = getattr(self._session, "refresh_manifest", None)
+        if callable(refresh_manifest):
+            await refresh_manifest()
+            return
+        result = await self._run_internal("await workflows.refresh()")
+        if result.status != "ok":
+            message = result.error.message if result.error is not None else "workflow binding refresh failed"
+            raise RuntimeError(message)
+
+    async def _sync_deps_if_running(self) -> Any:
+        sync_dependencies = getattr(self._session, "sync_dependencies", None)
+        if callable(sync_dependencies):
+            return await sync_dependencies(self._require_deps().list(), timeout=self.default_timeout)
+        result = await self._run_internal("await deps.sync()")
+        if result.status != "ok":
+            message = result.error.message if result.error is not None else "dependency sync failed"
+            raise RuntimeError(message)
+        return result.value
+
+    async def _run_internal(self, code: str) -> RunResult:
+        if self._session is None:
+            raise RuntimeError("Runtime is not running")
+        run = getattr(self._session, "run", None)
+        if run is not None:
+            return await run(code, timeout=self.default_timeout)
+        return collect_events([event async for event in self._stream_unchecked(code, timeout=self.default_timeout)])
+
     def as_tool(
         self,
         *,
@@ -408,3 +642,30 @@ def _timeout_message(timeout: float | None) -> str:
     if timeout is None:
         return "Execution timed out"
     return f"Execution timed out after {timeout} seconds"
+
+
+def _search_records(records: list[dict[str, Any]], query: str, *, limit: int) -> list[dict[str, Any]]:
+    if limit <= 0:
+        return []
+    query_tokens = _tokens(query)
+    if not query_tokens:
+        return records[:limit]
+    scored: list[tuple[int, str, dict[str, Any]]] = []
+    for record in records:
+        text = " ".join(
+            [
+                str(record.get("name") or ""),
+                str(record.get("description") or ""),
+                str(record.get("namespace_description") or ""),
+                " ".join(map(str, record.get("tags") or ())),
+            ]
+        )
+        score = len(query_tokens & _tokens(text))
+        if score:
+            scored.append((score, str(record.get("name") or ""), record))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [record for _, _, record in scored[:limit]]
+
+
+def _tokens(text: str) -> set[str]:
+    return {token for token in text.lower().replace(".", " ").replace("_", " ").split() if token}

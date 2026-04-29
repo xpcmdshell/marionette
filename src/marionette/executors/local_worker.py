@@ -504,6 +504,10 @@ async def main() -> None:
             if message.get("type") == "init":
                 _install_runtime(dict(message.get("manifest") or {}))
                 _write({"id": request_id, "type": "ready"})
+            elif message.get("type") == "deps.sync":
+                packages = [str(package) for package in message.get("packages") or []]
+                value = await _install_packages(packages)
+                _write({"id": request_id, "type": "deps.sync.result", "value": value})
             elif message.get("type") == "exec":
                 result = await _execute(str(message.get("code") or ""), request_id=request_id)
                 _write({"id": request_id, "type": "exec.result", **result})

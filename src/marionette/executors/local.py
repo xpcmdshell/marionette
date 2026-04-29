@@ -144,6 +144,20 @@ class LocalSubprocessSession:
             manifest["workflows"] = self.workflows.list()
         await self.request({"type": "init", "manifest": manifest}, timeout=self.startup_timeout)
 
+    async def refresh_manifest(self) -> None:
+        await self.initialize()
+
+    async def sync_dependencies(self, packages: list[str], *, timeout: float | None) -> dict[str, Any]:
+        response = await self.request(
+            {"type": "deps.sync", "packages": packages},
+            timeout=timeout or self.startup_timeout,
+        )
+        if response.get("type") != "deps.sync.result":
+            raise RuntimeError(f"Unexpected dependency sync response: {response!r}")
+        if response.get("error"):
+            raise RuntimeError(str(response["error"]))
+        return dict(response.get("value") or {})
+
     async def run(self, code: str, *, timeout: float | None) -> RunResult:
         try:
             response = await self.request({"type": "exec", "code": code}, timeout=timeout or self.startup_timeout)

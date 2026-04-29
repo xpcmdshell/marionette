@@ -124,6 +124,13 @@ For local development only, `--insecure-local-dev` disables auth explicitly. To 
 marionette-satellite plan --image ghcr.io/acme/marionette-satellite:latest --auth-token "$MARIONETTE_AUTH_TOKEN"
 ```
 
+For a hosted deployment layout with Redis, secrets, health checks, and smoke validation, see:
+
+```bash
+docker compose -f examples/hosted_deployment/compose.yaml up --build
+python examples/hosted_deployment/smoke.py --auth-token "$MARIONETTE_AUTH_TOKEN" --redis-url redis://localhost:6379/0 --image marionette-satellite:local
+```
+
 Clients can then use:
 
 ```python

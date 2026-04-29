@@ -63,3 +63,11 @@ class CodeRuntime:
             async with self:
                 return await self.run(code, timeout=timeout)
         return await self._session.run(code, timeout=timeout)
+
+    async def restart(self) -> None:
+        if self._session is None:
+            return
+        restart = getattr(self._session, "restart", None)
+        if restart is None:
+            raise RuntimeError("Current executor session does not support restart")
+        await restart()

@@ -19,6 +19,7 @@ from marionette.tools import (
     load_tool_providers,
 )
 from marionette.executors.deno import DenoPyodideExecutor
+from marionette.executors.local import LocalSubprocessExecutor
 from marionette.workflows import (
     EmbeddingProvider,
     EmbeddingWorkflowSearch,
@@ -50,6 +51,7 @@ __all__ = [
     "FileWorkflowStore",
     "HTTPEndpoint",
     "HTTPToolProvider",
+    "LocalSubprocessExecutor",
     "MCPToolProvider",
     "MemoryArtifactStore",
     "MemoryDependencyStore",

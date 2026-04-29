@@ -55,6 +55,18 @@ async def test_runtime_as_tool_exposes_framework_neutral_callable_with_persisten
         "stdout": "",
         "stderr": "",
         "error": None,
+        "events": [
+            {
+                "kind": "run.started",
+                "data": {
+                    "code": 'counter = globals().get("counter", 0) + 1\nawait tools.math.double(value=21)',
+                    "timeout": 10.0,
+                },
+            },
+            {"kind": "tools.call.started", "data": {"target": "tools", "method": "call", "name": "math.double"}},
+            {"kind": "tools.call.completed", "data": {"target": "tools", "method": "call", "name": "math.double"}},
+            {"kind": "run.completed", "data": {"status": "ok", "value": 42, "stdout": "", "stderr": "", "error": None}},
+        ],
     }
     assert second["status"] == "ok"
     assert second["value"] == {"counter": 2}

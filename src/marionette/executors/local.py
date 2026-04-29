@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import venv
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -15,7 +16,7 @@ from uuid import uuid4
 
 from marionette.artifacts import ArtifactStore
 from marionette.dependencies import DependencyManager
-from marionette.results import ErrorInfo, RunResult
+from marionette.results import ErrorInfo, RunEvent, RunResult
 from marionette.sandbox import Sandbox
 from marionette.tools import ToolContext, ToolRegistry, ToolRequest
 from marionette.workflows import WorkflowLibrary
@@ -172,6 +173,67 @@ class LocalSubprocessSession:
             stderr=str(response.get("stderr", "")),
         )
 
+    async def stream(self, code: str, *, timeout: float | None) -> AsyncIterator[RunEvent]:
+        yield RunEvent(kind="run.started", data={"code": code, "timeout": timeout})
+        event_queue: asyncio.Queue[RunEvent] = asyncio.Queue()
+
+        async def enqueue_event(message: dict[str, Any]) -> None:
+            await event_queue.put(RunEvent(kind=str(message["kind"]), data=dict(message.get("data") or {})))
+
+        request = asyncio.create_task(
+            self.request(
+                {"type": "exec", "code": code},
+                timeout=timeout or self.startup_timeout,
+                on_event=enqueue_event,
+            )
+        )
+        while not request.done() or not event_queue.empty():
+            if event_queue.empty():
+                await asyncio.wait({request}, timeout=0.01)
+                continue
+            yield await event_queue.get()
+        try:
+            response = request.result()
+        except (TimeoutError, asyncio.TimeoutError):
+            await self._kill_process()
+            await self._restart_process()
+            yield RunEvent(
+                kind="run.completed",
+                data={
+                    "status": "timeout",
+                    "value": None,
+                    "stdout": "",
+                    "stderr": "",
+                    "error": {
+                        "kind": "timeout",
+                        "message": f"Execution timed out after {timeout} seconds",
+                        "traceback": None,
+                    },
+                },
+            )
+            return
+        if response.get("type") != "exec.result":
+            result = RunResult(
+                status="error",
+                error=ErrorInfo(kind="protocol", message=f"Unexpected response: {response!r}"),
+            )
+        elif response.get("error"):
+            result = RunResult(
+                status="error",
+                value=response.get("value"),
+                stdout=str(response.get("stdout", "")),
+                stderr=str(response.get("stderr", "")),
+                error=ErrorInfo(kind="execution", message=str(response["error"]), traceback=str(response["error"])),
+            )
+        else:
+            result = RunResult(
+                status="ok",
+                value=response.get("value"),
+                stdout=str(response.get("stdout", "")),
+                stderr=str(response.get("stderr", "")),
+            )
+        yield result.completed_event()
+
     async def restart(self) -> None:
         await self._kill_process()
         await self._restart_process()
@@ -185,7 +247,13 @@ class LocalSubprocessSession:
             pass
         await self._kill_process()
 
-    async def request(self, payload: dict[str, Any], *, timeout: float | None) -> dict[str, Any]:
+    async def request(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout: float | None,
+        on_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
         if self.process.stdin is None or self.process.stdout is None:
             raise RuntimeError("Local subprocess pipes are closed")
         request_id = str(payload.get("id") or uuid4())
@@ -201,17 +269,37 @@ class LocalSubprocessSession:
                         stderr = await self.process.stderr.read()
                     raise RuntimeError(f"Local worker exited: {stderr.decode(errors='replace')}")
                 message = _decode_json(json.loads(line))
+                if message.get("type") == "event":
+                    if on_event is not None:
+                        await on_event(message)
+                    continue
                 if message.get("type") == "host.call":
-                    await self._host_call(message)
+                    event_data = _host_call_event_data(message)
+                    if on_event is not None:
+                        await on_event(
+                            {
+                                "kind": f"{message.get('target')}.{message.get('method')}.started",
+                                "data": event_data,
+                            }
+                        )
+                    ok = await self._host_call(message)
+                    if on_event is not None:
+                        await on_event(
+                            {
+                                "kind": f"{message.get('target')}.{message.get('method')}.{'completed' if ok else 'failed'}",
+                                "data": event_data,
+                            }
+                        )
                     continue
                 if message.get("id") == request_id:
                     return message
 
         return await asyncio.wait_for(read_loop(), timeout=timeout)
 
-    async def _host_call(self, message: dict[str, Any]) -> None:
+    async def _host_call(self, message: dict[str, Any]) -> bool:
         if self.process.stdin is None:
             raise RuntimeError("Local subprocess stdin is closed")
+        ok = True
         try:
             target = message.get("target")
             method = message.get("method")
@@ -235,6 +323,7 @@ class LocalSubprocessSession:
                 raise ValueError(f"Unsupported host call {message!r}")
             response = {"id": message["id"], "type": "host.result", "ok": True, "value": value}
         except Exception as exc:
+            ok = False
             response = {
                 "id": message.get("id", "unknown"),
                 "type": "host.result",
@@ -243,6 +332,7 @@ class LocalSubprocessSession:
             }
         self.process.stdin.write((json.dumps(_encode_json(response)) + "\n").encode())
         await self.process.stdin.drain()
+        return ok
 
     def _artifact_call(self, method: str, kwargs: dict[str, Any]) -> Any:
         if self.artifacts is None:
@@ -370,3 +460,17 @@ def _decode_json(value: Any) -> Any:
     if isinstance(value, list):
         return [_decode_json(item) for item in value]
     return value
+
+
+def _host_call_event_data(message: dict[str, Any]) -> dict[str, Any]:
+    kwargs = dict(message.get("kwargs") or {})
+    data = {"target": str(message.get("target")), "method": str(message.get("method"))}
+    if message.get("target") == "tools" and "name" in kwargs:
+        data["name"] = str(kwargs["name"])
+    elif "name" in kwargs:
+        data["name"] = str(kwargs["name"])
+    elif "workflow_name" in kwargs:
+        data["name"] = str(kwargs["workflow_name"])
+    elif "package" in kwargs:
+        data["name"] = str(kwargs["package"])
+    return data

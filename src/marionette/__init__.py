@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from marionette.runtime import CodeRuntime
 from marionette.agent_tool import CodeExecutionTool, create_code_execution_tool
+from marionette.results import ErrorInfo, RunEvent, RunResult
 from marionette.sandbox import Sandbox
 from marionette.artifacts import ArtifactStore, FileArtifactStore, MemoryArtifactStore
 from marionette.dependencies import DependencyManager, DependencyStore, FileDependencyStore, MemoryDependencyStore
@@ -46,6 +47,7 @@ __all__ = [
     "DependencyStore",
     "EmbeddingProvider",
     "EmbeddingWorkflowSearch",
+    "ErrorInfo",
     "FileArtifactStore",
     "FileDependencyStore",
     "FileStorage",
@@ -60,6 +62,8 @@ __all__ = [
     "MemoryVectorStore",
     "MemoryWorkflowStore",
     "PythonToolProvider",
+    "RunEvent",
+    "RunResult",
     "Sandbox",
     "Storage",
     "ToolContext",

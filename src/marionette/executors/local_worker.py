@@ -29,6 +29,33 @@ def _write(message: dict[str, Any]) -> None:
     _control_stdout.flush()
 
 
+class _EventWriter(io.TextIOBase):
+    def __init__(self, *, request_id: str, kind: str) -> None:
+        self.request_id = request_id
+        self.kind = kind
+        self._buffer = ""
+        self._captured = io.StringIO()
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, text: str) -> int:
+        self._captured.write(text)
+        self._buffer += text
+        if "\n" in self._buffer:
+            self.flush()
+        return len(text)
+
+    def flush(self) -> None:
+        if not self._buffer:
+            return
+        _write({"id": self.request_id, "type": "event", "kind": self.kind, "data": {"text": self._buffer}})
+        self._buffer = ""
+
+    def getvalue(self) -> str:
+        return self._captured.getvalue()
+
+
 async def _read_message() -> dict[str, Any]:
     line = await asyncio.to_thread(sys.stdin.readline)
     if not line:
@@ -324,9 +351,9 @@ def _install_runtime(manifest: dict[str, Any]) -> None:
     _globals["deps"] = _Deps()
 
 
-async def _execute(code: str) -> dict[str, Any]:
-    stdout = io.StringIO()
-    stderr = io.StringIO()
+async def _execute(code: str, *, request_id: str) -> dict[str, Any]:
+    stdout = _EventWriter(request_id=request_id, kind="stdout")
+    stderr = _EventWriter(request_id=request_id, kind="stderr")
     value: Any = None
     error = None
     with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
@@ -352,6 +379,8 @@ async def _execute(code: str) -> dict[str, Any]:
                     await result
         except Exception:
             error = traceback.format_exc()
+    stdout.flush()
+    stderr.flush()
     return {
         "stdout": stdout.getvalue(),
         "stderr": stderr.getvalue(),
@@ -450,7 +479,7 @@ async def main() -> None:
                 _install_runtime(dict(message.get("manifest") or {}))
                 _write({"id": request_id, "type": "ready"})
             elif message.get("type") == "exec":
-                result = await _execute(str(message.get("code") or ""))
+                result = await _execute(str(message.get("code") or ""), request_id=request_id)
                 _write({"id": request_id, "type": "exec.result", **result})
             elif message.get("type") == "close":
                 _write({"id": request_id, "type": "ready"})

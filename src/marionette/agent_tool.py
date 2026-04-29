@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Any, Self
 
-from marionette.results import ErrorInfo, RunResult
+from marionette.results import ErrorInfo, RunEvent, RunResult
 
 
 DEFAULT_CODE_TOOL_INPUT_SCHEMA: dict[str, Any] = {
@@ -88,6 +88,7 @@ def serialize_run_result(result: RunResult) -> dict[str, Any]:
         "stdout": result.stdout,
         "stderr": result.stderr,
         "error": serialize_error(result.error),
+        "events": [serialize_event(event) for event in result.events],
     }
 
 
@@ -95,3 +96,7 @@ def serialize_error(error: ErrorInfo | None) -> dict[str, Any] | None:
     if error is None:
         return None
     return {"kind": error.kind, "message": error.message, "traceback": error.traceback}
+
+
+def serialize_event(event: RunEvent) -> dict[str, Any]:
+    return {"kind": event.kind, "data": dict(event.data)}

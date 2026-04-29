@@ -76,10 +76,15 @@ class DenoPyodideExecutor:
             "--no-prompt",
             "--cached-only",
             "--deny-env",
-            "--deny-run",
-            f"--allow-read={runner.parent},{deno_dir}",
-            f"--allow-write={deno_dir}",
         ]
+        if sandbox.commands == "allow":
+            argv.append("--allow-run")
+        else:
+            argv.append("--deny-run")
+        if sandbox.files == "allow":
+            argv.extend(["--allow-read", "--allow-write"])
+        else:
+            argv.extend([f"--allow-read={runner.parent},{deno_dir}", f"--allow-write={deno_dir}"])
         if sandbox.network == "deny":
             argv.append("--deny-net")
         elif sandbox.network == "deps-only":
@@ -88,6 +93,19 @@ class DenoPyodideExecutor:
             argv.append("--allow-net")
         argv.append(str(runner))
         return argv
+
+    def capabilities(self, sandbox: Sandbox | None = None) -> dict[str, Any]:
+        configured = sandbox or Sandbox.locked()
+        return {
+            "executor": "deno-pyodide",
+            "transport": "subprocess-json-rpc",
+            "enforced": {
+                "files": "allow" if configured.files == "allow" else "deno",
+                "network": "allow" if configured.network == "allow" else "deno",
+                "commands": "allow" if configured.commands == "allow" else "deno",
+                "resources": "timeout",
+            },
+        }
 
 
 @dataclass(slots=True)

@@ -28,6 +28,17 @@ await artifacts.save("quickstart.json", {"slug": slug, "workflow": workflow})
 """)
 ```
 
+For trusted local automation, `CodeRuntime.from_base(...)` and `CodeRuntime.local(...)` use a persistent local Python subprocess. For local hard sandboxing, use Deno/Pyodide:
+
+```python
+from marionette import CodeRuntime, Sandbox
+
+locked = CodeRuntime.sandboxed(".marionette-sandbox", sandbox=Sandbox.locked())
+open_for_host_access = CodeRuntime.sandboxed(".marionette-sandbox", sandbox=Sandbox.open())
+```
+
+Deno/Pyodide is the local sandbox path: locked mode uses Deno permissions to deny raw host file, network, and command access, while open mode intentionally allows that host access. Local subprocess execution remains the trusted convenience path and is not a hard adversarial sandbox.
+
 ## MCP/server path
 
 Expose the same runtime to MCP-style clients with one command:

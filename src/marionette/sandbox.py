@@ -12,3 +12,7 @@ class Sandbox:
     @classmethod
     def locked(cls) -> Sandbox:
         return cls(files="deny", network="deny", commands="deny")
+
+    @classmethod
+    def open(cls) -> Sandbox:
+        return cls(files="allow", network="allow", commands="allow")

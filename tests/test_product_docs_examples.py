@@ -55,6 +55,7 @@ def test_readme_documents_only_tested_product_paths() -> None:
 
     expected_fragments = [
         "CodeRuntime.from_base",
+        "CodeRuntime.sandboxed",
         "marionette-mcp --base",
         "marionette-store bootstrap",
         "marionette-satellite serve",
@@ -69,6 +70,7 @@ def test_readme_documents_only_tested_product_paths() -> None:
         "MARIONETTE_REDIS_URL",
         "copilot-container-demo",
         "how strongly raw file, network, and command access is isolated depends on the selected executor",
+        "Deno/Pyodide is the local sandbox path",
         "not a hard adversarial sandbox",
     ]
     for fragment in expected_fragments:

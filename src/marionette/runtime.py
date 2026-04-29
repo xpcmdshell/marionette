@@ -139,6 +139,56 @@ class CodeRuntime:
         )
 
     @classmethod
+    def sandboxed(
+        cls,
+        base: str | Path,
+        *,
+        deno_executable: str = "deno",
+        deno_dir: str | Path | None = None,
+        timeout: float | None = None,
+        startup_timeout: float = 120.0,
+        allow_runtime_deps: bool = True,
+        sync_deps_on_start: bool = False,
+        workspace_id: str = "default",
+        sandbox: Sandbox | None = None,
+        tools: list[ToolProvider] | tuple[ToolProvider, ...] = (),
+        middleware: list[ToolMiddleware] | tuple[ToolMiddleware, ...] = (),
+        storage: Storage | None = None,
+        artifacts: ArtifactStore | None = None,
+        workflows: WorkflowLibrary | None = None,
+        deps: DependencyManager | None = None,
+    ) -> Self:
+        from marionette.executors.deno import DenoPyodideExecutor
+
+        base_path = Path(base).expanduser().resolve()
+        base_path.mkdir(parents=True, exist_ok=True)
+        (base_path / "tools").mkdir(parents=True, exist_ok=True)
+        runtime_storage = storage or FileStorage(
+            base_path,
+            workspace_id=workspace_id,
+            allow_runtime_deps=allow_runtime_deps,
+            layout="flat" if workspace_id == "default" else "workspace",
+        )
+        discovered_tools = load_tool_providers(base_path / "tools")
+        runtime_executor = DenoPyodideExecutor(
+            deno_executable=deno_executable,
+            deno_dir=Path(deno_dir).expanduser().resolve() if deno_dir is not None else base_path / ".deno",
+            startup_timeout=startup_timeout,
+        )
+        return cls(
+            executor=runtime_executor,
+            sandbox=sandbox or Sandbox.locked(),
+            tools=(*discovered_tools, *tools),
+            middleware=middleware,
+            artifacts=artifacts,
+            workflows=workflows,
+            deps=deps,
+            storage=runtime_storage,
+            default_timeout=timeout,
+            sync_deps_on_start=sync_deps_on_start,
+        )
+
+    @classmethod
     def remote(
         cls,
         base_url: str,

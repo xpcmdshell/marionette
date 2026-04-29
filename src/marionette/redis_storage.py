@@ -1,0 +1,305 @@
+from __future__ import annotations
+
+import base64
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import PurePosixPath
+from typing import Any
+
+from marionette.artifacts import Artifact
+from marionette.dependencies import DependencyManager, _hash_packages, _normalize_package_spec, _package_base_name
+from marionette.storage import _validate_workspace_id
+from marionette.workflows import VectorStore, Workflow, WorkflowLibrary, WorkflowSearch, WorkflowStore
+
+
+@dataclass(frozen=True, slots=True)
+class RedisStorage:
+    client: Any | None = None
+    url: str | None = None
+    prefix: str = "marionette"
+    workspace_id: str = "default"
+    allow_runtime_deps: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "workspace_id", _validate_workspace_id(self.workspace_id))
+        object.__setattr__(self, "prefix", self.prefix.strip(":"))
+        if self.client is None:
+            object.__setattr__(self, "client", _redis_client(self.url or "redis://localhost:6379/0"))
+
+    @property
+    def key_prefix(self) -> str:
+        return f"{self.prefix}:workspaces:{self.workspace_id}"
+
+    def artifact_store(self) -> RedisArtifactStore:
+        return RedisArtifactStore(self.client, f"{self.key_prefix}:artifacts")
+
+    def workflow_store(self) -> RedisWorkflowStore:
+        return RedisWorkflowStore(self.client, f"{self.key_prefix}:workflows")
+
+    def workflow_library(self, *, search: WorkflowSearch | None = None) -> WorkflowLibrary:
+        return WorkflowLibrary(store=self.workflow_store(), search=search)
+
+    def dependency_store(self) -> RedisDependencyStore:
+        return RedisDependencyStore(self.client, f"{self.key_prefix}:deps")
+
+    def dependency_manager(self) -> DependencyManager:
+        return DependencyManager(store=self.dependency_store(), allow_runtime=self.allow_runtime_deps)
+
+    def vector_store(self) -> RedisVectorStore:
+        return RedisVectorStore(self.client, f"{self.key_prefix}:vectors")
+
+
+class RedisArtifactStore:
+    def __init__(self, client: Any, prefix: str) -> None:
+        self.client = client
+        self.prefix = prefix
+
+    def save(
+        self,
+        name: str,
+        data: Any,
+        *,
+        description: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        self._validate_name(name)
+        encoded, data_type = _encode_data(data)
+        created_at = datetime.now(UTC).isoformat()
+        tracked_metadata = {**(metadata or {}), "_data_type": data_type}
+        self.client.hset(self._data_key, name, json.dumps(encoded))
+        self.client.hset(
+            self._index_key,
+            name,
+            json.dumps({"description": description, "created_at": created_at, "metadata": tracked_metadata}),
+        )
+        return Artifact(
+            name=name,
+            path=name,
+            description=description,
+            created_at=created_at,
+            metadata={key: value for key, value in tracked_metadata.items() if not key.startswith("_")},
+        ).to_dict()
+
+    def register(
+        self,
+        name: str,
+        *,
+        data: Any,
+        description: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self.save(name, data, description=description, metadata=metadata)
+
+    def load(self, name: str) -> Any:
+        self._validate_name(name)
+        metadata = self._metadata(name)
+        raw = self.client.hget(self._data_key, name)
+        if metadata is None or raw is None:
+            raise FileNotFoundError(f"Artifact not found: {name}")
+        data_type = dict(metadata.get("metadata") or {}).get("_data_type", "text")
+        return _decode_data(json.loads(_text(raw)), str(data_type))
+
+    def exists(self, name: str) -> bool:
+        self._validate_name(name)
+        return bool(self.client.hexists(self._index_key, name) and self.client.hexists(self._data_key, name))
+
+    def get(self, name: str) -> dict[str, Any] | None:
+        self._validate_name(name)
+        metadata = self._metadata(name)
+        if metadata is None or not self.client.hexists(self._data_key, name):
+            return None
+        return Artifact(
+            name=name,
+            path=name,
+            description=str(metadata.get("description") or ""),
+            created_at=str(metadata.get("created_at") or ""),
+            metadata={key: value for key, value in dict(metadata.get("metadata") or {}).items() if not key.startswith("_")},
+        ).to_dict()
+
+    def list(self) -> list[dict[str, Any]]:
+        return [artifact for name in sorted(map(_text, self.client.hkeys(self._index_key))) if (artifact := self.get(name)) is not None]
+
+    def delete(self, name: str) -> None:
+        self._validate_name(name)
+        self.client.hdel(self._index_key, name)
+        self.client.hdel(self._data_key, name)
+
+    @property
+    def _index_key(self) -> str:
+        return f"{self.prefix}:index"
+
+    @property
+    def _data_key(self) -> str:
+        return f"{self.prefix}:data"
+
+    def _metadata(self, name: str) -> dict[str, Any] | None:
+        raw = self.client.hget(self._index_key, name)
+        return None if raw is None else dict(json.loads(_text(raw)))
+
+    def _validate_name(self, name: str) -> None:
+        resolved = PurePosixPath("/") / name
+        if ".." in resolved.parts:
+            raise ValueError(f"Artifact path escapes storage root: {name!r}")
+
+
+class RedisWorkflowStore:
+    def __init__(self, client: Any, prefix: str) -> None:
+        self.client = client
+        self.prefix = prefix
+
+    def save(self, workflow: Workflow) -> None:
+        self._validate_name(workflow.name)
+        self.client.hset(self._source_key, workflow.name, workflow.source)
+        self.client.hset(
+            self._metadata_key,
+            workflow.name,
+            json.dumps(
+                {
+                    "description": workflow.description,
+                    "created_at": workflow.created_at,
+                    "version": workflow.version,
+                    "tags": list(workflow.tags),
+                    "provenance": workflow.provenance or {},
+                }
+            ),
+        )
+
+    def load(self, name: str) -> Workflow | None:
+        self._validate_name(name)
+        source = self.client.hget(self._source_key, name)
+        if source is None:
+            return None
+        metadata = json.loads(_text(self.client.hget(self._metadata_key, name) or b"{}"))
+        return Workflow.from_source(
+            name=name,
+            source=_text(source),
+            description=str(metadata.get("description") or ""),
+            tags=list(metadata.get("tags") or ()),
+            version=int(metadata.get("version") or 1),
+            created_at=str(metadata.get("created_at")) if metadata.get("created_at") else None,
+            provenance=dict(metadata.get("provenance") or {"source": "redis", "created_by": "unknown"}),
+        )
+
+    def delete(self, name: str) -> bool:
+        self._validate_name(name)
+        deleted = self.client.hdel(self._source_key, name)
+        self.client.hdel(self._metadata_key, name)
+        return bool(deleted)
+
+    def list(self) -> list[Workflow]:
+        workflows = [self.load(name) for name in sorted(map(_text, self.client.hkeys(self._source_key)))]
+        return [workflow for workflow in workflows if workflow is not None]
+
+    @property
+    def _source_key(self) -> str:
+        return f"{self.prefix}:source"
+
+    @property
+    def _metadata_key(self) -> str:
+        return f"{self.prefix}:metadata"
+
+    def _validate_name(self, name: str) -> None:
+        if not name.isidentifier():
+            raise ValueError(f"Invalid workflow name: {name!r}")
+
+
+class RedisDependencyStore:
+    def __init__(self, client: Any, key: str) -> None:
+        self.client = client
+        self.key = key
+
+    def list(self) -> list[str]:
+        return sorted(map(_text, self.client.smembers(self.key)))
+
+    def add(self, package: str) -> str:
+        normalized = _normalize_package_spec(package)
+        base_name = _package_base_name(normalized)
+        for existing in self.list():
+            if _package_base_name(existing) == base_name:
+                self.client.srem(self.key, existing)
+        self.client.sadd(self.key, normalized)
+        return normalized
+
+    def remove(self, package: str) -> bool:
+        if not package or not package.strip():
+            return False
+        base_name = _package_base_name(package)
+        removed = False
+        for existing in self.list():
+            if _package_base_name(existing) == base_name:
+                removed = bool(self.client.srem(self.key, existing)) or removed
+        return removed
+
+    def clear(self) -> None:
+        self.client.delete(self.key)
+
+    def hash(self) -> str:
+        return _hash_packages(self.list())
+
+
+class RedisVectorStore:
+    def __init__(self, client: Any, key: str) -> None:
+        self.client = client
+        self.key = key
+
+    def get(self, *, workflow_name: str, part: str, fingerprint: str) -> list[float] | None:
+        raw = self.client.hget(self.key, _vector_key(workflow_name, part, fingerprint))
+        if raw is None:
+            return None
+        return list(map(float, json.loads(_text(raw))["vector"]))
+
+    def set(self, *, workflow_name: str, part: str, fingerprint: str, vector: list[float]) -> None:
+        self.client.hset(
+            self.key,
+            _vector_key(workflow_name, part, fingerprint),
+            json.dumps(
+                {
+                    "workflow_name": workflow_name,
+                    "part": part,
+                    "fingerprint": fingerprint,
+                    "vector": list(map(float, vector)),
+                }
+            ),
+        )
+
+    def prune(self, valid_keys: set[tuple[str, str, str]]) -> None:
+        valid = {_vector_key(*key) for key in valid_keys}
+        for key in list(map(_text, self.client.hkeys(self.key))):
+            if key not in valid:
+                self.client.hdel(self.key, key)
+
+    def list(self) -> list[dict[str, Any]]:
+        return [dict(json.loads(_text(value))) for _, value in sorted(self.client.hgetall(self.key).items())]
+
+
+def _redis_client(url: str) -> Any:
+    try:
+        import redis
+    except ImportError as exc:
+        raise ImportError("RedisStorage requires the redis extra: pip install 'marionette[redis]'") from exc
+    return redis.Redis.from_url(url)
+
+
+def _encode_data(data: Any) -> tuple[Any, str]:
+    if isinstance(data, bytes):
+        return {"base64": base64.b64encode(data).decode()}, "bytes"
+    if isinstance(data, dict | list):
+        return data, "json"
+    return str(data), "text"
+
+
+def _decode_data(data: Any, data_type: str) -> Any:
+    if data_type == "bytes":
+        return base64.b64decode(str(data["base64"]))
+    return data
+
+
+def _text(value: Any) -> str:
+    if isinstance(value, bytes):
+        return value.decode()
+    return str(value)
+
+
+def _vector_key(workflow_name: str, part: str, fingerprint: str) -> str:
+    return f"{workflow_name}:{part}:{fingerprint}"

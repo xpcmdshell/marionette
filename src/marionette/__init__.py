@@ -7,6 +7,7 @@ from marionette.sandbox import Sandbox
 from marionette.artifacts import ArtifactStore, FileArtifactStore, MemoryArtifactStore
 from marionette.dependencies import DependencyManager, DependencyStore, FileDependencyStore, MemoryDependencyStore
 from marionette.storage import FileStorage, Storage
+from marionette.redis_storage import RedisStorage
 from marionette.tools import (
     CLICommand,
     CLIToolProvider,
@@ -62,6 +63,7 @@ __all__ = [
     "MemoryVectorStore",
     "MemoryWorkflowStore",
     "PythonToolProvider",
+    "RedisStorage",
     "RunEvent",
     "RunResult",
     "Sandbox",

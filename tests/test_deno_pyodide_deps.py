@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -162,8 +163,9 @@ await deps.list()
             '''
 listed = await deps.list()
 sync_result = await deps.sync()
+status = await deps.status()
 from packaging.requirements import Requirement
-{"listed": listed, "name": Requirement("packaging").name, "failed": sync_result["failed"]}
+{"listed": listed, "name": Requirement("packaging").name, "failed": sync_result["failed"], "status": status}
 ''',
             timeout=120.0,
         )
@@ -171,5 +173,68 @@ from packaging.requirements import Requirement
     assert written.status == "ok"
     assert written.value == ["packaging"]
     assert read.status == "ok"
-    assert read.value == {"listed": ["packaging"], "name": "packaging", "failed": []}
+    assert read.value["listed"] == ["packaging"]
+    assert read.value["name"] == "packaging"
+    assert read.value["failed"] == []
+    assert read.value["status"] == {
+        "packages": ["packaging"],
+        "hash": "71669691cb0b0f1bf662939c0db0782fb1a71b103bba2564051bb58bf0e303e6",
+        "runtime_mutation": "disabled",
+        "store": "FileDependencyStore",
+        "metadata": {
+            "version": 1,
+            "packages": ["packaging"],
+            "hash": "71669691cb0b0f1bf662939c0db0782fb1a71b103bba2564051bb58bf0e303e6",
+        },
+    }
     assert (deps_path / "requirements.txt").read_text() == "packaging\n"
+    assert json.loads((deps_path / "requirements.lock.json").read_text()) == {
+        "version": 1,
+        "packages": ["packaging"],
+        "hash": "71669691cb0b0f1bf662939c0db0782fb1a71b103bba2564051bb58bf0e303e6",
+    }
+
+
+def test_dependency_status_regenerates_stale_file_lock_metadata(tmp_path: Path) -> None:
+    store = FileDependencyStore(tmp_path / "deps")
+    store.add("packaging")
+    store.requirements_path.write_text("idna\n")
+
+    status = DependencyManager(store=store).status()
+
+    assert status["packages"] == ["idna"]
+    assert status["metadata"] == {
+        "version": 1,
+        "packages": ["idna"],
+        "hash": "de30d2f3e9e48193e55188b7fece1776250f00f27d96c279c7e6afbf35b461e1",
+    }
+    assert json.loads(store.metadata_path.read_text()) == status["metadata"]
+
+
+def test_dependency_store_protocol_does_not_require_optional_metadata() -> None:
+    from marionette.dependencies import DependencyStore
+
+    class CustomStore:
+        def list(self) -> list[str]:
+            return []
+
+        def add(self, package: str) -> str:
+            return package
+
+        def remove(self, package: str) -> bool:
+            return False
+
+        def clear(self) -> None:
+            return None
+
+        def hash(self) -> str:
+            return ""
+
+    assert isinstance(CustomStore(), DependencyStore)
+
+
+def test_deno_micropip_fallback_snippet_uses_valid_top_level_await() -> None:
+    worker_source = Path("src/marionette/executors/deno_runner/worker.ts").read_text()
+
+    assert "import micropip\nawait micropip.install(__MARIONETTE_DEP_SPEC__)" in worker_source
+    assert "import micropip\n    await micropip.install(__MARIONETTE_DEP_SPEC__)" not in worker_source

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 
 _VALID_PACKAGE_PATTERN = re.compile(
@@ -68,12 +69,17 @@ class MemoryDependencyStore:
     def hash(self) -> str:
         return _hash_packages(self.list())
 
+    def metadata(self) -> dict[str, Any]:
+        packages = self.list()
+        return _dependency_metadata(packages)
+
 
 class FileDependencyStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path).resolve()
         self.path.mkdir(parents=True, exist_ok=True)
         self.requirements_path = self.path / "requirements.txt"
+        self.metadata_path = self.path / "requirements.lock.json"
 
     def list(self) -> list[str]:
         return sorted(self._read())
@@ -103,6 +109,15 @@ class FileDependencyStore:
     def hash(self) -> str:
         return _hash_packages(self.list())
 
+    def metadata(self) -> dict[str, Any]:
+        current = _dependency_metadata(self.list())
+        if self.metadata_path.exists():
+            persisted = dict(json.loads(self.metadata_path.read_text()))
+            if persisted == current:
+                return persisted
+        self.metadata_path.write_text(json.dumps(current, sort_keys=True, indent=2) + "\n")
+        return current
+
     def _read(self) -> set[str]:
         if not self.requirements_path.exists():
             return set()
@@ -114,8 +129,10 @@ class FileDependencyStore:
         return packages
 
     def _write(self, packages: set[str]) -> None:
-        content = "".join(f"{package}\n" for package in sorted(packages))
+        sorted_packages = sorted(packages)
+        content = "".join(f"{package}\n" for package in sorted_packages)
         self.requirements_path.write_text(content)
+        self.metadata_path.write_text(json.dumps(_dependency_metadata(sorted_packages), sort_keys=True, indent=2) + "\n")
 
 
 class DependencyManager:
@@ -155,6 +172,17 @@ class DependencyManager:
             )
         self.store.clear()
 
+    def status(self) -> dict[str, Any]:
+        packages = self.list()
+        metadata = self.store.metadata() if hasattr(self.store, "metadata") else _dependency_metadata(packages)
+        return {
+            "packages": packages,
+            "hash": _hash_packages(packages),
+            "runtime_mutation": "enabled" if self.allow_runtime else "disabled",
+            "store": type(self.store).__name__,
+            "metadata": metadata,
+        }
+
 
 def _normalize_package_spec(package: str) -> str:
     spec = package.strip()
@@ -189,3 +217,8 @@ def _validate_package_spec(package: str) -> None:
 
 def _hash_packages(packages: list[str]) -> str:
     return hashlib.sha256("\n".join(sorted(packages)).encode()).hexdigest()
+
+
+def _dependency_metadata(packages: list[str]) -> dict[str, Any]:
+    sorted_packages = sorted(packages)
+    return {"version": 1, "packages": sorted_packages, "hash": _hash_packages(sorted_packages)}

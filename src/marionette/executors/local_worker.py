@@ -299,6 +299,9 @@ class _Deps:
     async def list(self) -> Any:
         return await _call_deps("list", {})
 
+    async def status(self) -> Any:
+        return await _call_deps("status", {})
+
     async def add(self, package: str) -> Any:
         normalized = await _call_deps("add", {"package": package})
         return await _install_package(str(normalized))
@@ -311,9 +314,14 @@ class _Deps:
         return await _install_packages(list(packages))
 
 
-async def _install_package(spec: str) -> dict[str, list[str]]:
+async def _install_package(spec: str) -> dict[str, Any]:
     if not spec.strip():
-        return {"installed": [], "already_present": [], "failed": [spec]}
+        return {
+            "installed": [],
+            "already_present": [],
+            "failed": [spec],
+            "diagnostics": [{"package": spec, "error": "empty package spec"}],
+        }
     command = _install_command(spec)
     process = await asyncio.create_subprocess_exec(
         *command,
@@ -322,20 +330,35 @@ async def _install_package(spec: str) -> dict[str, list[str]]:
     )
     _stdout, _stderr = await process.communicate()
     if process.returncode == 0:
-        return {"installed": [spec], "already_present": [], "failed": []}
-    return {"installed": [], "already_present": [], "failed": [spec]}
+        return {"installed": [spec], "already_present": [], "failed": [], "diagnostics": []}
+    return {
+        "installed": [],
+        "already_present": [],
+        "failed": [spec],
+        "diagnostics": [
+            {
+                "package": spec,
+                "command": command,
+                "returncode": process.returncode,
+                "stdout_tail": _stdout.decode(errors="replace")[-4000:],
+                "stderr_tail": _stderr.decode(errors="replace")[-4000:],
+            }
+        ],
+    }
 
 
-async def _install_packages(packages: list[str]) -> dict[str, list[str]]:
+async def _install_packages(packages: list[str]) -> dict[str, Any]:
     installed: list[str] = []
     already_present: list[str] = []
     failed: list[str] = []
+    diagnostics: list[dict[str, Any]] = []
     for package in packages:
         result = await _install_package(package)
         installed.extend(result["installed"])
         already_present.extend(result["already_present"])
         failed.extend(result["failed"])
-    return {"installed": installed, "already_present": already_present, "failed": failed}
+        diagnostics.extend(result.get("diagnostics", []))
+    return {"installed": installed, "already_present": already_present, "failed": failed, "diagnostics": diagnostics}
 
 
 def _install_command(spec: str) -> list[str]:

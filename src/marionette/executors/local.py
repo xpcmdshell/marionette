@@ -437,6 +437,8 @@ class LocalSubprocessSession:
             raise RuntimeError("No dependency manager configured")
         if method == "list":
             return self.deps.list()
+        if method == "status":
+            return self.deps.status()
         if method == "add":
             return self.deps.add(str(kwargs["package"]))
         if method == "remove":

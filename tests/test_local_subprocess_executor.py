@@ -140,6 +140,28 @@ from packaging.version import parse
 
 
 @pytest.mark.asyncio
+async def test_local_dependency_sync_reports_install_failure_diagnostics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("UV_NO_INDEX", "1")
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+    runtime = CodeRuntime(
+        executor=LocalSubprocessExecutor(workdir=tmp_path / "work", venv="none"),
+        sandbox=Sandbox.locked(),
+        storage=FileStorage(tmp_path / "storage", workspace_id="deps", allow_runtime_deps=True),
+    )
+
+    async with runtime:
+        added = await runtime.run('await deps.add("marionette-missing-package")', timeout=30.0)
+
+    assert added.status == "ok"
+    assert added.value["installed"] == []
+    assert added.value["failed"] == ["marionette-missing-package"]
+    assert added.value["diagnostics"][0]["package"] == "marionette-missing-package"
+    assert added.value["diagnostics"][0]["returncode"] != 0
+    assert "marionette-missing-package" in " ".join(added.value["diagnostics"][0]["command"])
+    assert added.value["diagnostics"][0]["stderr_tail"] or added.value["diagnostics"][0]["stdout_tail"]
+
+
+@pytest.mark.asyncio
 async def test_local_subprocess_executor_recovers_from_timeout_and_can_restart(tmp_path: Path) -> None:
     runtime = CodeRuntime(
         executor=LocalSubprocessExecutor(workdir=tmp_path / "work", venv="none"),

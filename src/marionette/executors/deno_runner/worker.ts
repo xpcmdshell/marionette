@@ -367,6 +367,8 @@ function generateBindings(currentManifest: ToolManifest): string {
     "class _Deps:",
     "    async def list(self):",
     "        return await _marionette_call_deps('list', {})",
+    "    async def status(self):",
+    "        return await _marionette_call_deps('status', {})",
     "    async def add(self, package):",
     "        normalized = await _marionette_call_deps('add', {'package': package})",
     "        return await _marionette_install_package(normalized)",
@@ -391,16 +393,18 @@ async function ensureMicropipLoaded(): Promise<void> {
   micropipLoaded = true;
 }
 
-async function installPackage(spec: string): Promise<{ installed: string[]; already_present: string[]; failed: string[] }> {
+async function installPackage(spec: string): Promise<{ installed: string[]; already_present: string[]; failed: string[]; diagnostics: Record<string, unknown>[] }> {
   const packageSpec = String(spec ?? "").trim();
-  if (!packageSpec) return { installed: [], already_present: [], failed: [packageSpec] };
-  if (attemptedInstalls.has(packageSpec)) return { installed: [], already_present: [packageSpec], failed: [] };
+  if (!packageSpec) {
+    return { installed: [], already_present: [], failed: [packageSpec], diagnostics: [{ package: packageSpec, error: "empty package spec" }] };
+  }
+  if (attemptedInstalls.has(packageSpec)) return { installed: [], already_present: [packageSpec], failed: [], diagnostics: [] };
   if (/^[A-Za-z0-9._-]+$/.test(packageSpec)) {
     try {
       await pyodide.loadPackage(packageSpec.toLowerCase());
       attemptedInstalls.add(packageSpec);
-      return { installed: [packageSpec], already_present: [], failed: [] };
-    } catch {
+      return { installed: [packageSpec], already_present: [], failed: [], diagnostics: [] };
+    } catch (error) {
       // Fall back to micropip for packages that are not distributed with Pyodide.
     }
   }
@@ -412,23 +416,30 @@ import micropip
 await micropip.install(__MARIONETTE_DEP_SPEC__)
 `);
     attemptedInstalls.add(packageSpec);
-    return { installed: [packageSpec], already_present: [], failed: [] };
-  } catch {
-    return { installed: [], already_present: [], failed: [packageSpec] };
+    return { installed: [packageSpec], already_present: [], failed: [], diagnostics: [] };
+  } catch (error) {
+    return {
+      installed: [],
+      already_present: [],
+      failed: [packageSpec],
+      diagnostics: [{ package: packageSpec, error: error instanceof Error ? error.message : String(error) }],
+    };
   }
 }
 
-async function installPackages(specs: string[]): Promise<{ installed: string[]; already_present: string[]; failed: string[] }> {
+async function installPackages(specs: string[]): Promise<{ installed: string[]; already_present: string[]; failed: string[]; diagnostics: Record<string, unknown>[] }> {
   const installed: string[] = [];
   const already_present: string[] = [];
   const failed: string[] = [];
+  const diagnostics: Record<string, unknown>[] = [];
   for (const spec of specs ?? []) {
     const result = await installPackage(String(spec ?? ""));
     installed.push(...result.installed);
     already_present.push(...result.already_present);
     failed.push(...result.failed);
+    diagnostics.push(...result.diagnostics);
   }
-  return { installed, already_present, failed };
+  return { installed, already_present, failed, diagnostics };
 }
 
 function splitToolName(name: string): [string, string] {

@@ -8,7 +8,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from marionette.artifacts import Artifact
-from marionette.dependencies import DependencyManager, _hash_packages, _normalize_package_spec, _package_base_name
+from marionette.dependencies import DependencyManager, _dependency_metadata, _hash_packages, _normalize_package_spec, _package_base_name
 from marionette.storage import _validate_workspace_id
 from marionette.workflows import VectorStore, Workflow, WorkflowLibrary, WorkflowSearch, WorkflowStore
 
@@ -242,6 +242,9 @@ class RedisDependencyStore:
 
     def hash(self) -> str:
         return _hash_packages(self.list())
+
+    def metadata(self) -> dict[str, Any]:
+        return _dependency_metadata(self.list())
 
 
 class RedisVectorStore:

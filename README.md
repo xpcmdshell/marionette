@@ -97,6 +97,12 @@ marionette-store pull --target redis://localhost:6379/0 --redis-prefix shared --
 
 The CLI is deterministic JSON output by design so CI can review agent-created workflows, dependency files, declarative tool definitions, and artifacts before promotion.
 
+## Dependency reproducibility and diagnostics
+
+Dependencies are explicit runtime state. Agent code can inspect the reproducible configured set with `await deps.status()`, which reports packages, a stable hash, the dependency store, whether runtime mutation is enabled, and persisted metadata. File workspaces write that metadata to `requirements.lock.json` beside `requirements.txt`.
+
+Install and sync calls return structured results with `installed`, `already_present`, `failed`, and `diagnostics` fields so production logs can retain the package, command, return code, and installer output tail for failed local installs. Runtime mutation remains disabled unless the embedding app or CLI enables it.
+
 ## Remote satellite/container path
 
 For stronger deployment boundaries, run an authenticated satellite and connect clients with `CodeRuntime.remote(...)`:

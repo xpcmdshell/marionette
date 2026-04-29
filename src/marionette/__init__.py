@@ -8,6 +8,7 @@ from marionette.artifacts import ArtifactStore, FileArtifactStore, MemoryArtifac
 from marionette.dependencies import DependencyManager, DependencyStore, FileDependencyStore, MemoryDependencyStore
 from marionette.storage import FileStorage, Storage
 from marionette.redis_storage import RedisStorage
+from marionette.mcp_server import MarionetteMCPServer, create_mcp_server
 from marionette.tools import (
     CLICommand,
     CLIToolProvider,
@@ -58,6 +59,7 @@ __all__ = [
     "HTTPToolProvider",
     "LocalSubprocessExecutor",
     "MCPToolProvider",
+    "MarionetteMCPServer",
     "MemoryArtifactStore",
     "MemoryDependencyStore",
     "MemoryVectorStore",
@@ -77,6 +79,7 @@ __all__ = [
     "WorkflowSearch",
     "WorkflowStore",
     "create_code_execution_tool",
+    "create_mcp_server",
     "SentenceTransformerEmbedder",
     "load_tool_providers",
 ]

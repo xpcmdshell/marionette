@@ -5,6 +5,7 @@ import asyncio
 import base64
 import contextlib
 import io
+import inspect
 import json
 import pathlib
 import shutil
@@ -360,22 +361,24 @@ async def _execute(code: str, *, request_id: str) -> dict[str, Any]:
         try:
             tree = ast.parse(code)
             if tree.body and isinstance(tree.body[-1], ast.Expr):
-                statements = tree.body[:-1]
                 expression = tree.body[-1].value
-                if statements:
-                    module = ast.Module(body=statements, type_ignores=[])
-                    compiled = compile(module, "<marionette-local>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
-                    result = eval(compiled, _globals, _globals)
-                    if asyncio.iscoroutine(result):
-                        await result
-                expr = compile(ast.Expression(expression), "<marionette-local>", "eval", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
-                value = eval(expr, _globals, _globals)
-                if asyncio.iscoroutine(value):
-                    value = await value
+                tree.body[-1] = ast.copy_location(
+                    ast.Assign(
+                        targets=[ast.Name(id="__marionette_last_value__", ctx=ast.Store())],
+                        value=expression,
+                    ),
+                    tree.body[-1],
+                )
+                ast.fix_missing_locations(tree)
+                compiled = compile(tree, "<marionette-local>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+                result = eval(compiled, _globals, _globals)
+                if inspect.isawaitable(result):
+                    await result
+                value = _globals.pop("__marionette_last_value__", None)
             else:
                 compiled = compile(tree, "<marionette-local>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
                 result = eval(compiled, _globals, _globals)
-                if asyncio.iscoroutine(result):
+                if inspect.isawaitable(result):
                     await result
         except Exception:
             error = traceback.format_exc()

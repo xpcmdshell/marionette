@@ -1,0 +1,107 @@
+# Marionette
+
+Marionette is a Python code-mode runtime for agents. Agent-written Python runs in a persistent interpreter with developer-configured capabilities such as generated tool bindings, workflows, artifacts, dependencies, and middleware; how strongly raw file, network, and command access is isolated depends on the selected executor.
+
+The public API is intentionally small for the common path and explicit for production. Use `CodeRuntime.from_base(...)` for a one-directory local workspace, `marionette-mcp --base ...` for MCP-capable clients, `marionette-satellite serve ...` for authenticated remote execution, and `marionette-store ...` for reviewing or promoting persisted state.
+
+## Local quickstart
+
+The shortest path is a workspace directory with optional `tools/`, `workflows/`, `artifacts/`, and `requirements.txt` entries. This executable example seeds a CLI tool and workflow, runs code through generated bindings, writes an artifact, and prints the persisted result:
+
+```bash
+python examples/quickstart.py --workspace .marionette
+```
+
+The same shape embedded in your app:
+
+```python
+from marionette import CodeRuntime
+
+runtime = CodeRuntime.from_base(".marionette", venv="managed")
+
+async with runtime:
+    result = await runtime.run("""
+slug = await tools.text.slugify(text="Hello Docs")
+workflow = await workflows.format_report(slug=slug)
+await artifacts.save("quickstart.json", {"slug": slug, "workflow": workflow})
+{"slug": slug, "workflow": workflow}
+""")
+```
+
+## MCP/server path
+
+Expose the same runtime to MCP-style clients with one command:
+
+```bash
+marionette-mcp --base .marionette
+```
+
+The command supports stdio by default and can also serve HTTP with `/health`, `/tools`, and `/rpc`. Use flags to choose local, Deno/Pyodide, or remote-satellite execution; file or Redis storage; workspace IDs; dependency policy; timeout; sandbox policy; and authentication for remote execution.
+
+## Storage review and promotion
+
+Operators can inspect, diff, copy, and pull reviewable workspace state with the storage CLI:
+
+```bash
+marionette-store bootstrap --source ./reviewed-state --target .marionette --type all --clear
+marionette-store list --target .marionette --type all
+marionette-store diff --source ./reviewed-state --target .marionette --type all
+marionette-store pull --target .marionette --dest ./review-copy --type all
+```
+
+The CLI is deterministic JSON output by design so CI can review agent-created workflows, dependency files, tools, and artifacts before promotion.
+
+## Remote satellite/container path
+
+For stronger deployment boundaries, run an authenticated satellite and connect clients with `CodeRuntime.remote(...)`:
+
+```bash
+export MARIONETTE_AUTH_TOKEN="$(python - <<'PY'
+import secrets
+print(secrets.token_urlsafe(32))
+PY
+)"
+marionette-satellite serve --host 127.0.0.1 --port 8765 --storage-root .marionette-satellite
+```
+
+For local development only, `--insecure-local-dev` disables auth explicitly. To generate container argv without shell interpolation:
+
+```bash
+marionette-satellite plan --image ghcr.io/acme/marionette-satellite:latest --auth-token "$MARIONETTE_AUTH_TOKEN"
+```
+
+Clients can then use:
+
+```python
+import os
+
+from marionette import CodeRuntime
+
+runtime = CodeRuntime.remote(
+    base_url="http://127.0.0.1:8765",
+    auth_token=os.environ["MARIONETTE_AUTH_TOKEN"],
+)
+```
+
+## Production policy and audit
+
+`policy_middleware` lets you approve, deny, rewrite, and audit boundary calls before providers execute. This example proves allowed and denied tool calls and prints the structured audit evidence:
+
+```bash
+python examples/production_policy.py --workspace .marionette-production
+```
+
+For health and readiness reporting, use `check_runtime_health(runtime)` to report configured storage, tools, workflows, dependency policy, and executor capability evidence without leaking secrets.
+
+## Copilot SDK integration
+
+The Copilot SDK example exposes Marionette as one real agent tool and has a deterministic smoke path for environments without live Copilot credentials:
+
+```bash
+python examples/copilot_sdk_agent/agent.py --smoke --workspace .marionette-copilot
+python examples/copilot_sdk_agent/agent.py --smoke --satellite --workspace .marionette-copilot-remote
+```
+
+## Capability boundaries
+
+Marionette separates requested policy from what an executor can actually enforce. Local subprocess execution is useful for trusted or semi-trusted developer workflows and policy-mediated capabilities, but it is not a hard adversarial sandbox for raw Python file, network, or process escapes. Deno/Pyodide and remote satellite/container deployments provide stronger isolation stories and report their supported enforcement boundaries through runtime capabilities and health checks.

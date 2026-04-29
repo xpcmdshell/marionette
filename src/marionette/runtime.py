@@ -79,9 +79,14 @@ class CodeRuntime:
 
     async def stream(self, code: str, *, timeout: float | None = None) -> AsyncIterator[RunEvent]:
         if self._session is None:
-            async with self:
-                async for event in self.stream(code, timeout=timeout):
-                    yield event
+            try:
+                async with self:
+                    async for event in self.stream(code, timeout=timeout):
+                        yield event
+            except Exception as exc:
+                kind = str(getattr(exc, "kind", type(exc).__name__))
+                yield RunEvent(kind="run.started", data={"code": code, "timeout": timeout})
+                yield RunResult(status="error", error=ErrorInfo(kind=kind, message=str(exc))).completed_event()
             return
         stream = getattr(self._session, "stream", None)
         if stream is not None:

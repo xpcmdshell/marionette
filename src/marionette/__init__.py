@@ -24,6 +24,8 @@ from marionette.tools import (
 )
 from marionette.executors.deno import DenoPyodideExecutor
 from marionette.executors.local import LocalSubprocessExecutor
+from marionette.executors.remote import ContainerRunPlan, RemoteSatelliteExecutor
+from marionette.satellite import SatelliteServer
 from marionette.workflows import (
     EmbeddingProvider,
     EmbeddingWorkflowSearch,
@@ -44,6 +46,7 @@ __all__ = [
     "CLIToolProvider",
     "CodeExecutionTool",
     "CodeRuntime",
+    "ContainerRunPlan",
     "DenoPyodideExecutor",
     "DependencyManager",
     "DependencyStore",
@@ -66,9 +69,11 @@ __all__ = [
     "MemoryWorkflowStore",
     "PythonToolProvider",
     "RedisStorage",
+    "RemoteSatelliteExecutor",
     "RunEvent",
     "RunResult",
     "Sandbox",
+    "SatelliteServer",
     "Storage",
     "ToolContext",
     "ToolProvider",

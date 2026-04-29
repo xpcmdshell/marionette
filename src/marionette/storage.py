@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from marionette.artifacts import ArtifactStore, FileArtifactStore
 from marionette.dependencies import DependencyManager, DependencyStore, FileDependencyStore
@@ -35,9 +35,14 @@ class FileStorage:
     root: Path | str
     workspace_id: str = "default"
     allow_runtime_deps: bool = False
+    layout: Literal["workspace", "flat"] = "workspace"
 
     def __post_init__(self) -> None:
         workspace_id = _validate_workspace_id(self.workspace_id)
+        if self.layout not in {"workspace", "flat"}:
+            raise ValueError("layout must be 'workspace' or 'flat'")
+        if self.layout == "flat" and workspace_id != "default":
+            raise ValueError("flat file storage layout only supports the default workspace_id")
         root = Path(self.root).resolve()
         object.__setattr__(self, "root", root)
         object.__setattr__(self, "workspace_id", workspace_id)
@@ -49,6 +54,8 @@ class FileStorage:
 
     @property
     def workspace_path(self) -> Path:
+        if self.layout == "flat" and self.workspace_id == "default":
+            return Path(self.root)
         return Path(self.root) / "workspaces" / self.workspace_id
 
     @property
@@ -61,6 +68,8 @@ class FileStorage:
 
     @property
     def deps_path(self) -> Path:
+        if self.layout == "flat" and self.workspace_id == "default":
+            return Path(self.root)
         return self.workspace_path / "deps"
 
     @property

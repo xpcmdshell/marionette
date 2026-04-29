@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from types import TracebackType
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any, Self
@@ -9,8 +10,8 @@ from marionette.results import ErrorInfo, RunEvent, RunResult, collect_events
 from marionette.sandbox import Sandbox
 from marionette.artifacts import ArtifactStore
 from marionette.dependencies import DependencyManager
-from marionette.storage import Storage
-from marionette.tools import ToolProvider, ToolRegistry, ToolMiddleware
+from marionette.storage import FileStorage, Storage
+from marionette.tools import ToolProvider, ToolRegistry, ToolMiddleware, load_tool_providers
 from marionette.workflows import WorkflowLibrary
 
 if TYPE_CHECKING:
@@ -29,6 +30,8 @@ class CodeRuntime:
         workflows: WorkflowLibrary | None = None,
         deps: DependencyManager | None = None,
         storage: Storage | None = None,
+        default_timeout: float | None = None,
+        sync_deps_on_start: bool = False,
     ) -> None:
         self.executor = executor
         self.sandbox = sandbox or Sandbox.locked()
@@ -37,8 +40,137 @@ class CodeRuntime:
         self.artifacts = artifacts if artifacts is not None else storage.artifact_store() if storage is not None else None
         self.workflows = workflows if workflows is not None else storage.workflow_library() if storage is not None else None
         self.deps = deps if deps is not None else storage.dependency_manager() if storage is not None else None
+        self.default_timeout = default_timeout
+        self.sync_deps_on_start = sync_deps_on_start
         self.session_id = f"session-{uuid4()}"
         self._session: Any | None = None
+
+    @classmethod
+    def from_base(
+        cls,
+        base: str | Path,
+        *,
+        venv: str = "managed",
+        python: str | Path | None = None,
+        workdir: str | Path | None = None,
+        startup_timeout: float = 30.0,
+        timeout: float | None = None,
+        allow_runtime_deps: bool = True,
+        sync_deps_on_start: bool = False,
+        workspace_id: str = "default",
+        sandbox: Sandbox | None = None,
+        tools: list[ToolProvider] | tuple[ToolProvider, ...] = (),
+        middleware: list[ToolMiddleware] | tuple[ToolMiddleware, ...] = (),
+        storage: Storage | None = None,
+        artifacts: ArtifactStore | None = None,
+        workflows: WorkflowLibrary | None = None,
+        deps: DependencyManager | None = None,
+    ) -> Self:
+        return cls.local(
+            base,
+            venv=venv,
+            python=python,
+            workdir=workdir,
+            startup_timeout=startup_timeout,
+            timeout=timeout,
+            allow_runtime_deps=allow_runtime_deps,
+            sync_deps_on_start=sync_deps_on_start,
+            workspace_id=workspace_id,
+            sandbox=sandbox,
+            tools=tools,
+            middleware=middleware,
+            storage=storage,
+            artifacts=artifacts,
+            workflows=workflows,
+            deps=deps,
+        )
+
+    @classmethod
+    def local(
+        cls,
+        base: str | Path,
+        *,
+        venv: str = "managed",
+        python: str | Path | None = None,
+        workdir: str | Path | None = None,
+        startup_timeout: float = 30.0,
+        timeout: float | None = None,
+        allow_runtime_deps: bool = True,
+        sync_deps_on_start: bool = False,
+        workspace_id: str = "default",
+        sandbox: Sandbox | None = None,
+        tools: list[ToolProvider] | tuple[ToolProvider, ...] = (),
+        middleware: list[ToolMiddleware] | tuple[ToolMiddleware, ...] = (),
+        storage: Storage | None = None,
+        artifacts: ArtifactStore | None = None,
+        workflows: WorkflowLibrary | None = None,
+        deps: DependencyManager | None = None,
+        executor: Any | None = None,
+    ) -> Self:
+        from marionette.executors.local import LocalSubprocessExecutor
+
+        base_path = Path(base).expanduser().resolve()
+        base_path.mkdir(parents=True, exist_ok=True)
+        (base_path / "tools").mkdir(parents=True, exist_ok=True)
+        runtime_storage = storage or FileStorage(
+            base_path,
+            workspace_id=workspace_id,
+            allow_runtime_deps=allow_runtime_deps,
+            layout="flat" if workspace_id == "default" else "workspace",
+        )
+        discovered_tools = load_tool_providers(base_path / "tools")
+        runtime_executor = executor or LocalSubprocessExecutor(
+            workdir=workdir or base_path / "work",
+            venv=venv,
+            python=python,
+            startup_timeout=startup_timeout,
+        )
+        return cls(
+            executor=runtime_executor,
+            sandbox=sandbox,
+            tools=(*discovered_tools, *tools),
+            middleware=middleware,
+            artifacts=artifacts,
+            workflows=workflows,
+            deps=deps,
+            storage=runtime_storage,
+            default_timeout=timeout,
+            sync_deps_on_start=sync_deps_on_start,
+        )
+
+    @classmethod
+    def remote(
+        cls,
+        base_url: str,
+        *,
+        auth_token: str | None = None,
+        request_timeout: float = 30.0,
+        timeout: float | None = None,
+        sandbox: Sandbox | None = None,
+        executor: Any | None = None,
+        tools: list[ToolProvider] | tuple[ToolProvider, ...] = (),
+        middleware: list[ToolMiddleware] | tuple[ToolMiddleware, ...] = (),
+        artifacts: ArtifactStore | None = None,
+        workflows: WorkflowLibrary | None = None,
+        deps: DependencyManager | None = None,
+        storage: Storage | None = None,
+        sync_deps_on_start: bool = False,
+    ) -> Self:
+        from marionette.executors.remote import RemoteSatelliteExecutor
+
+        return cls(
+            executor=executor
+            or RemoteSatelliteExecutor(base_url=base_url, auth_token=auth_token, request_timeout=request_timeout),
+            sandbox=sandbox,
+            tools=tools,
+            middleware=middleware,
+            artifacts=artifacts,
+            workflows=workflows,
+            deps=deps,
+            storage=storage,
+            default_timeout=timeout,
+            sync_deps_on_start=sync_deps_on_start,
+        )
 
     @property
     def is_running(self) -> bool:
@@ -58,6 +190,16 @@ class CodeRuntime:
                 workflows=self.workflows,
                 deps=self.deps,
             )
+            if self.sync_deps_on_start and self.deps is not None:
+                try:
+                    result = await self._session.run("await deps.sync()", timeout=self.default_timeout)
+                    if result.status != "ok":
+                        message = result.error.message if result.error is not None else "dependency sync failed"
+                        raise RuntimeError(message)
+                except Exception:
+                    await self._session.close()
+                    self._session = None
+                    raise
         return self
 
     async def __aexit__(
@@ -78,6 +220,7 @@ class CodeRuntime:
         return collect_events([event async for event in self.stream(code, timeout=timeout)])
 
     async def stream(self, code: str, *, timeout: float | None = None) -> AsyncIterator[RunEvent]:
+        timeout = self.default_timeout if timeout is None else timeout
         if self._session is None:
             try:
                 async with self:
@@ -99,7 +242,7 @@ class CodeRuntime:
         except TimeoutError:
             result = RunResult(
                 status="timeout",
-                error=ErrorInfo(kind="timeout", message=f"Execution timed out after {timeout} seconds"),
+                error=ErrorInfo(kind="timeout", message=_timeout_message(timeout)),
             )
         except Exception as exc:
             result = RunResult(status="error", error=ErrorInfo(kind=type(exc).__name__, message=str(exc)))
@@ -134,3 +277,9 @@ class CodeRuntime:
         from marionette.agent_tool import create_code_execution_tool
 
         return create_code_execution_tool(self, name=name, description=description, timeout=timeout)
+
+
+def _timeout_message(timeout: float | None) -> str:
+    if timeout is None:
+        return "Execution timed out"
+    return f"Execution timed out after {timeout} seconds"

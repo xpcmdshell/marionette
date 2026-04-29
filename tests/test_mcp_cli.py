@@ -10,6 +10,8 @@ from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import pytest
+
 
 def write_workspace(base: Path) -> None:
     (base / "tools").mkdir(parents=True)
@@ -247,6 +249,87 @@ def test_marionette_mcp_http_transport_returns_bad_request_for_malformed_json(tm
             process.wait(timeout=5)
 
 
+def test_marionette_mcp_http_transport_supports_auth_sse_and_compatibility_methods(tmp_path: Path) -> None:
+    base = tmp_path / ".marionette"
+    write_workspace(base)
+    port = free_port()
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "marionette.cli.mcp",
+            "--base",
+            str(base),
+            "--venv",
+            "none",
+            "--transport",
+            "http",
+            "--port",
+            str(port),
+            "--http-auth-token",
+            "secret",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    url = f"http://127.0.0.1:{port}"
+    try:
+        assert wait_for_json(f"{url}/health") == {"status": "ok"}
+
+        with pytest.raises(HTTPError) as unauthorized:
+            urlopen(f"{url}/tools", timeout=10)
+        assert unauthorized.value.code == 401
+        assert unauthorized.value.headers["www-authenticate"] == "Bearer"
+        assert json.loads(unauthorized.value.read().decode()) == {
+            "error": {"kind": "unauthorized", "message": "Bearer authentication required"}
+        }
+
+        events_request = Request(f"{url}/events", headers={"authorization": "Bearer secret"})
+        with urlopen(events_request, timeout=10) as response:
+            body = response.read().decode()
+            assert response.headers["content-type"].startswith("text/event-stream")
+        assert "event: ready" in body
+        assert '"session_id"' in body
+
+        initialized = post_json(
+            f"{url}/rpc",
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            auth_token="secret",
+        )
+        listed = post_json(
+            f"{url}/rpc",
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            auth_token="secret",
+        )
+        resources = post_json(
+            f"{url}/rpc",
+            {"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}},
+            auth_token="secret",
+        )
+        prompts = post_json(
+            f"{url}/rpc",
+            {"jsonrpc": "2.0", "id": 4, "method": "prompts/list", "params": {}},
+            auth_token="secret",
+        )
+        shutdown = post_json(
+            f"{url}/rpc",
+            {"jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": {}},
+            auth_token="secret",
+        )
+
+        assert initialized["result"]["capabilities"] == {"tools": {}, "resources": {}, "prompts": {}}
+        assert listed["result"]["tools"][0]["name"] == "run_code"
+        assert resources["result"] == {"resources": []}
+        assert prompts["result"] == {"prompts": []}
+        assert shutdown["result"] == {"ok": True}
+        assert process.wait(timeout=5) == 0
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+
+
 def test_marionette_mcp_reports_configuration_errors() -> None:
     completed = subprocess.run(
         [sys.executable, "-m", "marionette.cli.mcp"],
@@ -359,7 +442,10 @@ def wait_for_json(url: str) -> dict[str, Any]:
     raise AssertionError(f"Timed out waiting for {url}: {last_error}")
 
 
-def post_json(url: str, payload: dict[str, Any]) -> dict[str, Any]:
-    request = Request(url, data=json.dumps(payload).encode(), headers={"content-type": "application/json"}, method="POST")
+def post_json(url: str, payload: dict[str, Any], *, auth_token: str | None = None) -> dict[str, Any]:
+    headers = {"content-type": "application/json"}
+    if auth_token is not None:
+        headers["authorization"] = f"Bearer {auth_token}"
+    request = Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
     with urlopen(request, timeout=10) as response:
         return dict(json.loads(response.read().decode()))

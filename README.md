@@ -75,7 +75,7 @@ Expose the same runtime to MCP-style clients with one command:
 marionette-mcp --base .marionette
 ```
 
-The command supports stdio by default and can also serve HTTP with `/health`, `/tools`, and `/rpc`. Use flags to choose local, Deno/Pyodide, or remote-satellite execution; file or Redis storage; workspace IDs; dependency policy; timeout; sandbox policy; and authentication for remote execution.
+The command supports stdio by default and can also serve HTTP with `/health`, `/tools`, `/rpc`, and a lightweight `/events` SSE readiness stream. Use flags to choose local, Deno/Pyodide, or remote-satellite execution; file or Redis storage; workspace IDs; dependency policy; timeout; sandbox policy; and authentication for remote execution. For HTTP clients, pass `--http-auth-token` or set `MARIONETTE_MCP_AUTH_TOKEN` to require bearer auth for `/tools`, `/rpc`, and `/events` while keeping `/health` public.
 
 ## Storage review and promotion
 

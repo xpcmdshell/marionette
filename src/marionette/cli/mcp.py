@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import threading
 from http import HTTPStatus
@@ -25,7 +26,7 @@ def main(argv: list[str] | None = None) -> None:
         if args.transport == "stdio":
             asyncio.run(serve_stdio(server))
         else:
-            asyncio.run(serve_http(server, host=args.host, port=args.port))
+            asyncio.run(serve_http(server, host=args.host, port=args.port, auth_token=args.http_auth_token))
     except ConfigError as exc:
         parser.exit(2, f"{parser.prog}: error: {exc}\n")
     except Exception as exc:
@@ -69,6 +70,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--transport", choices=("stdio", "http"), default="stdio")
     parser.add_argument("--host", default="127.0.0.1", help="HTTP host when --transport http is used.")
     parser.add_argument("--port", type=int, default=8080, help="HTTP port when --transport http is used.")
+    parser.add_argument(
+        "--http-auth-token",
+        default=os.environ.get("MARIONETTE_MCP_AUTH_TOKEN"),
+        help="Optional bearer token required for HTTP /rpc, /tools, and /events.",
+    )
     return parser
 
 
@@ -174,9 +180,9 @@ async def serve_stdio(server: MarionetteMCPServer) -> None:
                 return
 
 
-async def serve_http(server: MarionetteMCPServer, *, host: str, port: int) -> None:
+async def serve_http(server: MarionetteMCPServer, *, host: str, port: int, auth_token: str | None = None) -> None:
     async with server:
-        httpd = _http_server(server, host=host, port=port, loop=asyncio.get_running_loop())
+        httpd = _http_server(server, host=host, port=port, loop=asyncio.get_running_loop(), auth_token=auth_token)
         try:
             await asyncio.to_thread(httpd.serve_forever)
         finally:
@@ -211,7 +217,7 @@ async def dispatch(server: MarionetteMCPServer, method: str, params: dict[str, A
             {
                 "protocolVersion": "2024-11-05",
                 "serverInfo": {"name": "marionette", "version": "0.1.0"},
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
             },
             False,
         )
@@ -219,6 +225,10 @@ async def dispatch(server: MarionetteMCPServer, method: str, params: dict[str, A
         return {"tools": [_mcp_tool(tool) for tool in await server.list_tools()]}, False
     if method == "tools/call":
         return await server.call_tool(str(params["name"]), dict(params.get("arguments") or {})), False
+    if method == "resources/list":
+        return {"resources": []}, False
+    if method == "prompts/list":
+        return {"prompts": []}, False
     if method == "shutdown":
         return {"ok": True}, True
     raise LookupError(f"Unsupported MCP method: {method}")
@@ -237,6 +247,7 @@ def _http_server(
     host: str,
     port: int,
     loop: asyncio.AbstractEventLoop,
+    auth_token: str | None = None,
 ) -> ThreadingHTTPServer:
     def run_on_server_loop(coro: Any) -> Any:
         return asyncio.run_coroutine_threadsafe(coro, loop).result()
@@ -251,8 +262,24 @@ def _http_server(
                 self._send_json({"status": "ok"})
                 return
             if self.path == "/tools":
+                if not self._authorized():
+                    self._send_unauthorized()
+                    return
                 tools = run_on_server_loop(server.list_tools())
                 self._send_json({"tools": [_mcp_tool(tool) for tool in tools]})
+                return
+            if self.path == "/events":
+                if not self._authorized():
+                    self._send_unauthorized()
+                    return
+                self._send_sse(
+                    "ready",
+                    {
+                        "status": "ok",
+                        "session_id": getattr(server.runtime, "session_id", None),
+                        "protocolVersion": "2024-11-05",
+                    },
+                )
                 return
             self.send_response(HTTPStatus.NOT_FOUND)
             self.end_headers()
@@ -261,6 +288,9 @@ def _http_server(
             if self.path != "/rpc":
                 self.send_response(HTTPStatus.NOT_FOUND)
                 self.end_headers()
+                return
+            if not self._authorized():
+                self._send_unauthorized()
                 return
             try:
                 length = int(self.headers.get("content-length") or "0")
@@ -296,6 +326,32 @@ def _http_server(
         def _send_json(self, payload: dict[str, Any], *, status: HTTPStatus = HTTPStatus.OK) -> None:
             data = json.dumps(payload, separators=(",", ":")).encode()
             self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _send_sse(self, event: str, payload: dict[str, Any]) -> None:
+            data = f"event: {event}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n".encode()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("cache-control", "no-cache")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _authorized(self) -> bool:
+            if auth_token is None:
+                return True
+            return self.headers.get("authorization") == f"Bearer {auth_token}"
+
+        def _send_unauthorized(self) -> None:
+            data = json.dumps(
+                {"error": {"kind": "unauthorized", "message": "Bearer authentication required"}},
+                separators=(",", ":"),
+            ).encode()
+            self.send_response(HTTPStatus.UNAUTHORIZED)
+            self.send_header("www-authenticate", "Bearer")
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(data)))
             self.end_headers()

@@ -88,7 +88,14 @@ marionette-store diff --source ./reviewed-state --target .marionette --type all
 marionette-store pull --target .marionette --dest ./review-copy --type all
 ```
 
-The CLI is deterministic JSON output by design so CI can review agent-created workflows, dependency files, tools, and artifacts before promotion.
+The same commands can operate on Redis-backed shared storage by using a Redis URL as the source or target and scoping it with a prefix/workspace:
+
+```bash
+marionette-store bootstrap --source ./reviewed-state --target redis://localhost:6379/0 --redis-prefix shared --workspace-id team-a --type all --clear
+marionette-store pull --target redis://localhost:6379/0 --redis-prefix shared --workspace-id team-a --dest ./review-copy --type all
+```
+
+The CLI is deterministic JSON output by design so CI can review agent-created workflows, dependency files, declarative tool definitions, and artifacts before promotion.
 
 ## Remote satellite/container path
 

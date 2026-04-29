@@ -63,6 +63,11 @@ def test_readme_documents_only_tested_product_paths() -> None:
         "examples/quickstart.py",
         "examples/production_policy.py",
         "examples/copilot_sdk_agent/agent.py --smoke --satellite",
+        "--serve-satellite",
+        "--satellite-url http://127.0.0.1:8765",
+        "--redis-url redis://localhost:6379/0",
+        "MARIONETTE_REDIS_URL",
+        "copilot-container-demo",
         "how strongly raw file, network, and command access is isolated depends on the selected executor",
         "not a hard adversarial sandbox",
     ]

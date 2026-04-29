@@ -5,14 +5,16 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import fakeredis
 import pytest
 
-from marionette import CodeRuntime
+from marionette import CodeRuntime, RedisStorage
 
 
 def free_port() -> int:
@@ -32,6 +34,23 @@ def wait_for_health(url: str) -> dict[str, object]:
             last_error = exc
             time.sleep(0.05)
     raise AssertionError(f"timed out waiting for {url}/health: {last_error}")
+
+
+class FakeRedisServer:
+    def __init__(self) -> None:
+        self.port = free_port()
+        self.url = f"redis://127.0.0.1:{self.port}/0"
+        self._server = fakeredis.TcpFakeServer(("127.0.0.1", self.port))
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def __enter__(self) -> FakeRedisServer:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2)
 
 
 def test_satellite_cli_fails_closed_without_auth(tmp_path: Path) -> None:
@@ -185,6 +204,53 @@ def test_satellite_cli_reads_auth_token_from_container_environment(tmp_path: Pat
             process.wait(timeout=5)
 
 
+def test_satellite_cli_explicit_redis_namespace_overrides_environment(tmp_path: Path) -> None:
+    with FakeRedisServer() as redis:
+        port = free_port()
+        env = {
+            **os.environ,
+            "MARIONETTE_REDIS_URL": redis.url,
+            "MARIONETTE_REDIS_PREFIX": "env-prefix",
+            "MARIONETTE_WORKSPACE_ID": "env-tenant",
+        }
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "marionette.cli.satellite",
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--redis-url",
+                redis.url,
+                "--redis-prefix",
+                "cli-prefix",
+                "--workspace-id",
+                "cli-tenant",
+                "--work-root",
+                str(tmp_path / "work"),
+                "--venv",
+                "none",
+                "--insecure-local-dev",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        url = f"http://127.0.0.1:{port}"
+        try:
+            health = wait_for_health(url)
+            assert health["storage"] == "redis"
+            assert health["workspace_id"] == "cli-tenant"
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+
+
 def test_satellite_cli_prints_container_run_plan(tmp_path: Path) -> None:
     completed = subprocess.run(
         [
@@ -233,3 +299,73 @@ def test_satellite_cli_prints_container_run_plan(tmp_path: Path) -> None:
         "1.5",
         "marionette-satellite:latest",
     ]
+
+
+@pytest.mark.asyncio
+async def test_satellite_cli_can_use_redis_storage_for_remote_persistence(tmp_path: Path) -> None:
+    with FakeRedisServer() as redis:
+        port = free_port()
+        env = {
+            **os.environ,
+            "MARIONETTE_REDIS_URL": redis.url,
+            "MARIONETTE_REDIS_PREFIX": "satellite-tests",
+            "MARIONETTE_WORKSPACE_ID": "redis-tenant",
+        }
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "marionette.cli.satellite",
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--work-root",
+                str(tmp_path / "work"),
+                "--venv",
+                "none",
+                "--allow-runtime-deps",
+                "--insecure-local-dev",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        url = f"http://127.0.0.1:{port}"
+        try:
+            health = wait_for_health(url)
+            runtime = CodeRuntime.remote(url)
+            async with runtime:
+                written = await runtime.run(
+                    '''
+await artifacts.save("redis-report.json", {"status": "persistent"})
+await workflows.create(
+    name="redis_digest",
+    source="""async def run(prefix: str) -> str:
+    report = await artifacts.load("redis-report.json")
+    return f'{prefix}:{report["status"]}'
+""",
+)
+await deps.add("packaging")
+await workflows.redis_digest(prefix="container")
+''',
+                    timeout=5.0,
+                )
+
+            storage = RedisStorage(url=redis.url, prefix="satellite-tests", workspace_id="redis-tenant", allow_runtime_deps=True)
+            try:
+                assert health["storage"] == "redis"
+                assert health["workspace_id"] == "redis-tenant"
+                assert written.status == "ok"
+                assert written.value == "container:persistent"
+                assert storage.artifact_store().load("redis-report.json") == {"status": "persistent"}
+                assert [workflow["name"] for workflow in storage.workflow_library().list()] == ["redis_digest"]
+                assert storage.dependency_store().list() == ["packaging"]
+            finally:
+                storage.close()
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)

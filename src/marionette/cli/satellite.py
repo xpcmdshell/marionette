@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from marionette import CodeRuntime, ContainerRunPlan, FileStorage, LocalSubprocessExecutor, Sandbox, SatelliteServer
+from marionette import CodeRuntime, ContainerRunPlan, FileStorage, LocalSubprocessExecutor, RedisStorage, Sandbox, SatelliteServer
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -49,8 +49,10 @@ def build_parser() -> argparse.ArgumentParser:
     serve = subparsers.add_parser("serve", help="Run the authenticated satellite HTTP server.")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8080)
-    serve.add_argument("--storage-root", type=Path, required=True)
-    serve.add_argument("--workspace-id", default="default")
+    serve.add_argument("--storage-root", type=Path)
+    serve.add_argument("--redis-url")
+    serve.add_argument("--redis-prefix")
+    serve.add_argument("--workspace-id")
     serve.add_argument("--work-root", type=Path)
     serve.add_argument("--venv", choices=("managed", "existing", "ephemeral", "none"), default="managed")
     serve.add_argument("--python", type=Path)
@@ -75,23 +77,28 @@ def build_parser() -> argparse.ArgumentParser:
 
 def validate_serve_args(args: argparse.Namespace) -> None:
     args.auth_token = args.auth_token or os.environ.get("MARIONETTE_AUTH_TOKEN")
+    args.redis_url = args.redis_url or os.environ.get("MARIONETTE_REDIS_URL")
+    args.redis_prefix = args.redis_prefix or os.environ.get("MARIONETTE_REDIS_PREFIX") or "marionette"
+    args.workspace_id = args.workspace_id or os.environ.get("MARIONETTE_WORKSPACE_ID") or "default"
     if not args.auth_token and not args.insecure_local_dev:
         raise ConfigError("satellite auth token is required unless --insecure-local-dev is set")
     if args.auth_token and args.insecure_local_dev:
         raise ConfigError("--auth-token and --insecure-local-dev are mutually exclusive")
+    if args.storage_root is None and args.redis_url is None:
+        raise ConfigError("--storage-root or --redis-url is required")
+    if args.storage_root is not None and args.redis_url is not None:
+        raise ConfigError("--storage-root and --redis-url are mutually exclusive")
 
 
 async def serve(args: argparse.Namespace) -> None:
-    storage = FileStorage(
-        args.storage_root,
-        workspace_id=args.workspace_id,
-        allow_runtime_deps=bool(args.allow_runtime_deps),
-    )
-    work_root = args.work_root or args.storage_root / "sessions"
+    storage = _storage_from_args(args)
+    storage_root = args.storage_root or Path.cwd() / ".marionette-satellite"
+    work_root = args.work_root or storage_root / "sessions"
+    base = storage_root / "workspace" if args.redis_url else storage_root
 
     def runtime_factory(session_id: str) -> CodeRuntime:
         return CodeRuntime.local(
-            args.storage_root,
+            base,
             executor=LocalSubprocessExecutor(
                 workdir=work_root / session_id,
                 venv=args.venv,
@@ -110,6 +117,7 @@ async def serve(args: argparse.Namespace) -> None:
         health_metadata={
             "auth": "disabled-local-dev" if args.insecure_local_dev else "bearer-token",
             "workspace_id": args.workspace_id,
+            "storage": "redis" if args.redis_url else "file",
         },
     )
     await server.start()
@@ -117,6 +125,23 @@ async def serve(args: argparse.Namespace) -> None:
         await asyncio.Event().wait()
     finally:
         await server.close()
+        if hasattr(storage, "close"):
+            storage.close()
+
+
+def _storage_from_args(args: argparse.Namespace) -> Any:
+    if args.redis_url:
+        return RedisStorage(
+            url=args.redis_url,
+            prefix=args.redis_prefix,
+            workspace_id=args.workspace_id,
+            allow_runtime_deps=bool(args.allow_runtime_deps),
+        )
+    return FileStorage(
+        args.storage_root,
+        workspace_id=args.workspace_id,
+        allow_runtime_deps=bool(args.allow_runtime_deps),
+    )
 
 
 def _sandbox(name: str) -> Sandbox:

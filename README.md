@@ -100,7 +100,34 @@ The Copilot SDK example exposes Marionette as one real agent tool and has a dete
 ```bash
 python examples/copilot_sdk_agent/agent.py --smoke --workspace .marionette-copilot
 python examples/copilot_sdk_agent/agent.py --smoke --satellite --workspace .marionette-copilot-remote
+python examples/copilot_sdk_agent/agent.py --smoke --satellite --redis-url redis://localhost:6379/0 --workspace-id copilot-container-demo
 ```
+
+For the deployable shape, run Redis as the persistent state backend, run a satellite container that contains the Copilot example's tool providers, and point the Copilot SDK agent at that already-running satellite:
+
+```bash
+docker run --rm --name marionette-redis -p 6379:6379 redis:7
+
+export MARIONETTE_AUTH_TOKEN="$(python - <<'PY'
+import secrets
+print(secrets.token_urlsafe(32))
+PY
+)"
+export MARIONETTE_REDIS_URL="redis://host.docker.internal:6379/0"
+
+docker run --rm -p 8765:8080 \
+  -e MARIONETTE_AUTH_TOKEN \
+  -e MARIONETTE_REDIS_URL \
+  -e MARIONETTE_WORKSPACE_ID=copilot-container-demo \
+  your-marionette-copilot-example-image:latest \
+  python examples/copilot_sdk_agent/agent.py --serve-satellite --host 0.0.0.0 --port 8080
+
+uv run --extra copilot python examples/copilot_sdk_agent/agent.py \
+  --satellite-url http://127.0.0.1:8765 \
+  --auth-token "$MARIONETTE_AUTH_TOKEN"
+```
+
+Artifacts, workflows, dependencies, and vector cache entries live under the Redis prefix/workspace, so a recreated satellite container can reopen the same workflow storage. The generic `marionette-satellite serve` command also supports `MARIONETTE_REDIS_URL`/`--redis-url`; the Copilot example uses `--serve-satellite` so the container has the example's Python, CLI, and HTTP providers registered.
 
 ## Capability boundaries
 

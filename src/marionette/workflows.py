@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -223,8 +224,91 @@ class EmbeddingProvider(Protocol):
         ...
 
 
+@runtime_checkable
+class VectorStore(Protocol):
+    def get(self, *, workflow_name: str, part: str, fingerprint: str) -> list[float] | None:
+        ...
+
+    def set(self, *, workflow_name: str, part: str, fingerprint: str, vector: Sequence[float]) -> None:
+        ...
+
+    def prune(self, valid_keys: set[tuple[str, str, str]]) -> None:
+        ...
+
+    def list(self) -> list[dict[str, Any]]:
+        ...
+
+
+class MemoryVectorStore:
+    def __init__(self) -> None:
+        self._entries: dict[tuple[str, str, str], list[float]] = {}
+
+    def get(self, *, workflow_name: str, part: str, fingerprint: str) -> list[float] | None:
+        value = self._entries.get((workflow_name, part, fingerprint))
+        return None if value is None else list(value)
+
+    def set(self, *, workflow_name: str, part: str, fingerprint: str, vector: Sequence[float]) -> None:
+        self._entries[(workflow_name, part, fingerprint)] = list(map(float, vector))
+
+    def prune(self, valid_keys: set[tuple[str, str, str]]) -> None:
+        self._entries = {key: value for key, value in self._entries.items() if key in valid_keys}
+
+    def list(self) -> list[dict[str, Any]]:
+        return [
+            {"workflow_name": name, "part": part, "fingerprint": fingerprint, "vector": list(vector)}
+            for (name, part, fingerprint), vector in sorted(self._entries.items())
+        ]
+
+
+class FileVectorStore:
+    def __init__(self, directory: str | Path) -> None:
+        self.directory = Path(directory).resolve()
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.path = self.directory / "workflow_vectors.json"
+
+    def get(self, *, workflow_name: str, part: str, fingerprint: str) -> list[float] | None:
+        key = _vector_key(workflow_name, part, fingerprint)
+        entry = self._load().get(key)
+        if entry is None:
+            return None
+        return list(map(float, entry["vector"]))
+
+    def set(self, *, workflow_name: str, part: str, fingerprint: str, vector: Sequence[float]) -> None:
+        entries = self._load()
+        entries[_vector_key(workflow_name, part, fingerprint)] = {
+            "workflow_name": workflow_name,
+            "part": part,
+            "fingerprint": fingerprint,
+            "vector": list(map(float, vector)),
+        }
+        self._save(entries)
+
+    def prune(self, valid_keys: set[tuple[str, str, str]]) -> None:
+        valid = {_vector_key(*key) for key in valid_keys}
+        entries = {key: value for key, value in self._load().items() if key in valid}
+        self._save(entries)
+
+    def list(self) -> list[dict[str, Any]]:
+        return [dict(entry) for _, entry in sorted(self._load().items())]
+
+    def _load(self) -> dict[str, dict[str, Any]]:
+        if not self.path.exists():
+            return {}
+        return json.loads(self.path.read_text())
+
+    def _save(self, entries: dict[str, dict[str, Any]]) -> None:
+        self.path.write_text(json.dumps(entries, indent=2, sort_keys=True))
+
+
 class EmbeddingWorkflowSearch:
-    def __init__(self, *, embedder: EmbeddingProvider, description_weight: float = 0.7, source_weight: float = 0.3) -> None:
+    def __init__(
+        self,
+        *,
+        embedder: EmbeddingProvider,
+        description_weight: float = 0.7,
+        source_weight: float = 0.3,
+        vector_store: VectorStore | None = None,
+    ) -> None:
         if description_weight < 0 or source_weight < 0:
             raise ValueError("Embedding search weights must be non-negative")
         if description_weight == 0 and source_weight == 0:
@@ -232,13 +316,17 @@ class EmbeddingWorkflowSearch:
         self.embedder = embedder
         self.description_weight = description_weight
         self.source_weight = source_weight
+        self.vector_store = vector_store
 
     def search(self, query: str, workflows: list[Workflow], *, limit: int) -> list[Workflow]:
         if not workflows or limit <= 0:
             return []
         query_vector = self.embedder.embed_query(query)
-        description_vectors = self.embedder.embed([workflow.description for workflow in workflows])
-        source_vectors = self.embedder.embed([workflow.source for workflow in workflows])
+        description_vectors = [
+            self._workflow_vector(workflow, part="description", text=workflow.description) for workflow in workflows
+        ]
+        source_vectors = [self._workflow_vector(workflow, part="source", text=workflow.source) for workflow in workflows]
+        self._prune_cache(workflows)
         scored = []
         for workflow, description_vector, source_vector in zip(
             workflows,
@@ -253,6 +341,31 @@ class EmbeddingWorkflowSearch:
             scored.append((score, workflow))
         scored.sort(key=lambda item: (-item[0], item[1].name))
         return [workflow for score, workflow in scored[:limit] if score > 0]
+
+    def _workflow_vector(self, workflow: Workflow, *, part: str, text: str) -> list[float]:
+        fingerprint = _fingerprint(text)
+        if self.vector_store is not None:
+            cached = self.vector_store.get(workflow_name=workflow.name, part=part, fingerprint=fingerprint)
+            if cached is not None and len(cached) == self.embedder.dimension:
+                return cached
+        vector = self.embedder.embed([text])[0]
+        if self.vector_store is not None:
+            self.vector_store.set(
+                workflow_name=workflow.name,
+                part=part,
+                fingerprint=fingerprint,
+                vector=vector,
+            )
+        return vector
+
+    def _prune_cache(self, workflows: list[Workflow]) -> None:
+        if self.vector_store is None:
+            return
+        valid_keys: set[tuple[str, str, str]] = set()
+        for workflow in workflows:
+            valid_keys.add((workflow.name, "description", _fingerprint(workflow.description)))
+            valid_keys.add((workflow.name, "source", _fingerprint(workflow.source)))
+        self.vector_store.prune(valid_keys)
 
 
 class SentenceTransformerEmbedder:
@@ -403,6 +516,14 @@ def _annotation_name(annotation: ast.expr) -> str:
 
 def _tokens(text: str) -> set[str]:
     return set(_TOKEN_RE.findall(text.lower()))
+
+
+def _fingerprint(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _vector_key(workflow_name: str, part: str, fingerprint: str) -> str:
+    return f"{workflow_name}:{part}:{fingerprint}"
 
 
 def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:

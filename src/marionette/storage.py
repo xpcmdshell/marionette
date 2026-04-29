@@ -7,7 +7,7 @@ from typing import Protocol, runtime_checkable
 
 from marionette.artifacts import ArtifactStore, FileArtifactStore
 from marionette.dependencies import DependencyManager, DependencyStore, FileDependencyStore
-from marionette.workflows import FileWorkflowStore, WorkflowLibrary, WorkflowStore
+from marionette.workflows import FileVectorStore, FileWorkflowStore, VectorStore, WorkflowLibrary, WorkflowSearch, WorkflowStore
 
 
 _WORKSPACE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -21,6 +21,9 @@ class Storage(Protocol):
         ...
 
     def workflow_library(self) -> WorkflowLibrary:
+        ...
+
+    def vector_store(self) -> VectorStore:
         ...
 
     def dependency_manager(self) -> DependencyManager:
@@ -70,14 +73,17 @@ class FileStorage:
     def workflow_store(self) -> WorkflowStore:
         return FileWorkflowStore(self.workflows_path)
 
-    def workflow_library(self) -> WorkflowLibrary:
-        return WorkflowLibrary(store=self.workflow_store())
+    def workflow_library(self, *, search: WorkflowSearch | None = None) -> WorkflowLibrary:
+        return WorkflowLibrary(store=self.workflow_store(), search=search)
 
     def dependency_store(self) -> DependencyStore:
         return FileDependencyStore(self.deps_path)
 
     def dependency_manager(self) -> DependencyManager:
         return DependencyManager(store=self.dependency_store(), allow_runtime=self.allow_runtime_deps)
+
+    def vector_store(self) -> FileVectorStore:
+        return FileVectorStore(self.vector_path)
 
 
 def _validate_workspace_id(workspace_id: str) -> str:

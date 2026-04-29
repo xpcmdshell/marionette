@@ -8,7 +8,16 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from marionette import CodeRuntime, ContainerRunPlan, FileStorage, LocalSubprocessExecutor, RedisStorage, Sandbox, SatelliteServer
+from marionette import (
+    CodeRuntime,
+    ContainerRunPlan,
+    FileStorage,
+    LocalSubprocessExecutor,
+    RedisStorage,
+    Sandbox,
+    SatelliteServer,
+    load_tool_providers,
+)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -53,6 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--redis-url")
     serve.add_argument("--redis-prefix")
     serve.add_argument("--workspace-id")
+    serve.add_argument("--tools", action="append", type=Path, help="YAML tool definition directory. May be provided multiple times.")
     serve.add_argument("--work-root", type=Path)
     serve.add_argument("--venv", choices=("managed", "existing", "ephemeral", "none"), default="managed")
     serve.add_argument("--python", type=Path)
@@ -95,6 +105,15 @@ async def serve(args: argparse.Namespace) -> None:
     storage_root = args.storage_root or Path.cwd() / ".marionette-satellite"
     work_root = args.work_root or storage_root / "sessions"
     base = storage_root / "workspace" if args.redis_url else storage_root
+    auto_tool_path = (base / "tools").resolve()
+    tool_paths = tuple(
+        path
+        for path in (candidate.expanduser().resolve() for candidate in (args.tools or ()))
+        if path != auto_tool_path
+    )
+    tool_providers = tuple(provider for path in tool_paths for provider in load_tool_providers(path))
+    health_tool_providers = tuple(load_tool_providers(auto_tool_path)) + tool_providers
+    tool_namespaces = sorted({provider.namespace for provider in health_tool_providers})
 
     def runtime_factory(session_id: str) -> CodeRuntime:
         return CodeRuntime.local(
@@ -106,6 +125,7 @@ async def serve(args: argparse.Namespace) -> None:
             ),
             storage=storage,
             sandbox=_sandbox(args.sandbox),
+            tools=tool_providers,
         )
 
     server = SatelliteServer(
@@ -118,6 +138,7 @@ async def serve(args: argparse.Namespace) -> None:
             "auth": "disabled-local-dev" if args.insecure_local_dev else "bearer-token",
             "workspace_id": args.workspace_id,
             "storage": "redis" if args.redis_url else "file",
+            "tools": {"count": len(tool_namespaces), "namespaces": tool_namespaces},
         },
     )
     await server.start()

@@ -59,6 +59,8 @@ def test_readme_documents_only_tested_product_paths() -> None:
         "marionette-mcp --base",
         "marionette-store bootstrap",
         "marionette-satellite serve",
+        "--tools .marionette/tools",
+        "await tools.text.slugify",
         'auth_token=os.environ["MARIONETTE_AUTH_TOKEN"]',
         "policy_middleware",
         "boundary_policy_middleware",

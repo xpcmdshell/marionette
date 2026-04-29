@@ -72,8 +72,10 @@ import secrets
 print(secrets.token_urlsafe(32))
 PY
 )"
-marionette-satellite serve --host 127.0.0.1 --port 8765 --storage-root .marionette-satellite
+marionette-satellite serve --host 127.0.0.1 --port 8765 --storage-root .marionette-satellite --tools .marionette/tools
 ```
+
+`--tools` loads the same declarative YAML tool directories used by local workspaces, so remote sessions can call generated bindings such as `await tools.text.slugify(...)` without writing a custom satellite server.
 
 For local development only, `--insecure-local-dev` disables auth explicitly. To generate container argv without shell interpolation:
 

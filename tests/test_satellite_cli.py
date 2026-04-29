@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -125,6 +126,122 @@ await artifacts.save("remote.txt", "from satellite cli")
         assert limited.error is not None
         assert limited.error.kind == "resource_limit"
         assert (storage_root / "workspaces" / "tenant-a" / "artifacts" / "remote.txt").read_text() == "from satellite cli"
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_satellite_cli_loads_declarative_tools_for_remote_sessions(tmp_path: Path) -> None:
+    port = free_port()
+    storage_root = tmp_path / "workspace"
+    tools_dir = storage_root / "tools"
+    tools_dir.mkdir(parents=True)
+    (tools_dir / "text.yaml").write_text(
+        f"""
+name: text
+description: Text helpers for satellite sessions
+command:
+  - {sys.executable}
+  - -c
+  - "import argparse,re; p=argparse.ArgumentParser(); p.add_argument('--text', required=True); a=p.parse_args(); print(re.sub(r'[^a-z0-9]+','-',a.text.lower()).strip('-'))"
+recipes:
+  slugify:
+    description: Convert text to a slug.
+    params:
+      text: {{}}
+""".lstrip()
+    )
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "marionette.cli.satellite",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--storage-root",
+            str(storage_root),
+            "--tools",
+            str(tools_dir),
+            "--venv",
+            "none",
+            "--insecure-local-dev",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    url = f"http://127.0.0.1:{port}"
+    try:
+        health = wait_for_health(url)
+        runtime = CodeRuntime.remote(url)
+        async with runtime:
+            result = await runtime.run('await tools.text.slugify(text="Satellite Tool Loading")', timeout=5.0)
+
+        assert health["tools"] == {"count": 1, "namespaces": ["text"]}
+        assert result.status == "ok"
+        assert result.value == "satellite-tool-loading"
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_satellite_cli_does_not_duplicate_workspace_tools_or_leak_paths(tmp_path: Path) -> None:
+    port = free_port()
+    storage_root = tmp_path / "workspace"
+    tools_dir = storage_root / "tools"
+    tools_dir.mkdir(parents=True)
+    (tools_dir / "text.yaml").write_text(
+        f"""
+name: text
+command:
+  - {sys.executable}
+  - -c
+  - "print('ok')"
+recipes:
+  ping:
+    params: {{}}
+""".lstrip()
+    )
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "marionette.cli.satellite",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--storage-root",
+            str(storage_root),
+            "--tools",
+            str(tools_dir),
+            "--venv",
+            "none",
+            "--insecure-local-dev",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    url = f"http://127.0.0.1:{port}"
+    try:
+        health = wait_for_health(url)
+        runtime = CodeRuntime.remote(url)
+        async with runtime:
+            manifest = await runtime.run("await tools.list()", timeout=5.0)
+
+        assert str(tools_dir.resolve()) not in json.dumps(health)
+        assert health["tools"] == {"count": 1, "namespaces": ["text"]}
+        assert manifest.status == "ok"
+        assert [tool["name"] for tool in manifest.value] == ["text"]
     finally:
         if process.poll() is None:
             process.terminate()

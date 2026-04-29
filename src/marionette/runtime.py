@@ -45,16 +45,19 @@ class CodeRuntime:
         return self._session is not None
 
     async def __aenter__(self) -> Self:
-        if self._session is not None:
-            return self
-        self._session = await self.executor.open(
-            session_id=self.session_id,
-            sandbox=self.sandbox,
-            tool_registry=self.tool_registry,
-            artifacts=self.artifacts,
-            workflows=self.workflows,
-            deps=self.deps,
-        )
+        await self.start()
+        return self
+
+    async def start(self) -> Self:
+        if self._session is None:
+            self._session = await self.executor.open(
+                session_id=self.session_id,
+                sandbox=self.sandbox,
+                tool_registry=self.tool_registry,
+                artifacts=self.artifacts,
+                workflows=self.workflows,
+                deps=self.deps,
+            )
         return self
 
     async def __aexit__(
@@ -64,6 +67,9 @@ class CodeRuntime:
         traceback: TracebackType | None,
     ) -> None:
         del exc_type, exc, traceback
+        await self.close()
+
+    async def close(self) -> None:
         if self._session is not None:
             await self._session.close()
             self._session = None
@@ -101,6 +107,17 @@ class CodeRuntime:
         if restart is None:
             raise RuntimeError("Current executor session does not support restart")
         await restart()
+
+    async def reset(self) -> None:
+        await self.restart()
+
+    async def interrupt(self) -> None:
+        if self._session is None:
+            return
+        interrupt = getattr(self._session, "interrupt", None)
+        if interrupt is None:
+            raise RuntimeError("Current executor session does not support interrupt")
+        await interrupt()
 
     def as_tool(
         self,

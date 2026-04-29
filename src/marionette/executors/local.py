@@ -9,7 +9,7 @@ import subprocess
 import sys
 import venv
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -132,6 +132,7 @@ class LocalSubprocessSession:
     workflows: WorkflowLibrary | None
     deps: DependencyManager | None
     startup_timeout: float
+    _interrupt_generation: int = field(default=0, init=False)
 
     async def initialize(self) -> None:
         manifest = await self.tool_registry.manifest()
@@ -176,6 +177,7 @@ class LocalSubprocessSession:
     async def stream(self, code: str, *, timeout: float | None) -> AsyncIterator[RunEvent]:
         yield RunEvent(kind="run.started", data={"code": code, "timeout": timeout})
         event_queue: asyncio.Queue[RunEvent] = asyncio.Queue()
+        interrupt_generation = self._interrupt_generation
 
         async def enqueue_event(message: dict[str, Any]) -> None:
             await event_queue.put(RunEvent(kind=str(message["kind"]), data=dict(message.get("data") or {})))
@@ -212,6 +214,24 @@ class LocalSubprocessSession:
                 },
             )
             return
+        except RuntimeError:
+            if self._interrupt_generation > interrupt_generation:
+                yield RunEvent(
+                    kind="run.completed",
+                    data={
+                        "status": "interrupted",
+                        "value": None,
+                        "stdout": "",
+                        "stderr": "",
+                        "error": {
+                            "kind": "interrupted",
+                            "message": "Execution interrupted",
+                            "traceback": None,
+                        },
+                    },
+                )
+                return
+            raise
         if response.get("type") != "exec.result":
             result = RunResult(
                 status="error",
@@ -235,6 +255,11 @@ class LocalSubprocessSession:
         yield result.completed_event()
 
     async def restart(self) -> None:
+        await self._kill_process()
+        await self._restart_process()
+
+    async def interrupt(self) -> None:
+        self._interrupt_generation += 1
         await self._kill_process()
         await self._restart_process()
 

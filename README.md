@@ -97,6 +97,10 @@ marionette-store pull --target redis://localhost:6379/0 --redis-prefix shared --
 
 The CLI is deterministic JSON output by design so CI can review agent-created workflows, dependency files, declarative tool definitions, and artifacts before promotion.
 
+## Workflow and artifact lifecycle
+
+Workflows keep version history when updated. Use `await runtime.workflow_history("name")` or `await workflows.history("name")` to inspect versions, pass `expected_version=...` to `update_workflow(...)` / `workflows.update(...)` for optimistic concurrency, and use `export_workflow(...)` / `import_workflow(...)` for review, rollback, and promotion. Artifacts can be searched by text, prefix, and metadata with `search_artifacts(...)` / `artifacts.search(...)`, then moved between workspaces with `export_artifact(...)` / `import_artifact(...)` using explicit overwrite controls.
+
 ## Dependency reproducibility and diagnostics
 
 Dependencies are explicit runtime state. Agent code can inspect the reproducible configured set with `await deps.status()`, which reports packages, a stable hash, the dependency store, whether runtime mutation is enabled, and persisted metadata. File workspaces write that metadata to `requirements.lock.json` beside `requirements.txt`.

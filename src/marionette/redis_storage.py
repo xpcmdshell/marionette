@@ -156,27 +156,45 @@ class RedisWorkflowStore:
 
     def save(self, workflow: Workflow) -> None:
         self._validate_name(workflow.name)
-        self.client.hset(self._source_key, workflow.name, workflow.source)
-        self.client.hset(
-            self._metadata_key,
-            workflow.name,
-            json.dumps(
-                {
-                    "description": workflow.description,
-                    "created_at": workflow.created_at,
-                    "version": workflow.version,
-                    "tags": list(workflow.tags),
-                    "provenance": workflow.provenance or {},
-                }
-            ),
-        )
+        self._save(workflow)
 
-    def load(self, name: str) -> Workflow | None:
+    def save_with_expected_version(self, workflow: Workflow, expected_version: int) -> None:
+        watch_errors = _redis_watch_errors()
+        while True:
+            with self.client.pipeline() as pipe:
+                try:
+                    pipe.watch(self._metadata_key)
+                    raw_metadata = pipe.hget(self._metadata_key, workflow.name)
+                    if raw_metadata is None:
+                        pipe.unwatch()
+                        raise ValueError(f"Workflow not found: {workflow.name}")
+                    current_version = int(json.loads(_text(raw_metadata)).get("version") or 1)
+                    if current_version != expected_version:
+                        pipe.unwatch()
+                        raise RuntimeError(
+                            f"Cannot update workflow {workflow.name!r}: expected version {expected_version}, "
+                            f"current version {current_version}"
+                        )
+                    pipe.multi()
+                    self._save(workflow, client=pipe)
+                    pipe.execute()
+                    return
+                except watch_errors:
+                    continue
+
+    def replace(self, workflow: Workflow) -> None:
+        self.delete(workflow.name)
+        self._save(workflow)
+
+    def load(self, name: str, version: int | None = None) -> Workflow | None:
         self._validate_name(name)
-        source = self.client.hget(self._source_key, name)
+        source_key = self._source_key if version is None else self._version_source_key
+        metadata_key = self._metadata_key if version is None else self._version_metadata_key
+        field = name if version is None else self._version_field(name, version)
+        source = self.client.hget(source_key, field)
         if source is None:
             return None
-        metadata = json.loads(_text(self.client.hget(self._metadata_key, name) or b"{}"))
+        metadata = json.loads(_text(self.client.hget(metadata_key, field) or b"{}"))
         return Workflow.from_source(
             name=name,
             source=_text(source),
@@ -185,17 +203,44 @@ class RedisWorkflowStore:
             version=int(metadata.get("version") or 1),
             created_at=str(metadata.get("created_at")) if metadata.get("created_at") else None,
             provenance=dict(metadata.get("provenance") or {"source": "redis", "created_by": "unknown"}),
+            validate_name=False,
         )
+
+    def load_version(self, name: str, version: int) -> Workflow | None:
+        return self.load(name, version=version)
 
     def delete(self, name: str) -> bool:
         self._validate_name(name)
         deleted = self.client.hdel(self._source_key, name)
         self.client.hdel(self._metadata_key, name)
+        version_fields = [
+            _text(field)
+            for field in self.client.hkeys(self._version_source_key)
+            if _text(field).startswith(f"{name}:")
+        ]
+        if version_fields:
+            self.client.hdel(self._version_source_key, *version_fields)
+            self.client.hdel(self._version_metadata_key, *version_fields)
         return bool(deleted)
 
     def list(self) -> list[Workflow]:
         workflows = [self.load(name) for name in sorted(map(_text, self.client.hkeys(self._source_key)))]
         return [workflow for workflow in workflows if workflow is not None]
+
+    def history(self, name: str) -> list[Workflow]:
+        self._validate_name(name)
+        workflows: list[Workflow] = []
+        for field in sorted(map(_text, self.client.hkeys(self._version_source_key)), key=self._version_field_sort_key):
+            workflow_name, version = self._parse_version_field(field)
+            if workflow_name != name:
+                continue
+            loaded = self.load(name, version=version)
+            if loaded is not None:
+                workflows.append(loaded)
+        current = self.load(name)
+        if current is not None and all(item.version != current.version for item in workflows):
+            workflows.append(current)
+        return sorted(workflows, key=lambda item: item.version)
 
     @property
     def _source_key(self) -> str:
@@ -204,6 +249,41 @@ class RedisWorkflowStore:
     @property
     def _metadata_key(self) -> str:
         return f"{self.prefix}:metadata"
+
+    @property
+    def _version_source_key(self) -> str:
+        return f"{self.prefix}:versions:source"
+
+    @property
+    def _version_metadata_key(self) -> str:
+        return f"{self.prefix}:versions:metadata"
+
+    def _save(self, workflow: Workflow, *, client: Any | None = None) -> None:
+        target = client or self.client
+        metadata = json.dumps(
+            {
+                "description": workflow.description,
+                "created_at": workflow.created_at,
+                "version": workflow.version,
+                "tags": list(workflow.tags),
+                "provenance": workflow.provenance or {},
+            }
+        )
+        target.hset(self._source_key, workflow.name, workflow.source)
+        target.hset(self._metadata_key, workflow.name, metadata)
+        version_field = self._version_field(workflow.name, workflow.version)
+        target.hset(self._version_source_key, version_field, workflow.source)
+        target.hset(self._version_metadata_key, version_field, metadata)
+
+    def _version_field(self, name: str, version: int) -> str:
+        return f"{name}:{version}"
+
+    def _parse_version_field(self, field: str) -> tuple[str, int]:
+        name, _, version = field.rpartition(":")
+        return name, int(version)
+
+    def _version_field_sort_key(self, field: str) -> tuple[str, int]:
+        return self._parse_version_field(field)
 
     def _validate_name(self, name: str) -> None:
         if not name.isidentifier():
@@ -288,6 +368,14 @@ def _redis_client(url: str) -> Any:
     except ImportError as exc:
         raise ImportError("RedisStorage requires the redis extra: pip install 'marionette[redis]'") from exc
     return redis.Redis.from_url(url)
+
+
+def _redis_watch_errors() -> tuple[type[BaseException], ...]:
+    try:
+        from redis.exceptions import WatchError
+    except ImportError:
+        return ()
+    return (WatchError,)
 
 
 def _encode_data(data: Any) -> tuple[Any, str]:

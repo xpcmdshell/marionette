@@ -3,7 +3,11 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import re
+import shutil
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from collections.abc import Sequence
@@ -16,7 +20,10 @@ _RESERVED_WORKFLOW_NAMES = {
     "create",
     "delete",
     "get",
+    "history",
+    "import_workflow",
     "invoke",
+    "export",
     "list",
     "refresh",
     "search",
@@ -48,11 +55,12 @@ class Workflow:
         version: int = 1,
         created_at: str | None = None,
         provenance: dict[str, Any] | None = None,
+        validate_name: bool = True,
     ) -> Workflow:
-        if not name.isidentifier() or name.startswith("_"):
+        if validate_name:
+            _validate_new_workflow_name(name)
+        elif not name.isidentifier() or name.startswith("_"):
             raise ValueError(f"Invalid workflow name: {name!r}")
-        if name in _RESERVED_WORKFLOW_NAMES:
-            raise ValueError(f"Reserved workflow name: {name!r}")
         tree = ast.parse(source)
         run = _find_async_run(tree)
         if any(isinstance(node, ast.FunctionDef) and node.name == "run" for node in tree.body):
@@ -106,47 +114,100 @@ class WorkflowStore(Protocol):
 class MemoryWorkflowStore:
     def __init__(self) -> None:
         self._workflows: dict[str, Workflow] = {}
+        self._history: dict[str, list[Workflow]] = {}
 
     def save(self, workflow: Workflow) -> None:
         self._workflows[workflow.name] = workflow
+        versions = [item for item in self._history.get(workflow.name, []) if item.version != workflow.version]
+        versions.append(workflow)
+        versions.sort(key=lambda item: item.version)
+        self._history[workflow.name] = versions
+
+    def save_with_expected_version(self, workflow: Workflow, expected_version: int) -> None:
+        current = self.load(workflow.name)
+        if current is None:
+            raise ValueError(f"Workflow not found: {workflow.name}")
+        if current.version != expected_version:
+            raise RuntimeError(
+                f"Cannot update workflow {workflow.name!r}: expected version {expected_version}, "
+                f"current version {current.version}"
+            )
+        self.save(workflow)
+
+    def replace(self, workflow: Workflow) -> None:
+        self.delete(workflow.name)
+        self.save(workflow)
 
     def load(self, name: str) -> Workflow | None:
         return self._workflows.get(name)
 
+    def load_version(self, name: str, version: int) -> Workflow | None:
+        for workflow in self._history.get(name, []):
+            if workflow.version == version:
+                return workflow
+        current = self.load(name)
+        return current if current is not None and current.version == version else None
+
     def delete(self, name: str) -> bool:
-        return self._workflows.pop(name, None) is not None
+        deleted = self._workflows.pop(name, None) is not None
+        self._history.pop(name, None)
+        return deleted
 
     def list(self) -> list[Workflow]:
         return list(self._workflows.values())
+
+    def history(self, name: str) -> list[Workflow]:
+        current = self.load(name)
+        versions = list(self._history.get(name, []))
+        if current is not None and all(item.version != current.version for item in versions):
+            versions.append(current)
+        return sorted(versions, key=lambda item: item.version)
 
 
 class FileWorkflowStore:
     def __init__(self, directory: str | Path) -> None:
         self.directory = Path(directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
+        self.versions_directory = self.directory / ".versions"
+        self.versions_directory.mkdir(parents=True, exist_ok=True)
 
     def save(self, workflow: Workflow) -> None:
         self._validate_name(workflow.name)
-        (self.directory / f"{workflow.name}.py").write_text(workflow.source)
-        (self.directory / f"{workflow.name}.json").write_text(
-            json.dumps(
-                {
-                    "description": workflow.description,
-                    "created_at": workflow.created_at,
-                    "version": workflow.version,
-                    "tags": list(workflow.tags),
-                    "provenance": workflow.provenance or {},
-                },
-                indent=2,
-            )
-        )
+        self._save_unlocked(workflow)
 
-    def load(self, name: str) -> Workflow | None:
+    def save_with_expected_version(self, workflow: Workflow, expected_version: int) -> None:
+        self._validate_name(workflow.name)
+        with _file_lock(self.directory / ".workflow-history.lock"):
+            current = self.load(workflow.name)
+            if current is None:
+                raise ValueError(f"Workflow not found: {workflow.name}")
+            if current.version != expected_version:
+                raise RuntimeError(
+                    f"Cannot update workflow {workflow.name!r}: expected version {expected_version}, "
+                    f"current version {current.version}"
+                )
+            self._save_unlocked(workflow)
+
+    def replace(self, workflow: Workflow) -> None:
+        self._validate_name(workflow.name)
+        with _file_lock(self.directory / ".workflow-history.lock"):
+            self._delete_unlocked(workflow.name)
+            self._save_unlocked(workflow)
+
+    def _save_unlocked(self, workflow: Workflow) -> None:
+        (self.directory / f"{workflow.name}.py").write_text(workflow.source)
+        (self.directory / f"{workflow.name}.json").write_text(json.dumps(_workflow_metadata(workflow), indent=2))
+        version_directory = self.versions_directory / workflow.name
+        version_directory.mkdir(parents=True, exist_ok=True)
+        (version_directory / f"v{workflow.version}.py").write_text(workflow.source)
+        (version_directory / f"v{workflow.version}.json").write_text(json.dumps(_workflow_metadata(workflow), indent=2))
+
+    def load(self, name: str, version: int | None = None) -> Workflow | None:
         self._validate_name(name)
-        path = self.directory / f"{name}.py"
+        path = self.directory / f"{name}.py" if version is None else self.versions_directory / name / f"v{version}.py"
         if not path.exists():
             return None
-        metadata = self._load_metadata(name)
+        metadata = self._load_metadata(name, version=version)
         return Workflow.from_source(
             name=name,
             source=path.read_text(),
@@ -155,6 +216,7 @@ class FileWorkflowStore:
             version=int(metadata.get("version") or 1),
             created_at=str(metadata.get("created_at")) if metadata.get("created_at") else None,
             provenance=dict(metadata.get("provenance") or {"source": "file", "created_by": "unknown"}),
+            validate_name=False,
         )
 
     def delete(self, name: str) -> bool:
@@ -163,11 +225,19 @@ class FileWorkflowStore:
         metadata_path = self.directory / f"{name}.json"
         if not path.exists() and not metadata_path.exists():
             return False
+        self._delete_unlocked(name)
+        return True
+
+    def _delete_unlocked(self, name: str) -> None:
+        path = self.directory / f"{name}.py"
+        metadata_path = self.directory / f"{name}.json"
         if path.exists():
             path.unlink()
         if metadata_path.exists():
             metadata_path.unlink()
-        return True
+        version_directory = self.versions_directory / name
+        if version_directory.exists():
+            shutil.rmtree(version_directory)
 
     def list(self) -> list[Workflow]:
         workflows: list[Workflow] = []
@@ -179,12 +249,36 @@ class FileWorkflowStore:
                 workflows.append(loaded)
         return workflows
 
+    def load_version(self, name: str, version: int) -> Workflow | None:
+        return self.load(name, version=version)
+
+    def history(self, name: str) -> list[Workflow]:
+        self._validate_name(name)
+        history: list[Workflow] = []
+        version_directory = self.versions_directory / name
+        if version_directory.exists():
+            for path in sorted(version_directory.glob("v*.py"), key=_workflow_version_path_key):
+                version = _workflow_version_from_path(path)
+                if version is None:
+                    continue
+                loaded = self.load(name, version=version)
+                if loaded is not None:
+                    history.append(loaded)
+        current = self.load(name)
+        if current is not None and all(item.version != current.version for item in history):
+            history.append(current)
+        return sorted(history, key=lambda item: item.version)
+
     def _validate_name(self, name: str) -> None:
-        if not name.isidentifier() or name in _RESERVED_WORKFLOW_NAMES:
+        if not name.isidentifier() or name.startswith("_"):
             raise ValueError(f"Invalid workflow name: {name!r}")
 
-    def _load_metadata(self, name: str) -> dict[str, Any]:
-        metadata_path = self.directory / f"{name}.json"
+    def _load_metadata(self, name: str, *, version: int | None = None) -> dict[str, Any]:
+        metadata_path = (
+            self.directory / f"{name}.json"
+            if version is None
+            else self.versions_directory / name / f"v{version}.json"
+        )
         if not metadata_path.exists():
             return {}
         return json.loads(metadata_path.read_text())
@@ -431,6 +525,7 @@ class WorkflowLibrary:
         source: str | None = None,
         description: str | None = None,
         tags: Sequence[str] | None = None,
+        expected_version: int | None = None,
     ) -> dict[str, Any]:
         current = self.store.load(name)
         if current is None:
@@ -444,7 +539,19 @@ class WorkflowLibrary:
             created_at=current.created_at,
             provenance={**(current.provenance or {}), "updated_at": datetime.now(UTC).isoformat()},
         )
-        self.store.save(updated)
+        if expected_version is not None:
+            save_with_expected_version = getattr(self.store, "save_with_expected_version", None)
+            if callable(save_with_expected_version):
+                save_with_expected_version(updated, expected_version)
+            elif current.version != expected_version:
+                raise RuntimeError(
+                    f"Cannot update workflow {name!r}: expected version {expected_version}, "
+                    f"current version {current.version}"
+                )
+            else:
+                self.store.save(updated)
+        else:
+            self.store.save(updated)
         return updated.to_dict(include_source=False)
 
     def get(self, name: str) -> dict[str, Any] | None:
@@ -453,6 +560,45 @@ class WorkflowLibrary:
 
     def delete(self, name: str) -> bool:
         return self.store.delete(name)
+
+    def history(self, name: str) -> list[dict[str, Any]]:
+        history = _store_history(self.store, name)
+        return [_workflow_history_entry(workflow) for workflow in history]
+
+    def export(self, name: str, *, version: int | None = None) -> dict[str, Any]:
+        workflow = _store_load_version(self.store, name, version) if version is not None else self.store.load(name)
+        if workflow is None:
+            suffix = f" version {version}" if version is not None else ""
+            raise ValueError(f"Workflow not found: {name}{suffix}")
+        exported = workflow.to_dict(include_source=True)
+        exported["source_hash"] = _fingerprint(workflow.source)
+        exported["exported_at"] = datetime.now(UTC).isoformat()
+        return exported
+
+    def import_workflow(self, record: dict[str, Any], *, overwrite: bool = False) -> dict[str, Any]:
+        name = str(record["name"])
+        current = self.store.load(name)
+        if current is not None and not overwrite:
+            raise FileExistsError(f"Workflow already exists: {name}")
+        workflow = Workflow.from_source(
+            name=name,
+            source=str(record["source"]),
+            description=str(record.get("description") or ""),
+            tags=list(record.get("tags") or ()),
+            version=int(record.get("version") or 1),
+            created_at=str(record.get("created_at")) if record.get("created_at") else None,
+            provenance=dict(record.get("provenance") or {"source": "import", "created_by": "operator"}),
+        )
+        if current is not None and overwrite:
+            replace = getattr(self.store, "replace", None)
+            if callable(replace):
+                replace(workflow)
+            else:
+                self.store.delete(name)
+                self.store.save(workflow)
+        else:
+            self.store.save(workflow)
+        return workflow.to_dict(include_source=False)
 
     def list(self) -> list[dict[str, Any]]:
         return [workflow.to_dict(include_source=False) for workflow in self.store.list()]
@@ -516,6 +662,81 @@ def _annotation_name(annotation: ast.expr) -> str:
 
 def _tokens(text: str) -> set[str]:
     return set(_TOKEN_RE.findall(text.lower()))
+
+
+def _workflow_metadata(workflow: Workflow) -> dict[str, Any]:
+    return {
+        "description": workflow.description,
+        "created_at": workflow.created_at,
+        "version": workflow.version,
+        "tags": list(workflow.tags),
+        "provenance": workflow.provenance or {},
+    }
+
+
+def _workflow_version_from_path(path: Path) -> int | None:
+    match = re.fullmatch(r"v([0-9]+)\.py", path.name)
+    return int(match.group(1)) if match else None
+
+
+def _workflow_version_path_key(path: Path) -> int:
+    version = _workflow_version_from_path(path)
+    return version if version is not None else -1
+
+
+def _store_history(store: WorkflowStore, name: str) -> list[Workflow]:
+    history = getattr(store, "history", None)
+    if callable(history):
+        return list(history(name))
+    current = store.load(name)
+    return [] if current is None else [current]
+
+
+def _store_load_version(store: WorkflowStore, name: str, version: int | None) -> Workflow | None:
+    if version is None:
+        return store.load(name)
+    load_version = getattr(store, "load_version", None)
+    if callable(load_version):
+        return load_version(name, version)
+    current = store.load(name)
+    return current if current is not None and current.version == version else None
+
+
+def _workflow_history_entry(workflow: Workflow) -> dict[str, Any]:
+    value = workflow.to_dict(include_source=False)
+    value["source_hash"] = _fingerprint(workflow.source)
+    return value
+
+
+def _validate_new_workflow_name(name: str) -> None:
+    if not name.isidentifier() or name.startswith("_"):
+        raise ValueError(f"Invalid workflow name: {name!r}")
+    if name in _RESERVED_WORKFLOW_NAMES:
+        raise ValueError(f"Reserved workflow name: {name!r}")
+
+
+@contextmanager
+def _file_lock(path: Path, *, timeout: float = 10.0):
+    deadline = time.monotonic() + timeout
+    descriptor: int | None = None
+    while descriptor is None:
+        try:
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for workflow store lock: {path}")
+            time.sleep(0.01)
+    try:
+        os.close(descriptor)
+        descriptor = None
+        yield
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def _fingerprint(text: str) -> str:

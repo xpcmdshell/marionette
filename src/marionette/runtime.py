@@ -330,14 +330,34 @@ class CodeRuntime:
         source: str | None = None,
         description: str | None = None,
         tags: list[str] | tuple[str, ...] | None = None,
+        expected_version: int | None = None,
     ) -> dict[str, Any]:
         updated = await self._call_sdk_boundary(
             "workflows",
             "update",
-            {"name": name, "source": source, "description": description, "tags": None if tags is None else list(tags)},
+            {
+                "name": name,
+                "source": source,
+                "description": description,
+                "tags": None if tags is None else list(tags),
+                "expected_version": expected_version,
+            },
         )
         await self._refresh_workflow_bindings_if_running()
         return updated
+
+    async def workflow_history(self, name: str) -> list[dict[str, Any]]:
+        return await self._call_sdk_boundary("workflows", "history", {"name": name})
+
+    async def export_workflow(self, name: str, *, version: int | None = None) -> dict[str, Any]:
+        return await self._call_sdk_boundary("workflows", "export", {"name": name, "version": version})
+
+    async def import_workflow(self, record: dict[str, Any], *, overwrite: bool = False) -> dict[str, Any]:
+        imported = await self._call_sdk_boundary(
+            "workflows", "import", {"record": dict(record), "overwrite": overwrite}
+        )
+        await self._refresh_workflow_bindings_if_running()
+        return imported
 
     async def delete_workflow(self, name: str) -> bool:
         deleted = await self._call_sdk_boundary("workflows", "delete", {"name": name})
@@ -347,6 +367,20 @@ class CodeRuntime:
 
     async def list_artifacts(self) -> list[dict[str, Any]]:
         return await self._call_sdk_boundary("artifacts", "list", {})
+
+    async def search_artifacts(
+        self,
+        query: str = "",
+        *,
+        prefix: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        return await self._call_sdk_boundary(
+            "artifacts",
+            "search",
+            {"query": query, "prefix": prefix, "metadata": metadata or {}, "limit": limit},
+        )
 
     async def save_artifact(
         self,
@@ -370,6 +404,14 @@ class CodeRuntime:
 
     async def delete_artifact(self, name: str) -> None:
         await self._call_sdk_boundary("artifacts", "delete", {"name": name})
+
+    async def export_artifact(self, name: str) -> dict[str, Any]:
+        return await self._call_sdk_boundary("artifacts", "export", {"name": name})
+
+    async def import_artifact(self, record: dict[str, Any], *, overwrite: bool = False) -> dict[str, Any]:
+        return await self._call_sdk_boundary(
+            "artifacts", "import", {"record": dict(record), "overwrite": overwrite}
+        )
 
     async def list_deps(self) -> list[str]:
         return await self._call_sdk_boundary("deps", "list", {})
@@ -560,6 +602,27 @@ class CodeRuntime:
                         if request.arguments.get("description") is not None
                         else None,
                         tags=list(request.arguments["tags"]) if request.arguments.get("tags") is not None else None,
+                        expected_version=int(request.arguments["expected_version"])
+                        if request.arguments.get("expected_version") is not None
+                        else None,
+                    )
+                )
+            if request.method == "history":
+                return BoundaryResult(workflows.history(str(request.arguments["name"])))
+            if request.method == "export":
+                return BoundaryResult(
+                    workflows.export(
+                        str(request.arguments["name"]),
+                        version=int(request.arguments["version"])
+                        if request.arguments.get("version") is not None
+                        else None,
+                    )
+                )
+            if request.method == "import":
+                return BoundaryResult(
+                    workflows.import_workflow(
+                        dict(request.arguments["record"]),
+                        overwrite=bool(request.arguments.get("overwrite")),
                     )
                 )
             if request.method == "delete":
@@ -568,6 +631,16 @@ class CodeRuntime:
             artifacts = self._require_artifacts()
             if request.method == "list":
                 return BoundaryResult(artifacts.list())
+            if request.method == "search":
+                return BoundaryResult(
+                    _search_artifacts(
+                        artifacts.list(),
+                        str(request.arguments.get("query") or ""),
+                        prefix=str(request.arguments["prefix"]) if request.arguments.get("prefix") is not None else None,
+                        metadata=dict(request.arguments.get("metadata") or {}),
+                        limit=int(request.arguments["limit"]) if request.arguments.get("limit") is not None else None,
+                    )
+                )
             if request.method == "save":
                 return BoundaryResult(
                     artifacts.save(
@@ -584,6 +657,25 @@ class CodeRuntime:
             if request.method == "delete":
                 artifacts.delete(str(request.arguments["name"]))
                 return BoundaryResult(None)
+            if request.method == "export":
+                name = str(request.arguments["name"])
+                metadata = artifacts.get(name)
+                if metadata is None:
+                    raise FileNotFoundError(f"Artifact not found: {name}")
+                return BoundaryResult({**metadata, "data": artifacts.load(name)})
+            if request.method == "import":
+                record = dict(request.arguments["record"])
+                name = str(record["name"])
+                if artifacts.exists(name) and not request.arguments.get("overwrite"):
+                    raise FileExistsError(f"Artifact already exists: {name}")
+                return BoundaryResult(
+                    artifacts.save(
+                        name,
+                        record.get("data"),
+                        description=str(record.get("description") or ""),
+                        metadata=dict(record.get("metadata") or {}),
+                    )
+                )
         if request.target == "deps":
             deps = self._require_deps()
             if request.method == "list":
@@ -669,3 +761,41 @@ def _search_records(records: list[dict[str, Any]], query: str, *, limit: int) ->
 
 def _tokens(text: str) -> set[str]:
     return {token for token in text.lower().replace(".", " ").replace("_", " ").split() if token}
+
+
+def _search_artifacts(
+    artifacts: list[dict[str, Any]],
+    query: str,
+    *,
+    prefix: str | None,
+    metadata: dict[str, Any],
+    limit: int | None,
+) -> list[dict[str, Any]]:
+    query_tokens = _tokens(query)
+    matches: list[tuple[int, str, dict[str, Any]]] = []
+    for artifact in artifacts:
+        name = str(artifact.get("name") or "")
+        if prefix is not None and not name.startswith(prefix):
+            continue
+        artifact_metadata = dict(artifact.get("metadata") or {})
+        if not _metadata_matches(artifact_metadata, metadata):
+            continue
+        haystack = _tokens(f"{name} {artifact.get('description') or ''} {' '.join(map(str, artifact_metadata.values()))}")
+        score = len(query_tokens & haystack) if query_tokens else 1
+        if score:
+            matches.append((score, name, artifact))
+    matches.sort(key=lambda item: (-item[0], item[1]))
+    selected = [artifact for _, _, artifact in matches]
+    return selected if limit is None else selected[:limit]
+
+
+def _metadata_matches(candidate: dict[str, Any], expected: dict[str, Any]) -> bool:
+    for key, expected_value in expected.items():
+        candidate_value = candidate.get(key)
+        if isinstance(candidate_value, list | tuple | set):
+            if expected_value not in candidate_value:
+                return False
+            continue
+        if candidate_value != expected_value:
+            return False
+    return True

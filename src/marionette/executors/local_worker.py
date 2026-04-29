@@ -203,6 +203,18 @@ class _Artifacts:
     async def list(self) -> Any:
         return await _call_artifact("list", {})
 
+    async def search(
+        self,
+        query: str = "",
+        prefix: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        limit: int | None = None,
+    ) -> Any:
+        return await _call_artifact(
+            "search",
+            {"query": query, "prefix": prefix, "metadata": dict(metadata or {}), "limit": limit},
+        )
+
     async def get(self, name: str) -> Any:
         return await _call_artifact("get", {"name": name})
 
@@ -212,9 +224,28 @@ class _Artifacts:
     async def delete(self, name: str) -> Any:
         return await _call_artifact("delete", {"name": name})
 
+    async def export(self, name: str) -> Any:
+        return await _call_artifact("export", {"name": name})
+
+    async def import_artifact(self, record: dict[str, Any], overwrite: bool = False) -> Any:
+        return await _call_artifact("import", {"record": dict(record), "overwrite": overwrite})
+
 
 class _Workflows:
-    _reserved_names = frozenset({"call", "create", "delete", "get", "invoke", "list", "refresh", "search", "update"})
+    _reserved_names = frozenset({
+        "call",
+        "create",
+        "delete",
+        "export",
+        "get",
+        "history",
+        "import_workflow",
+        "invoke",
+        "list",
+        "refresh",
+        "search",
+        "update",
+    })
 
     def __init__(self, records: list[dict[str, Any]]) -> None:
         self._generated_binding_names: set[str] = set()
@@ -261,10 +292,31 @@ class _Workflows:
         source: str | None = None,
         description: str | None = None,
         tags: list[str] | None = None,
+        expected_version: int | None = None,
     ) -> Any:
-        updated = await _call_workflow("update", {"name": name, "source": source, "description": description, "tags": tags})
+        updated = await _call_workflow(
+            "update",
+            {
+                "name": name,
+                "source": source,
+                "description": description,
+                "tags": tags,
+                "expected_version": expected_version,
+            },
+        )
         await self.refresh()
         return updated
+
+    async def history(self, name: str) -> Any:
+        return await _call_workflow("history", {"name": name})
+
+    async def export(self, name: str, version: int | None = None) -> Any:
+        return await _call_workflow("export", {"name": name, "version": version})
+
+    async def import_workflow(self, record: dict[str, Any], overwrite: bool = False) -> Any:
+        imported = await _call_workflow("import", {"record": dict(record), "overwrite": overwrite})
+        await self.refresh()
+        return imported
 
     async def search(self, query: str, limit: int = 5) -> Any:
         return await _call_workflow("search", {"query": query, "limit": limit})

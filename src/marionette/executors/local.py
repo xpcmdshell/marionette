@@ -408,6 +408,16 @@ class LocalSubprocessSession:
             return self.artifacts.load(str(kwargs["name"]))
         if method == "list":
             return self.artifacts.list()
+        if method == "search":
+            from marionette.runtime import _search_artifacts
+
+            return _search_artifacts(
+                self.artifacts.list(),
+                str(kwargs.get("query") or ""),
+                prefix=str(kwargs["prefix"]) if kwargs.get("prefix") is not None else None,
+                metadata=dict(kwargs.get("metadata") or {}),
+                limit=int(kwargs["limit"]) if kwargs.get("limit") is not None else None,
+            )
         if method == "get":
             return self.artifacts.get(str(kwargs["name"]))
         if method == "exists":
@@ -415,6 +425,23 @@ class LocalSubprocessSession:
         if method == "delete":
             self.artifacts.delete(str(kwargs["name"]))
             return None
+        if method == "export":
+            name = str(kwargs["name"])
+            metadata = self.artifacts.get(name)
+            if metadata is None:
+                raise FileNotFoundError(f"Artifact not found: {name}")
+            return {**metadata, "data": self.artifacts.load(name)}
+        if method == "import":
+            record = dict(kwargs["record"])
+            name = str(record["name"])
+            if self.artifacts.exists(name) and not kwargs.get("overwrite"):
+                raise FileExistsError(f"Artifact already exists: {name}")
+            return self.artifacts.save(
+                name,
+                record.get("data"),
+                description=str(record.get("description") or ""),
+                metadata=dict(record.get("metadata") or {}),
+            )
         raise ValueError(f"Unsupported artifact method: {method}")
 
     def _workflow_call(self, method: str, kwargs: dict[str, Any]) -> Any:
@@ -433,6 +460,19 @@ class LocalSubprocessSession:
                 source=str(kwargs["source"]) if kwargs.get("source") is not None else None,
                 description=str(kwargs["description"]) if kwargs.get("description") is not None else None,
                 tags=list(kwargs["tags"]) if kwargs.get("tags") is not None else None,
+                expected_version=int(kwargs["expected_version"]) if kwargs.get("expected_version") is not None else None,
+            )
+        if method == "history":
+            return self.workflows.history(str(kwargs["name"]))
+        if method == "export":
+            return self.workflows.export(
+                str(kwargs["name"]),
+                version=int(kwargs["version"]) if kwargs.get("version") is not None else None,
+            )
+        if method == "import":
+            return self.workflows.import_workflow(
+                dict(kwargs["record"]),
+                overwrite=bool(kwargs.get("overwrite")),
             )
         if method == "search":
             return self.workflows.search(str(kwargs["query"]), limit=int(kwargs.get("limit") or 5))

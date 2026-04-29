@@ -21,10 +21,12 @@ class SatelliteServer:
     host: str = "127.0.0.1"
     port: int = 0
     max_timeout: float | None = None
+    health_metadata: dict[str, Any] = field(default_factory=dict)
     _server: ThreadingHTTPServer | None = field(default=None, init=False)
     _thread: threading.Thread | None = field(default=None, init=False)
     _sessions: dict[str, CodeRuntime] = field(default_factory=dict, init=False)
     _loop: asyncio.AbstractEventLoop | None = field(default=None, init=False)
+    _session_lock: asyncio.Lock | None = field(default=None, init=False)
 
     @property
     def url(self) -> str:
@@ -37,9 +39,13 @@ class SatelliteServer:
         if self._server is not None:
             return
         self._loop = asyncio.get_running_loop()
+        self._session_lock = asyncio.Lock()
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                owner._handle(self, "GET")
+
             def do_POST(self) -> None:
                 owner._handle(self, "POST")
 
@@ -66,6 +72,9 @@ class SatelliteServer:
             self._thread = None
 
     def _handle(self, handler: BaseHTTPRequestHandler, method: str) -> None:
+        if method == "GET" and handler.path == "/health":
+            self._send(handler, HTTPStatus.OK, self._health())
+            return
         if not self._authorized(handler):
             self._send(handler, HTTPStatus.UNAUTHORIZED, {"message": "Unauthorized"})
             return
@@ -90,16 +99,36 @@ class SatelliteServer:
         except Exception as exc:
             self._send(handler, HTTPStatus.BAD_REQUEST, {"message": str(exc), "kind": type(exc).__name__})
 
+    def _health(self) -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "auth": "bearer-token" if self.auth_token is not None else "none",
+            "sessions": len(self._sessions),
+            "max_timeout": self.max_timeout,
+            **self.health_metadata,
+        }
+
     async def _open_session(self, session_id: str) -> None:
         if not session_id:
             raise ValueError("session_id is required")
-        if session_id not in self._sessions:
+        if self._session_lock is None:
+            raise RuntimeError("Satellite server session lock is not initialized")
+        async with self._session_lock:
+            if session_id in self._sessions:
+                return
             runtime = self.runtime_factory(session_id)
-            await runtime.start()
+            try:
+                await runtime.start()
+            except Exception:
+                await runtime.close()
+                raise
             self._sessions[session_id] = runtime
 
     async def _close_session(self, session_id: str) -> None:
-        runtime = self._sessions.pop(session_id, None)
+        if self._session_lock is None:
+            raise RuntimeError("Satellite server session lock is not initialized")
+        async with self._session_lock:
+            runtime = self._sessions.pop(session_id, None)
         if runtime is not None:
             await runtime.close()
 

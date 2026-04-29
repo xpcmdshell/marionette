@@ -9,6 +9,7 @@ dependencies = [
 
 [project.scripts]
 marionette-mcp = "marionette.cli.mcp:main"
+marionette-satellite = "marionette.cli.satellite:main"
 marionette-store = "marionette.cli.store:main"
 
 [project.optional-dependencies]

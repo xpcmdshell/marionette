@@ -5,6 +5,9 @@ __pycache__/
 .ruff_cache/
 .venv/
 .deno/
+.marionette/
+.marionette-satellite/
+.marionette-review-policy/
 dist/
 build/
 *.egg-info/

@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import inspect
 import json
+import keyword
+import os
 import re
 import subprocess
+from datetime import timedelta
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
@@ -130,6 +135,10 @@ class CLICommand:
     preset: Mapping[str, Any] = field(default_factory=dict)
     tags: tuple[str, ...] = ("cli",)
     timeout: float = 30.0
+    options: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    positionals: tuple[Mapping[str, Any], ...] = ()
+    env: Mapping[str, str] = field(default_factory=dict)
+    cwd: str | None = None
 
     def required_parameters(self) -> tuple[str, ...]:
         return self.parameters if self.required is None else self.required
@@ -170,11 +179,13 @@ class CLIToolProvider:
         except KeyError as exc:
             raise LookupError(f"Tool not found: {request.name}") from exc
         arguments = {**dict(command.preset), **request.arguments}
-        argv = _build_cli_argv(command.argv, arguments)
+        argv = _build_cli_argv(command, arguments)
         process = await asyncio.create_subprocess_exec(
             *argv,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            cwd=command.cwd,
+            env={**os.environ, **dict(command.env)} if command.env else None,
         )
         stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=command.timeout)
         if process.returncode != 0:
@@ -195,6 +206,8 @@ class HTTPEndpoint:
     required: tuple[str, ...] | None = None
     preset: Mapping[str, Any] = field(default_factory=dict)
     tags: tuple[str, ...] = ("http",)
+    param_config: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    include_query_params: bool = True
 
     def required_parameters(self) -> tuple[str, ...]:
         return self.parameters if self.required is None else self.required
@@ -224,7 +237,14 @@ class HTTPToolProvider:
         return [
             ToolSpec(
                 name=f"{self.namespace}.{endpoint.name}",
-                parameters=tuple(dict.fromkeys((*endpoint.parameters, "query_params"))),
+                parameters=tuple(
+                    dict.fromkeys(
+                        (
+                            *endpoint.parameters,
+                            *(("query_params",) if endpoint.include_query_params else ()),
+                        )
+                    )
+                ),
                 required=endpoint.required_parameters(),
                 description=endpoint.description,
                 tags=_merge_tags(self.tags, endpoint.tags),
@@ -244,25 +264,44 @@ class HTTPToolProvider:
         return ToolResult(value=await asyncio.to_thread(self._call_sync, endpoint, arguments))
 
     def _call_sync(self, endpoint: HTTPEndpoint, arguments: dict[str, Any]) -> Any:
-        url = self._url(endpoint, arguments)
+        self._validate_http_arguments(endpoint, arguments)
         body = None
         method = endpoint.method.upper()
-        path_params = set(_path_parameters(endpoint.path))
-        body_params = {
-            key: value
-            for key, value in arguments.items()
-            if key not in path_params and key != "query_params"
-        }
+        body_params: dict[str, Any] = {}
+        query_params = dict(arguments.get("query_params") or {}) if endpoint.include_query_params else {}
         if method in {"POST", "PUT", "PATCH"} and body_params:
             body = json.dumps(body_params).encode()
         headers = dict(self.headers)
+        for key, spec in endpoint.param_config.items():
+            if key not in arguments or arguments[key] is None:
+                continue
+            location = str(spec.get("in") or self._default_param_location(endpoint, key))
+            if location == "path":
+                continue
+            if location == "query":
+                query_params[key] = arguments[key]
+            elif location == "body":
+                body_params[key] = arguments[key]
+            elif location == "header":
+                headers[str(spec.get("header") or key)] = str(arguments[key])
+            else:
+                raise ValueError(f"HTTP endpoint {endpoint.name!r} has unsupported parameter location {location!r}")
+        url = self._url(endpoint, arguments, query_params)
+        if method in {"POST", "PUT", "PATCH"} and body_params:
+            body = json.dumps(body_params).encode()
         if body is not None:
             headers.setdefault("content-type", "application/json")
         request = Request(url, data=body, headers=headers, method=method)
-        with urlopen(request, timeout=self.timeout) as response:
-            data = response.read()
-            text = data.decode()
-            content_type = response.headers.get("content-type", "")
+        try:
+            with urlopen(request, timeout=self.timeout) as response:
+                data = response.read()
+                text = data.decode()
+                content_type = response.headers.get("content-type", "")
+        except HTTPError as exc:
+            error_body = exc.read().decode(errors="replace")
+            raise RuntimeError(
+                f"HTTP tool {self.namespace}.{endpoint.name} failed with status {exc.code}: {error_body}"
+            ) from exc
         if "json" in content_type:
             return json.loads(text)
         try:
@@ -270,19 +309,29 @@ class HTTPToolProvider:
         except json.JSONDecodeError:
             return text
 
-    def _url(self, endpoint: HTTPEndpoint, arguments: dict[str, Any]) -> str:
+    def _validate_http_arguments(self, endpoint: HTTPEndpoint, arguments: Mapping[str, Any]) -> None:
+        allowed = set(endpoint.parameters)
+        if endpoint.include_query_params:
+            allowed.add("query_params")
+        unexpected = sorted(key for key in arguments if key not in allowed)
+        if unexpected:
+            raise ValueError(f"Unexpected argument(s) for HTTP tool {self.namespace}.{endpoint.name}: {', '.join(unexpected)}")
+        for required in endpoint.required_parameters():
+            if required not in arguments or arguments[required] is None:
+                raise ValueError(f"Missing required argument for HTTP tool {self.namespace}.{endpoint.name}: {required}")
+
+    def _default_param_location(self, endpoint: HTTPEndpoint, parameter: str) -> str:
+        if parameter in set(_path_parameters(endpoint.path)):
+            return "path"
+        return "query" if endpoint.method.upper() == "GET" else "body"
+
+    def _url(self, endpoint: HTTPEndpoint, arguments: dict[str, Any], query_params: Mapping[str, Any]) -> str:
         path = endpoint.path
         for parameter in _path_parameters(path):
             if parameter not in arguments:
                 raise ValueError(f"Missing required path parameter: {parameter}")
             path = path.replace("{" + parameter + "}", quote(str(arguments[parameter]), safe=""))
         url = self.base_url + path
-        query_params = dict(arguments.get("query_params") or {})
-        if endpoint.method.upper() == "GET":
-            path_params = set(_path_parameters(endpoint.path))
-            for key, value in arguments.items():
-                if key not in path_params and key != "query_params" and value is not None:
-                    query_params.setdefault(key, value)
         if query_params:
             url += "?" + urlencode(query_params, doseq=True)
         return url
@@ -366,6 +415,133 @@ class _DeclarativeMCPToolProvider:
         return self._provider
 
 
+class _MCPTransportToolProvider:
+    def __init__(
+        self,
+        *,
+        namespace: str,
+        transport: str,
+        description: str = "",
+        tags: Sequence[str] = ("mcp",),
+        command: str | None = None,
+        args: Sequence[str] = (),
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        url: str | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float = 30.0,
+        sse_read_timeout: float = 300.0,
+    ) -> None:
+        self.namespace = namespace
+        self.transport = transport
+        self.description = description
+        self.tags = tuple(tags)
+        self.command = command
+        self.args = tuple(args)
+        self.env = dict(env or {})
+        self.cwd = cwd
+        self.url = url
+        self.headers = dict(headers or {})
+        self.timeout = timeout
+        self.sse_read_timeout = sse_read_timeout
+        self._stack: contextlib.AsyncExitStack | None = None
+        self._provider: MCPToolProvider | None = None
+
+    async def specs(self) -> list[ToolSpec]:
+        return await (await self._provider_instance()).specs()
+
+    async def call(self, request: ToolRequest, context: ToolContext) -> ToolResult:
+        return await (await self._provider_instance()).call(request, context)
+
+    async def close(self) -> None:
+        if self._stack is not None:
+            await self._stack.aclose()
+            self._stack = None
+            self._provider = None
+
+    async def _provider_instance(self) -> MCPToolProvider:
+        if self._provider is not None:
+            return self._provider
+        session = await self._connect()
+        self._provider = MCPToolProvider(
+            namespace=self.namespace,
+            session=session,
+            description=self.description,
+            tags=self.tags,
+        )
+        return self._provider
+
+    async def _connect(self) -> Any:
+        try:
+            from mcp import ClientSession, StdioServerParameters
+            from mcp.client.sse import sse_client
+            from mcp.client.stdio import stdio_client
+            from mcp.client.streamable_http import streamable_http_client
+            import httpx
+        except ImportError as exc:
+            raise ImportError("Declarative MCP transport tools require the 'mcp' package") from exc
+
+        stack = contextlib.AsyncExitStack()
+        self._stack = stack
+        try:
+            if self.transport == "stdio":
+                if self.command is None:
+                    raise ValueError(f"MCP stdio tool {self.namespace!r} requires a command")
+                streams = await stack.enter_async_context(
+                    stdio_client(
+                        StdioServerParameters(
+                            command=self.command,
+                            args=list(self.args),
+                            env=self.env or None,
+                            cwd=self.cwd,
+                        )
+                    )
+                )
+                read_stream, write_stream = streams
+            elif self.transport == "sse":
+                if self.url is None:
+                    raise ValueError(f"MCP SSE tool {self.namespace!r} requires a url")
+                streams = await stack.enter_async_context(
+                    sse_client(
+                        self.url,
+                        headers=self.headers or None,
+                        timeout=self.timeout,
+                        sse_read_timeout=self.sse_read_timeout,
+                    )
+                )
+                read_stream, write_stream = streams
+            elif self.transport == "streamable_http":
+                if self.url is None:
+                    raise ValueError(f"MCP streamable_http tool {self.namespace!r} requires a url")
+                http_client = await stack.enter_async_context(
+                    httpx.AsyncClient(headers=self.headers or None, timeout=self.timeout)
+                )
+                streams = await stack.enter_async_context(
+                    streamable_http_client(
+                        self.url,
+                        http_client=http_client,
+                        terminate_on_close=True,
+                    )
+                )
+                read_stream, write_stream = streams[0], streams[1]
+            else:
+                raise ValueError(f"Unsupported MCP transport for {self.namespace!r}: {self.transport!r}")
+
+            session = await stack.enter_async_context(
+                ClientSession(
+                    read_stream,
+                    write_stream,
+                    read_timeout_seconds=timedelta(seconds=self.timeout),
+                )
+            )
+            await session.initialize()
+            return session
+        except Exception:
+            await stack.aclose()
+            self._stack = None
+            raise
+
+
 class ToolRegistry:
     def __init__(self, providers: Sequence[ToolProvider], middleware: Sequence[ToolMiddleware]) -> None:
         self.providers = tuple(providers)
@@ -375,6 +551,7 @@ class ToolRegistry:
         specs = []
         for provider in self.providers:
             specs.extend(await provider.specs())
+        _validate_tool_binding_names(specs)
         return {"tools": [asdict(spec) for spec in specs]}
 
     async def call(self, request: ToolRequest, context: ToolContext) -> Any:
@@ -400,6 +577,15 @@ class ToolRegistry:
             call_next = wrapped
 
         return (await call_next(request, context)).value
+
+    async def close(self) -> None:
+        for provider in self.providers:
+            close = getattr(provider, "close", None)
+            if close is None:
+                continue
+            result = close()
+            if inspect.isawaitable(result):
+                await result
 
 
 def load_tool_providers(path: str | Path) -> list[ToolProvider]:
@@ -441,16 +627,34 @@ def _cli_provider_from_yaml(definition: dict[str, Any], definition_path: Path) -
     name = str(definition["name"])
     command = definition.get("command")
     if isinstance(command, str):
-        argv = (command,)
+        argv = (_interpolate_env(command, definition_path),)
     else:
-        argv = tuple(str(part) for part in command)
-    schema_options = dict((definition.get("schema") or {}).get("options") or {})
+        argv = tuple(_interpolate_env(str(part), definition_path) for part in command)
+    argv = (
+        *argv,
+        *tuple(
+            _interpolate_env(str(part), definition_path)
+            for part in _string_sequence(definition.get("args") or (), "args", definition_path)
+        ),
+    )
+    schema = dict(definition.get("schema") or {})
+    schema_options = {str(key): _parameter_config(value, definition_path) for key, value in dict(schema.get("options") or {}).items()}
+    schema_positionals = tuple(_cli_positional_config(value, definition_path) for value in list(schema.get("positional") or ()))
+    env = {
+        key: _interpolate_env(value, definition_path)
+        for key, value in _string_mapping(definition.get("env") or {}, "env", definition_path).items()
+    }
+    cwd = _optional_interpolated_string(definition.get("cwd"), "cwd", definition_path)
     recipes = dict(definition.get("recipes") or {})
     commands: dict[str, CLICommand] = {}
     if recipes:
         for recipe_name, recipe in recipes.items():
             params = dict(recipe.get("params") or {})
-            required = tuple(key for key, value in params.items() if "default" not in dict(value or {}))
+            required = tuple(
+                key
+                for key, value in params.items()
+                if bool(dict(value or {}).get("required", True)) and "default" not in dict(value or {})
+            )
             preset = dict(recipe.get("preset") or {})
             for key, value in params.items():
                 value_dict = dict(value or {})
@@ -464,15 +668,38 @@ def _cli_provider_from_yaml(definition: dict[str, Any], definition_path: Path) -
                 preset=preset,
                 tags=("cli", "yaml", *tuple(definition.get("tags") or ())),
                 timeout=float(definition.get("timeout") or 30.0),
+                options=schema_options,
+                positionals=schema_positionals,
+                env=env,
+                cwd=cwd,
             )
     else:
         commands["run"] = CLICommand(
             argv=argv,
             description=str(definition.get("description") or ""),
-            parameters=tuple(schema_options.keys()),
-            required=tuple(schema_options.keys()),
+            parameters=tuple((*schema_options.keys(), *(str(item["name"]) for item in schema_positionals))),
+            required=tuple(
+                key
+                for key, value in {
+                    **schema_options,
+                    **{str(item["name"]): item for item in schema_positionals},
+                }.items()
+                if bool(dict(value or {}).get("required", True)) and "default" not in dict(value or {})
+            ),
             tags=("cli", "yaml", *tuple(definition.get("tags") or ())),
             timeout=float(definition.get("timeout") or 30.0),
+            preset={
+                str(key): value["default"]
+                for key, value in {
+                    **schema_options,
+                    **{str(item["name"]): item for item in schema_positionals},
+                }.items()
+                if "default" in value
+            },
+            options=schema_options,
+            positionals=schema_positionals,
+            env=env,
+            cwd=cwd,
         )
     return CLIToolProvider(
         namespace=name,
@@ -484,7 +711,7 @@ def _cli_provider_from_yaml(definition: dict[str, Any], definition_path: Path) -
 
 def _http_provider_from_yaml(definition: dict[str, Any], definition_path: Path) -> HTTPToolProvider:
     name = _required_string(definition, "name", definition_path)
-    base_url = _required_string(definition, "base_url", definition_path)
+    base_url = _required_interpolated_string(definition, "base_url", definition_path)
     raw_endpoints = definition.get("endpoints")
     if not isinstance(raw_endpoints, dict) or not raw_endpoints:
         raise ValueError(f"HTTP tool definition {definition_path} must define one or more endpoints")
@@ -492,12 +719,17 @@ def _http_provider_from_yaml(definition: dict[str, Any], definition_path: Path) 
         _http_endpoint_from_yaml(endpoint_name=str(endpoint_name), definition=dict(endpoint_definition or {}), path=definition_path)
         for endpoint_name, endpoint_definition in raw_endpoints.items()
     ]
+    headers = {
+        str(key): _interpolate_env(str(value), definition_path)
+        for key, value in dict(definition.get("headers") or {}).items()
+    }
+    headers.update(_http_auth_headers(definition.get("auth") or {}, definition_path))
     return HTTPToolProvider(
         namespace=name,
         base_url=base_url,
         endpoints=endpoints,
         description=str(definition.get("description") or f"HTTP tools from {definition_path.name}"),
-        headers={str(key): str(value) for key, value in dict(definition.get("headers") or {}).items()},
+        headers=headers,
         timeout=float(definition.get("timeout") or 30.0),
         tags=("http", *tuple(str(tag) for tag in definition.get("tags") or ())),
     )
@@ -510,6 +742,7 @@ def _http_endpoint_from_yaml(*, endpoint_name: str, definition: dict[str, Any], 
         raise ValueError(f"HTTP endpoint {endpoint_name!r} in {path} has unsupported method {method!r}")
     raw_params = dict(definition.get("params") or definition.get("parameters") or {})
     params = {key: _parameter_config(value, path) for key, value in raw_params.items()}
+    has_explicit_locations = any("in" in config for config in params.values())
     for path_parameter in _path_parameters(http_path):
         if path_parameter not in params:
             raise ValueError(
@@ -531,11 +764,68 @@ def _http_endpoint_from_yaml(*, endpoint_name: str, definition: dict[str, Any], 
         required=required,
         preset={str(key): value["default"] for key, value in params.items() if "default" in value},
         tags=("http", *tuple(str(tag) for tag in definition.get("tags") or ())),
+        param_config=params,
+        include_query_params=bool(definition.get("allow_query_params", not has_explicit_locations)),
     )
+
+
+def _http_auth_headers(raw_auth: Any, definition_path: Path) -> dict[str, str]:
+    if not raw_auth:
+        return {}
+    if not isinstance(raw_auth, Mapping):
+        raise ValueError(f"HTTP auth in {definition_path} must be an object")
+    auth = dict(raw_auth)
+    auth_type = str(auth.get("type") or "")
+    if auth_type != "bearer":
+        raise ValueError(f"HTTP auth in {definition_path} has unsupported type {auth_type!r}")
+    if "env" in auth:
+        env_name = str(auth["env"])
+        if env_name not in os.environ:
+            raise ValueError(f"Tool definition {definition_path} references missing environment variable {env_name!r}")
+        token = os.environ[env_name]
+    elif "token" in auth:
+        token = _interpolate_env(str(auth["token"]), definition_path)
+    else:
+        raise ValueError(f"HTTP bearer auth in {definition_path} must define 'env' or 'token'")
+    return {"Authorization": f"Bearer {token}"}
 
 
 def _mcp_provider_from_yaml(definition: dict[str, Any], definition_path: Path) -> MCPToolProvider:
     name = _required_string(definition, "name", definition_path)
+    tags = ("mcp", *tuple(str(tag) for tag in definition.get("tags") or ()))
+    description = str(definition.get("description") or f"MCP tools from {definition_path.name}")
+    if "session_factory" not in definition:
+        if "transport" not in definition:
+            raise ValueError(f"MCP tool definition {definition_path} must define either 'transport' or 'session_factory'")
+        transport = str(definition.get("transport") or "")
+        if transport not in {"stdio", "sse", "streamable_http"}:
+            raise ValueError(
+                f"MCP tool definition {definition_path} has unsupported transport {transport!r}; "
+                "expected 'stdio', 'sse', or 'streamable_http'"
+            )
+        env = _string_mapping(definition.get("env") or {}, "env", definition_path)
+        headers = _string_mapping(definition.get("headers") or {}, "headers", definition_path)
+        return _MCPTransportToolProvider(
+            namespace=name,
+            transport=transport,
+            description=description,
+            tags=tags,
+            command=_optional_interpolated_string(definition.get("command"), "command", definition_path)
+            if transport != "stdio"
+            else _required_interpolated_string(definition, "command", definition_path),
+            args=tuple(
+                _interpolate_env(str(arg), definition_path)
+                for arg in _string_sequence(definition.get("args") or (), "args", definition_path)
+            ),
+            env={key: _interpolate_env(value, definition_path) for key, value in env.items()},
+            cwd=_optional_interpolated_string(definition.get("cwd"), "cwd", definition_path),
+            url=_optional_interpolated_string(definition.get("url"), "url", definition_path)
+            if transport == "stdio"
+            else _required_interpolated_string(definition, "url", definition_path),
+            headers={key: _interpolate_env(value, definition_path) for key, value in headers.items()},
+            timeout=float(definition.get("timeout") or 30.0),
+            sse_read_timeout=float(definition.get("sse_read_timeout") or 300.0),
+        )
     session_factory_path = _required_string(definition, "session_factory", definition_path)
     session_factory = _load_dotted_object(session_factory_path, definition_path)
     if not callable(session_factory):
@@ -547,8 +837,8 @@ def _mcp_provider_from_yaml(definition: dict[str, Any], definition_path: Path) -
         namespace=name,
         session_factory=session_factory,
         session_kwargs=session_kwargs,
-        description=str(definition.get("description") or f"MCP tools from {definition_path.name}"),
-        tags=("mcp", *tuple(str(tag) for tag in definition.get("tags") or ())),
+        description=description,
+        tags=tags,
     )
 
 
@@ -565,6 +855,50 @@ def _parameter_config(value: Any, definition_path: Path) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise ValueError(f"Tool parameter entries in {definition_path} must be objects")
     return dict(value)
+
+
+def _cli_positional_config(value: Any, definition_path: Path) -> dict[str, Any]:
+    config = _parameter_config(value, definition_path)
+    if "name" not in config or not str(config["name"]):
+        raise ValueError(f"CLI positional entries in {definition_path} must define a non-empty name")
+    return config
+
+
+def _string_mapping(value: Any, key: str, definition_path: Path) -> dict[str, str]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"Tool definition {definition_path} field {key!r} must be an object")
+    return {str(map_key): str(map_value) for map_key, map_value in value.items()}
+
+
+def _string_sequence(value: Any, key: str, definition_path: Path) -> tuple[str, ...]:
+    if isinstance(value, str) or not isinstance(value, Sequence):
+        raise ValueError(f"Tool definition {definition_path} field {key!r} must be a list")
+    return tuple(str(item) for item in value)
+
+
+def _optional_interpolated_string(value: Any, key: str, definition_path: Path) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Tool definition {definition_path} field {key!r} must be a non-empty string")
+    return _interpolate_env(value, definition_path)
+
+
+def _required_interpolated_string(definition: Mapping[str, Any], key: str, definition_path: Path) -> str:
+    return _interpolate_env(_required_string(definition, key, definition_path), definition_path)
+
+
+_ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _interpolate_env(value: str, definition_path: Path) -> str:
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name not in os.environ:
+            raise ValueError(f"Tool definition {definition_path} references missing environment variable {name!r}")
+        return os.environ[name]
+
+    return _ENV_PATTERN.sub(replace, value)
 
 
 def _load_dotted_object(dotted_path: str, definition_path: Path) -> Any:
@@ -590,19 +924,63 @@ def _local_tool_name(namespace: str, name: str) -> str:
     return name.removeprefix(prefix)
 
 
-def _build_cli_argv(base_argv: Sequence[str], arguments: Mapping[str, Any]) -> list[str]:
-    argv = [str(part) for part in base_argv]
-    for key, value in arguments.items():
+def _build_cli_argv(command: CLICommand, arguments: Mapping[str, Any]) -> list[str]:
+    argv = [str(part) for part in command.argv]
+    options = {str(key): dict(value) for key, value in command.options.items()}
+    positionals = [dict(value) for value in command.positionals]
+    positional_names = tuple(str(item["name"]) for item in positionals)
+    allowed = set(command.parameters)
+    allowed.update(options)
+    allowed.update(positional_names)
+    unexpected = sorted(str(key) for key in arguments if str(key) not in allowed)
+    if unexpected:
+        raise ValueError(f"Unexpected argument(s) for CLI tool: {', '.join(unexpected)}")
+    for required in command.required_parameters():
+        if required not in arguments or arguments[required] is None:
+            raise ValueError(f"Missing required argument for CLI tool: {required}")
+
+    if not options and not positionals:
+        for key, value in arguments.items():
+            if value is None or value is False:
+                continue
+            flag = "--" + key.replace("_", "-")
+            if value is True:
+                argv.append(flag)
+            elif isinstance(value, list | tuple):
+                for item in value:
+                    argv.extend([flag, str(item)])
+            else:
+                argv.extend([flag, str(value)])
+        return argv
+
+    for name, spec in options.items():
+        if name not in arguments:
+            continue
+        value = arguments[name]
         if value is None or value is False:
             continue
-        flag = "--" + key.replace("_", "-")
-        if value is True:
-            argv.append(flag)
-        elif isinstance(value, list | tuple):
+        if spec.get("flag"):
+            flag = str(spec["flag"])
+        elif spec.get("short"):
+            flag = f"-{spec['short']}"
+        else:
+            flag = "--" + name.replace("_", "-")
+        option_type = str(spec.get("type") or "string")
+        if option_type == "boolean":
+            if value:
+                argv.append(flag)
+        elif option_type == "array":
+            if not isinstance(value, list | tuple):
+                raise ValueError(f"CLI option {name!r} must be a list")
             for item in value:
                 argv.extend([flag, str(item)])
         else:
             argv.extend([flag, str(value)])
+
+    for positional in positionals:
+        name = str(positional["name"])
+        if name in arguments and arguments[name] is not None:
+            argv.append(str(arguments[name]))
     return argv
 
 
@@ -668,3 +1046,41 @@ def _merge_tags(*tag_groups: Sequence[str]) -> tuple[str, ...]:
             if tag not in tags:
                 tags.append(str(tag))
     return tuple(tags)
+
+
+_TOOL_NAMESPACE_RESERVED = frozenset({"call", "list", "search"})
+_TOOL_METHOD_RESERVED = frozenset({"list"})
+_TOOL_PARAMETER_RESERVED = frozenset({"self"})
+
+
+def _validate_tool_binding_names(specs: Sequence[ToolSpec]) -> None:
+    seen: set[tuple[str, str]] = set()
+    for spec in specs:
+        if "." not in spec.name:
+            raise ValueError(f"Tool name {spec.name!r} must include a namespace and method")
+        namespace, method = spec.name.rsplit(".", 1)
+        for label, value in (("namespace", namespace), ("method", method)):
+            if not value.isidentifier() or value.startswith("_") or keyword.iskeyword(value):
+                raise ValueError(
+                    f"Tool binding {spec.name!r} has invalid {label} {value!r}; "
+                    "tool binding names must be valid Python identifiers"
+                )
+        for parameter in spec.parameters:
+            if (
+                not parameter.isidentifier()
+                or parameter.startswith("_")
+                or keyword.iskeyword(parameter)
+                or parameter in _TOOL_PARAMETER_RESERVED
+            ):
+                raise ValueError(
+                    f"Tool binding {spec.name!r} has invalid parameter {parameter!r}; "
+                    "tool binding parameters must be valid Python identifiers"
+                )
+        if namespace in _TOOL_NAMESPACE_RESERVED:
+            raise ValueError(f"Tool namespace {namespace!r} in {spec.name!r} is reserved")
+        if method in _TOOL_METHOD_RESERVED:
+            raise ValueError(f"Tool method {method!r} in {spec.name!r} is reserved")
+        binding = (namespace, method)
+        if binding in seen:
+            raise ValueError(f"Duplicate tool binding name: {namespace}.{method}")
+        seen.add(binding)

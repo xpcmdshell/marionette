@@ -147,7 +147,23 @@ class _ToolNamespace:
             return await _call_tool(name, arguments)
 
         binding.__name__ = name.rsplit(".", 1)[1]
-        binding.__doc__ = str(tool.get("description") or "")
+        binding.__doc__ = (
+            str(tool.get("description") or "")
+            + f"\n\nEquivalent: await tools.call('{name}', ...)"
+        ).strip()
+        ordered = [parameter for parameter in parameters if parameter in required] + [
+            parameter for parameter in parameters if parameter not in required
+        ]
+        binding.__signature__ = inspect.Signature(
+            [
+                inspect.Parameter(
+                    parameter,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    default=inspect.Parameter.empty if parameter in required else None,
+                )
+                for parameter in ordered
+            ]
+        )
         return binding
 
 

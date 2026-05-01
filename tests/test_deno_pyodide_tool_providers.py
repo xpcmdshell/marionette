@@ -451,7 +451,7 @@ description: Missing required factory
 """.strip()
     )
 
-    with pytest.raises(ValueError, match="session_factory"):
+    with pytest.raises(ValueError, match="transport.*session_factory"):
         load_tool_providers(tools_path)
 
 

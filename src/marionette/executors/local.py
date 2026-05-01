@@ -71,7 +71,11 @@ class LocalSubprocessExecutor:
             boundary_middleware=tuple(boundary_middleware),
             startup_timeout=self.startup_timeout,
         )
-        await session.initialize()
+        try:
+            await session.initialize()
+        except Exception:
+            await session.close()
+            raise
         return session
 
     def capabilities(self, sandbox: Sandbox | None = None) -> dict[str, Any]:
@@ -142,7 +146,9 @@ class LocalSubprocessSession:
         manifest = await self.tool_registry.manifest()
         if self.workflows is not None:
             manifest["workflows"] = self.workflows.list()
-        await self.request({"type": "init", "manifest": manifest}, timeout=self.startup_timeout)
+        response = await self.request({"type": "init", "manifest": manifest}, timeout=self.startup_timeout)
+        if response.get("type") != "ready":
+            raise RuntimeError(f"Local worker initialization failed: {response!r}")
 
     async def refresh_manifest(self) -> None:
         await self.initialize()

@@ -255,19 +255,21 @@ class CodeRuntime:
             }
             if "boundary_middleware" in inspect.signature(self.executor.open).parameters:
                 open_kwargs["boundary_middleware"] = self.boundary_middleware
-            self._session = await self.executor.open(
-                **open_kwargs,
-            )
-            if self.sync_deps_on_start and self.deps is not None:
-                try:
+            try:
+                self._session = await self.executor.open(
+                    **open_kwargs,
+                )
+                if self.sync_deps_on_start and self.deps is not None:
                     result = await self.run("await deps.sync()", timeout=self.default_timeout)
                     if result.status != "ok":
                         message = result.error.message if result.error is not None else "dependency sync failed"
                         raise RuntimeError(message)
-                except Exception:
+            except Exception:
+                if self._session is not None:
                     await self._session.close()
                     self._session = None
-                    raise
+                await self.tool_registry.close()
+                raise
         return self
 
     async def __aexit__(
@@ -283,6 +285,7 @@ class CodeRuntime:
         if self._session is not None:
             await self._session.close()
             self._session = None
+        await self.tool_registry.close()
 
     async def run(self, code: str, *, timeout: float | None = None) -> RunResult:
         timeout = self.default_timeout if timeout is None else timeout

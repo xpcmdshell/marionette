@@ -64,10 +64,16 @@ class DenoPyodideExecutor:
             boundary_middleware=tuple(boundary_middleware),
             startup_timeout=self.startup_timeout,
         )
-        manifest = await tool_registry.manifest()
-        if workflows is not None:
-            manifest["workflows"] = workflows.list()
-        await session.request({"type": "init", "manifest": manifest}, timeout=self.startup_timeout)
+        try:
+            manifest = await tool_registry.manifest()
+            if workflows is not None:
+                manifest["workflows"] = workflows.list()
+            response = await session.request({"type": "init", "manifest": manifest}, timeout=self.startup_timeout)
+            if response.get("type") != "ready":
+                raise RuntimeError(f"Deno worker initialization failed: {response!r}")
+        except Exception:
+            await session.close()
+            raise
         return session
 
     def _run_argv(self, runner: Path, deno_dir: Path, sandbox: Sandbox) -> list[str]:

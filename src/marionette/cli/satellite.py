@@ -7,17 +7,19 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
-from marionette import (
-    CodeRuntime,
-    ContainerRunPlan,
-    FileStorage,
-    LocalSubprocessExecutor,
-    RedisStorage,
-    Sandbox,
-    SatelliteServer,
-    load_tool_providers,
-)
+from marionette import ContainerRunPlan
+from marionette.executors.local import LocalPython
+from marionette.redis_storage import RedisStorage
+from marionette.runtime import Runtime
+from marionette.satellite import SatelliteServer
+from marionette.storage import FileStorage
+from marionette.tools import load_tool_providers
+
+
+class ConfigError(ValueError):
+    pass
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -47,30 +49,31 @@ def main(argv: list[str] | None = None) -> None:
         parser.exit(2, f"{parser.prog}: error: {exc}\n")
 
 
-class ConfigError(ValueError):
-    pass
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run or plan a Marionette satellite server.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    serve = subparsers.add_parser("serve", help="Run the authenticated satellite HTTP server.")
+    serve = subparsers.add_parser("serve", help="Run the authenticated satellite Runtime server.")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8080)
-    serve.add_argument("--storage-root", type=Path)
-    serve.add_argument("--redis-url")
+    serve.add_argument(
+        "--storage-root",
+        type=Path,
+        help="Local tool, configuration, and worker root; may be combined with --redis-url.",
+    )
+    serve.add_argument(
+        "--redis-url",
+        help="Redis URL for durable state; combine with --storage-root for local runtime files.",
+    )
     serve.add_argument("--redis-prefix")
     serve.add_argument("--workspace-id")
-    serve.add_argument("--tools", action="append", type=Path, help="YAML tool definition directory. May be provided multiple times.")
+    serve.add_argument("--tools", action="append", type=Path, help="Additional YAML/JSON tool definition directory.")
     serve.add_argument("--work-root", type=Path)
     serve.add_argument("--venv", choices=("managed", "existing", "ephemeral", "none"), default="managed")
     serve.add_argument("--python", type=Path)
     serve.add_argument("--auth-token")
     serve.add_argument("--insecure-local-dev", action="store_true")
     serve.add_argument("--max-timeout", type=float)
-    serve.add_argument("--allow-runtime-deps", action="store_true")
-    serve.add_argument("--sandbox", choices=("locked", "open"), default="locked")
 
     plan = subparsers.add_parser("plan", help="Print an explicit Docker/Podman satellite run plan.")
     plan.add_argument("--image", required=True)
@@ -96,8 +99,6 @@ def validate_serve_args(args: argparse.Namespace) -> None:
         raise ConfigError("--auth-token and --insecure-local-dev are mutually exclusive")
     if args.storage_root is None and args.redis_url is None:
         raise ConfigError("--storage-root or --redis-url is required")
-    if args.storage_root is not None and args.redis_url is not None:
-        raise ConfigError("--storage-root and --redis-url are mutually exclusive")
 
 
 async def serve(args: argparse.Namespace) -> None:
@@ -111,28 +112,23 @@ async def serve(args: argparse.Namespace) -> None:
         for path in (candidate.expanduser().resolve() for candidate in (args.tools or ()))
         if path != auto_tool_path
     )
-    health_tool_providers = tuple(load_tool_providers(auto_tool_path)) + tuple(
-        provider for path in tool_paths for provider in load_tool_providers(path)
-    )
-    tool_namespaces = sorted({provider.namespace for provider in health_tool_providers})
+    base_providers = tuple(load_tool_providers(auto_tool_path))
+    extra_providers = tuple(provider for path in tool_paths for provider in load_tool_providers(path))
+    health_providers = base_providers + extra_providers
+    runtime = Runtime.from_base(base, storage=storage, tools=extra_providers)
 
-    def runtime_factory(session_id: str) -> CodeRuntime:
-        tool_providers = tuple(provider for path in tool_paths for provider in load_tool_providers(path))
-        return CodeRuntime.local(
-            base,
-            executor=LocalSubprocessExecutor(
-                workdir=work_root / session_id,
-                venv=args.venv,
-                python=args.python,
-            ),
-            storage=storage,
-            sandbox=_sandbox(args.sandbox),
-            tools=tool_providers,
+    def executor_factory() -> LocalPython:
+        return LocalPython(
+            workdir=work_root / f"worker-{uuid4().hex}",
+            venv=args.venv,
+            python=args.python,
         )
 
     server = SatelliteServer(
-        runtime_factory=runtime_factory,
+        runtime,
+        executor_factory=executor_factory,
         auth_token=args.auth_token,
+        insecure=args.insecure_local_dev,
         host=args.host,
         port=args.port,
         max_timeout=args.max_timeout,
@@ -140,16 +136,18 @@ async def serve(args: argparse.Namespace) -> None:
             "auth": "disabled-local-dev" if args.insecure_local_dev else "bearer-token",
             "workspace_id": args.workspace_id,
             "storage": "redis" if args.redis_url else "file",
-            "tools": {"count": len(tool_namespaces), "namespaces": tool_namespaces},
+            "tools": {"count": len(health_providers), "namespaces": sorted({provider.namespace for provider in health_providers})},
         },
     )
-    await server.start()
     try:
+        await server.start()
         await asyncio.Event().wait()
     finally:
         await server.close()
-        if hasattr(storage, "close"):
-            storage.close()
+        await runtime.close()
+        close = getattr(storage, "close", None)
+        if callable(close):
+            close()
 
 
 def _storage_from_args(args: argparse.Namespace) -> Any:
@@ -158,19 +156,9 @@ def _storage_from_args(args: argparse.Namespace) -> Any:
             url=args.redis_url,
             prefix=args.redis_prefix,
             workspace_id=args.workspace_id,
-            allow_runtime_deps=bool(args.allow_runtime_deps),
+            allow_runtime_deps=False,
         )
-    return FileStorage(
-        args.storage_root,
-        workspace_id=args.workspace_id,
-        allow_runtime_deps=bool(args.allow_runtime_deps),
-    )
-
-
-def _sandbox(name: str) -> Sandbox:
-    if name == "open":
-        return Sandbox(files="allow", network="allow", commands="allow")
-    return Sandbox.locked()
+    return FileStorage(args.storage_root, workspace_id=args.workspace_id, allow_runtime_deps=False)
 
 
 if __name__ == "__main__":

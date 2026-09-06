@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from marionette import CodeRuntime, LocalSubprocessExecutor, load_tool_providers
+from marionette import LocalPython, Runtime, load_tool_providers
 
 
 @pytest.mark.asyncio
@@ -78,14 +78,12 @@ recipes:
 """.strip()
     )
 
-    runtime = CodeRuntime(
-        executor=LocalSubprocessExecutor(workdir=tmp_path / "work", venv="none"),
-        tools=load_tool_providers(tools_path),
-    )
+    runtime = Runtime(tools=load_tool_providers(tools_path))
 
     async with runtime:
-        valid = await runtime.run(
-            """
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            valid = await session.run(
+                """
 callables = await tools.grep.list()
 value = await tools.grep.text(
     pattern="Needle",
@@ -95,12 +93,12 @@ value = await tools.grep.text(
 )
 {"callables": callables, "value": value}
 """,
-            timeout=20.0,
-        )
-        invalid = await runtime.run(
-            'await tools.grep.text(pattern="Needle", surprise=True)',
-            timeout=20.0,
-        )
+                timeout=20.0,
+            )
+            invalid = await session.run(
+                'await tools.grep.text(pattern="Needle", surprise=True)',
+                timeout=20.0,
+            )
 
     assert valid.status == "ok"
     assert valid.value["callables"] == [

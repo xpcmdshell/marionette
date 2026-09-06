@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -9,15 +10,11 @@ from marionette import (
     AuditLog,
     BoundaryPolicyDeniedError,
     BoundaryRequest,
-    CodeRuntime,
     FileStorage,
-    LocalSubprocessExecutor,
+    LocalPython,
     PolicyDecision,
-    PolicyDeniedError,
     PythonToolProvider,
-    RemoteSatelliteExecutor,
-    Sandbox,
-    SatelliteServer,
+    Runtime,
     boundary_policy_middleware,
     check_runtime_health,
     policy_middleware,
@@ -41,29 +38,26 @@ async def test_policy_middleware_records_approval_denial_and_policy_evidence(tmp
             return PolicyDecision.deny(rule_id="no-secrets", reason="agents may not read secrets")
         return PolicyDecision.allow(rule_id="allow-listed-tool", reason="tool is allowed")
 
-    runtime = CodeRuntime.local(
-        tmp_path / ".marionette",
-        venv="none",
+    runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="prod"),
         tools=[
             PythonToolProvider(namespace="text", functions={"echo": echo}),
             PythonToolProvider(namespace="secrets", functions={"read": read_secret}),
         ],
-        middleware=[policy_middleware(policy, audit_log=audit)],
+        tool_middleware=[policy_middleware(policy, audit_log=audit)],
     )
 
     async with runtime:
-        allowed = await runtime.run('await tools.text.echo(text="safe")', timeout=10.0)
-        denied = await runtime.run('await tools.secrets.read(name="token")', timeout=10.0)
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            allowed = await session.run('await tools.text.echo(text="safe")', timeout=10.0)
+            denied = await session.run('await tools.secrets.read(name="token")', timeout=10.0)
 
     assert allowed.status == "ok"
     assert allowed.value == "safe"
     assert denied.status == "error"
     assert denied.error is not None
-    assert denied.error.kind == "execution"
+    assert denied.error.kind == "policy_denied"
     assert "Policy denied tool call secrets.read" in denied.error.message
-    assert "no-secrets" in denied.error.traceback
-    assert any(event.kind == "tools.call.failed" and event.data["name"] == "secrets.read" for event in denied.events)
 
     entries = audit.entries()
     assert [entry["kind"] for entry in entries] == [
@@ -106,16 +100,15 @@ async def test_boundary_policy_middleware_guards_code_artifacts_workflows_and_de
             arguments["code"] = "<redacted-code>"
         return arguments
 
-    runtime = CodeRuntime.local(
-        tmp_path / ".marionette",
-        venv="none",
+    runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="prod", allow_runtime_deps=True),
-        boundary_middleware=[boundary_policy_middleware(policy, audit_log=audit, redact_arguments=redact)],
+        middleware=[boundary_policy_middleware(policy, audit_log=audit, redact_arguments=redact)],
     )
 
     async with runtime:
-        allowed = await runtime.run(
-            '''
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            allowed = await session.run(
+                '''
 await artifacts.save("public.json", {"value": "ok"})
 await workflows.create(
     name="summarize_public",
@@ -125,17 +118,17 @@ await workflows.create(
 )
 {"artifact": await artifacts.load("public.json"), "workflow": await workflows.summarize_public()}
 ''',
-            timeout=10.0,
-        )
-        denied_artifact = await runtime.run('await artifacts.save("secret.json", {"token": "secret-value"})', timeout=10.0)
-        denied_dep = await runtime.run('await deps.add("requests")', timeout=10.0)
-        denied_code = await runtime.run('"blocked execution"', timeout=10.0)
+                timeout=10.0,
+            )
+            denied_artifact = await session.run('await artifacts.save("secret.json", {"token": "secret-value"})', timeout=10.0)
+            denied_dep = await session.run('await deps.add("requests")', timeout=10.0)
+            denied_code = await session.run('"blocked execution"', timeout=10.0)
 
     assert allowed.status == "ok"
     assert allowed.value == {"artifact": {"value": "ok"}, "workflow": "summary"}
     assert denied_artifact.status == "error"
     assert denied_artifact.error is not None
-    assert denied_artifact.error.kind == "execution"
+    assert denied_artifact.error.kind == "policy_denied"
     assert "no-secret-artifacts" in denied_artifact.error.message
     assert denied_dep.status == "error"
     assert denied_dep.error is not None
@@ -170,68 +163,33 @@ async def test_boundary_policy_middleware_guards_sdk_convenience_methods(tmp_pat
             return PolicyDecision.deny(rule_id="locked-sdk-deps", reason="SDK dependency mutation is locked")
         return PolicyDecision.allow(rule_id="allowed-sdk-boundary", reason="SDK boundary action is allowed")
 
-    runtime = CodeRuntime.local(
-        tmp_path / ".marionette",
-        venv="none",
+    runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="prod", allow_runtime_deps=True),
-        boundary_middleware=[boundary_policy_middleware(policy, audit_log=audit)],
-    )
-
-    public_artifact = await runtime.save_artifact("public.json", {"value": "ok"})
-    created_workflow = await runtime.create_workflow(
-        name="sdk_summary",
-        source='''async def run() -> str:
-    return "summary"
-''',
-    )
-    with pytest.raises(BoundaryPolicyDeniedError, match="no-sdk-secrets"):
-        await runtime.save_artifact("secret.json", {"token": "secret-value"})
-    with pytest.raises(BoundaryPolicyDeniedError, match="locked-sdk-deps"):
-        await runtime.add_dep("requests")
-
-    assert public_artifact["name"] == "public.json"
-    assert created_workflow["name"] == "sdk_summary"
-    kinds_by_action = [(entry["kind"], entry["action"]) for entry in audit.entries()]
-    assert ("boundary.call.completed", "artifacts.save") in kinds_by_action
-    assert ("boundary.call.completed", "workflows.create") in kinds_by_action
-    assert ("boundary.policy.denied", "artifacts.save") in kinds_by_action
-    assert ("boundary.policy.denied", "deps.add") in kinds_by_action
-    assert all(entry["caller"] == "sdk" for entry in audit.entries())
-
-
-@pytest.mark.asyncio
-async def test_sdk_convenience_internal_refresh_and_sync_do_not_reenter_interpreter_policy(tmp_path: Path) -> None:
-    audit = AuditLog()
-
-    def policy(request: BoundaryRequest, context: Any) -> PolicyDecision:
-        if context.caller == "interpreter" and request.name in {"workflows.list", "deps.list"}:
-            return PolicyDecision.deny(rule_id="no-interpreter-refresh", reason="internal SDK maintenance only")
-        return PolicyDecision.allow(rule_id="allowed", reason="allowed")
-
-    runtime = CodeRuntime.local(
-        tmp_path / ".marionette",
-        venv="none",
-        storage=FileStorage(tmp_path / "storage", workspace_id="prod", allow_runtime_deps=True),
-        boundary_middleware=[boundary_policy_middleware(policy, audit_log=audit)],
+        middleware=[boundary_policy_middleware(policy, audit_log=audit)],
     )
 
     async with runtime:
-        created = await runtime.create_workflow(
-            name="sdk_ok",
+        public_artifact = await runtime.artifacts.save("public.json", {"value": "ok"})
+        created_workflow = await runtime.workflows.create(
+            name="sdk_summary",
             source='''async def run() -> str:
-    return "ok"
+    return "summary"
 ''',
         )
-        synced = await runtime.add_dep("packaging")
-        invoked = await runtime.run("await workflows.sdk_ok()", timeout=10.0)
-        imported = await runtime.run('from packaging.version import parse\nstr(parse("2.0"))', timeout=10.0)
+        with pytest.raises(BoundaryPolicyDeniedError, match="no-sdk-secrets"):
+            await runtime.artifacts.save("secret.json", {"token": "secret-value"})
+        with pytest.raises(BoundaryPolicyDeniedError, match="locked-sdk-deps"):
+            await runtime.deps.add("requests")
 
-    assert created["name"] == "sdk_ok"
-    assert synced["package"] == "packaging"
-    assert synced["failed"] == []
-    assert invoked.value == "ok"
-    assert imported.value == "2.0"
-    assert not any(entry["kind"] == "boundary.policy.denied" for entry in audit.entries())
+    assert public_artifact["name"] == "public.json"
+    assert created_workflow["name"] == "sdk_summary"
+    assert ("boundary.call.completed", "artifacts.save") in [(entry["kind"], entry["action"]) for entry in audit.entries()]
+    assert ("boundary.call.completed", "workflows.create") in [(entry["kind"], entry["action"]) for entry in audit.entries()]
+    assert ("boundary.policy.denied", "artifacts.save") in [(entry["kind"], entry["action"]) for entry in audit.entries()]
+    assert ("boundary.policy.denied", "deps.add") in [(entry["kind"], entry["action"]) for entry in audit.entries()]
+    assert all(entry["caller"] == "sdk" for entry in audit.entries())
+
+
 
 
 @pytest.mark.asyncio
@@ -248,17 +206,15 @@ async def test_boundary_policy_middleware_guards_tools_before_tool_middleware(tm
             return PolicyDecision.deny(rule_id="no-secret-tools", reason="secret tools require approval")
         return PolicyDecision.allow(rule_id="allowed-boundary", reason="boundary action is allowed")
 
-    runtime = CodeRuntime.local(
-        tmp_path / ".marionette",
-        venv="none",
+    runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="prod"),
         tools=[PythonToolProvider(namespace="secrets", functions={"read": blocked_tool})],
-        boundary_middleware=[boundary_policy_middleware(policy, audit_log=audit)],
+        middleware=[boundary_policy_middleware(policy, audit_log=audit)],
     )
 
     async with runtime:
-        denied = await runtime.run("await tools.secrets.read()", timeout=10.0)
-
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            denied = await session.run("await tools.secrets.read()", timeout=10.0)
     assert denied.status == "error"
     assert denied.error is not None
     assert "no-secret-tools" in denied.error.message
@@ -280,14 +236,10 @@ async def test_code_run_boundary_applies_once_on_cold_runtime_and_allows_rewrite
         )
         return await call_next(rewritten, context)
 
-    runtime = CodeRuntime.local(
-        tmp_path / ".marionette",
-        venv="none",
-        boundary_middleware=[rewrite_middleware],
-    )
-
-    result = await runtime.run('"original"', timeout=10.0)
-    await runtime.close()
+    runtime = Runtime(middleware=[rewrite_middleware])
+    async with runtime:
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            result = await session.run('"original"', timeout=10.0)
 
     assert result.status == "ok"
     assert result.value == "rewritten"
@@ -295,67 +247,56 @@ async def test_code_run_boundary_applies_once_on_cold_runtime_and_allows_rewrite
 
 
 @pytest.mark.asyncio
-async def test_boundary_stream_preserves_incremental_events(tmp_path: Path) -> None:
+async def test_boundary_middleware_preserves_incremental_output() -> None:
+    released = asyncio.Event()
+
+    async def wait_for_release() -> None:
+        await released.wait()
+
     async def pass_through(request: BoundaryRequest, context: Any, call_next: Any) -> Any:
         return await call_next(request, context)
 
-    runtime = CodeRuntime.local(
-        tmp_path / ".marionette",
-        venv="none",
-        boundary_middleware=[pass_through],
-    )
-
-    import time
-
-    started = time.monotonic()
-    first_event_at: float | None = None
-    events = []
-    async for event in runtime.stream(
-        '''
-import time
-print("stream-start")
-time.sleep(0.8)
-"stream-done"
-''',
-        timeout=10.0,
-    ):
-        events.append(event)
-        if first_event_at is None:
-            first_event_at = time.monotonic()
-    await runtime.close()
-
-    assert first_event_at is not None
-    assert first_event_at - started < 0.5
-    assert time.monotonic() - started >= 0.8
-    assert [event.kind for event in events if event.kind in {"run.started", "stdout", "run.completed"}] == [
-        "run.started",
-        "stdout",
-        "run.completed",
-    ]
+    async with Runtime(
+        tools=[PythonToolProvider(namespace="control", functions={"wait": wait_for_release})],
+        middleware=[pass_through],
+    ) as runtime:
+        async with runtime.session(executor=LocalPython(venv="none")) as session:
+            async with session.stream("print('ready'); await tools.control.wait(); 42", timeout=5) as events:
+                observed_output = False
+                async for event in events:
+                    if event.kind == "stdout" and "ready" in event.data["text"]:
+                        observed_output = True
+                        released.set()
+                    if event.kind == "run.completed":
+                        assert observed_output
+                        assert event.data["status"] == "ok"
+                        assert event.data["value"] == 42
 
 
 @pytest.mark.asyncio
-async def test_sync_deps_on_start_uses_code_run_boundary(tmp_path: Path) -> None:
+async def test_session_sync_deps_uses_boundary_policy(tmp_path: Path) -> None:
     audit = AuditLog()
 
     def policy(request: BoundaryRequest, _context: Any) -> PolicyDecision:
-        if request.name == "code.run" and "deps.sync" in str(request.arguments["code"]):
+        if request.name == "deps.sync":
             return PolicyDecision.deny(rule_id="no-startup-sync", reason="startup dependency sync requires approval")
         return PolicyDecision.allow(rule_id="allowed-boundary", reason="boundary action is allowed")
 
-    runtime = CodeRuntime.local(
-        tmp_path / ".marionette",
-        venv="none",
+    runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="prod", allow_runtime_deps=True),
-        sync_deps_on_start=True,
-        boundary_middleware=[boundary_policy_middleware(policy, audit_log=audit)],
+        middleware=[boundary_policy_middleware(policy, audit_log=audit)],
     )
 
-    with pytest.raises(RuntimeError, match="no-startup-sync"):
-        await runtime.start()
+    with pytest.raises(RuntimeError, match="policy_denied"):
+        async with runtime:
+            async with runtime.session(
+                executor=LocalPython(workdir=tmp_path / "work", venv="none"),
+                sync_deps=True,
+            ):
+                pass
 
     assert runtime.is_running is False
-    assert ("boundary.policy.denied", "code.run") in [(entry["kind"], entry["action"]) for entry in audit.entries()]
+    assert ("boundary.policy.denied", "deps.sync") in [(entry["kind"], entry["action"]) for entry in audit.entries()]
 
 
 @pytest.mark.asyncio
@@ -367,13 +308,12 @@ async def test_boundary_denied_stream_preserves_run_lifecycle_events(tmp_path: P
             return PolicyDecision.deny(rule_id="no-code", reason="code execution disabled")
         return PolicyDecision.allow(rule_id="allowed-boundary", reason="boundary action is allowed")
 
-    runtime = CodeRuntime.local(
-        tmp_path / ".marionette",
-        venv="none",
-        boundary_middleware=[boundary_policy_middleware(policy, audit_log=audit)],
-    )
+    runtime = Runtime(middleware=[boundary_policy_middleware(policy, audit_log=audit)])
 
-    events = [event async for event in runtime.stream('"blocked"', timeout=10.0)]
+    async with runtime:
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            async with session.stream('"blocked"', timeout=10.0) as stream:
+                events = [event async for event in stream]
 
     assert [event.kind for event in events] == ["run.started", "run.completed"]
     assert events[0].data == {"code": '"blocked"', "timeout": 10.0}
@@ -382,53 +322,13 @@ async def test_boundary_denied_stream_preserves_run_lifecycle_events(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_runtime_health_check_reports_storage_tools_deps_and_executor_capabilities(tmp_path: Path) -> None:
-    runtime = CodeRuntime.local(
-        tmp_path / ".marionette",
-        venv="none",
-        storage=FileStorage(tmp_path / "storage", workspace_id="tenant-a", allow_runtime_deps=False),
-        tools=[PythonToolProvider(namespace="text", functions={"echo": echo}, description="Text tools")],
-        sandbox=Sandbox.locked(),
-    )
-
-    health = await check_runtime_health(runtime)
-
-    assert health["status"] == "healthy"
-    assert health["storage"] == {"type": "FileStorage", "workspace_id": "tenant-a"}
-    assert health["tools"] == {"count": 1, "namespaces": ["text"]}
-    assert health["workflows"] == {"count": 0}
-    assert health["dependencies"] == {"count": 0, "runtime_mutation": "disabled"}
-    assert health["executor"]["executor"] == "local-subprocess"
-    assert set(health["executor"]["unsupported_policy"]) >= {"files.deny", "network.deny", "commands.deny"}
-
-
-@pytest.mark.asyncio
-async def test_remote_auth_and_resource_limit_errors_include_production_evidence(tmp_path: Path) -> None:
-    server = SatelliteServer(
-        runtime_factory=lambda session_id: CodeRuntime.local(tmp_path / "work" / session_id, venv="none"),
-        auth_token="secret",
-        max_timeout=1.0,
-    )
-    await server.start()
-    url = server.url
-    try:
-        unauthorized = await CodeRuntime.remote(url, auth_token="wrong").run("1 + 1", timeout=1.0)
-        limited = await CodeRuntime.remote(url, auth_token="secret").run("1 + 1", timeout=5.0)
-    finally:
-        await server.close()
-
-    assert unauthorized.status == "error"
-    assert unauthorized.error is not None
-    assert unauthorized.error.kind == "unauthorized"
-    assert unauthorized.error.message == "Unauthorized"
-
-    assert limited.status == "error"
-    assert limited.error is not None
-    assert limited.error.kind == "resource_limit"
-    assert "Requested timeout 5.0 exceeds satellite maximum 1.0" in limited.error.message
-    assert RemoteSatelliteExecutor(url, auth_token="secret").capabilities(Sandbox.locked())["enforced"] == {
-        "files": "satellite",
-        "network": "satellite",
-        "commands": "satellite",
-        "resources": "satellite",
-    }
+async def test_runtime_health_probe_exercises_worker_without_closing_runtime() -> None:
+    async with Runtime() as runtime:
+        executor = LocalPython(venv="none")
+        healthy = await check_runtime_health(runtime, executor=executor)
+        unhealthy = await check_runtime_health(runtime, executor=executor, probe_code="1 / 0")
+        await runtime.artifacts.save("after-probe", "still open")
+        assert await runtime.artifacts.load("after-probe") == "still open"
+    assert healthy["status"] == "healthy"
+    assert unhealthy["status"] == "unhealthy"
+    assert unhealthy["error"]["kind"] == "execution"

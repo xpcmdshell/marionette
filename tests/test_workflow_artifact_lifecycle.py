@@ -5,60 +5,59 @@ from pathlib import Path
 import fakeredis
 import pytest
 
-from marionette import CodeRuntime, RedisStorage
+from marionette import LocalPython, RedisStorage, Runtime
 from marionette.workflows import FileWorkflowStore, WorkflowLibrary
 
 
 @pytest.mark.asyncio
 async def test_workflow_versions_expected_version_and_export_import_persist_from_base(tmp_path: Path) -> None:
     base = tmp_path / ".marionette"
-    runtime = CodeRuntime.from_base(base, venv="none")
-
-    created = await runtime.create_workflow(
-        name="classify_ticket",
-        source='''async def run(title: str) -> str:
+    runtime = Runtime.from_base(base)
+    async with runtime:
+        created = await runtime.workflows.create(
+            name="classify_ticket",
+            source='''async def run(title: str) -> str:
     return "general:" + title
 ''',
-        description="Classify support tickets.",
-        tags=("support",),
-    )
-    updated = await runtime.update_workflow(
-        "classify_ticket",
-        source='''async def run(title: str) -> str:
-    return "urgent:" + title
-''',
-        expected_version=created["version"],
-    )
-
-    with pytest.raises(RuntimeError, match="expected version 1"):
-        await runtime.update_workflow(
+            description="Classify support tickets.",
+            tags=("support",),
+        )
+        updated = await runtime.workflows.update(
             "classify_ticket",
             source='''async def run(title: str) -> str:
-    return "stale"
+    return "urgent:" + title
 ''',
             expected_version=created["version"],
         )
 
-    history = await runtime.workflow_history("classify_ticket")
-    exported_v1 = await runtime.export_workflow("classify_ticket", version=1)
-    exported_v2 = await runtime.export_workflow("classify_ticket", version=2)
-    imported = await runtime.import_workflow(
-        {**exported_v1, "name": "classify_ticket_legacy"},
-        overwrite=False,
-    )
+        with pytest.raises(RuntimeError, match="expected version 1"):
+            await runtime.workflows.update(
+                "classify_ticket",
+                source='''async def run(title: str) -> str:
+    return "stale"
+''',
+                expected_version=created["version"],
+            )
 
-    reopened = CodeRuntime.from_base(base, venv="none")
-    async with reopened:
-        latest = await reopened.run('await workflows.classify_ticket(title="db down")', timeout=30.0)
-        legacy = await reopened.run('await workflows.classify_ticket_legacy(title="db down")', timeout=30.0)
-        agent_lifecycle = await reopened.run(
-            '''
+        history = await runtime.workflows.history("classify_ticket")
+        exported_v1 = await runtime.workflows.export("classify_ticket", version=1)
+        exported_v2 = await runtime.workflows.export("classify_ticket", version=2)
+        imported = await runtime.workflows.import_workflow(
+            {**exported_v1, "name": "classify_ticket_legacy"},
+            overwrite=False,
+        )
+
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "reopened-work", venv="none")) as session:
+            latest = await session.run('await workflows.classify_ticket(title="db down")', timeout=30.0)
+            legacy = await session.run('await workflows.classify_ticket_legacy(title="db down")', timeout=30.0)
+            agent_lifecycle = await session.run(
+                '''
 history = await workflows.history("classify_ticket")
 exported = await workflows.export("classify_ticket", version=2)
 {"versions": [item["version"] for item in history], "hash": exported["source_hash"]}
 ''',
-            timeout=30.0,
-        )
+                timeout=30.0,
+            )
 
     assert updated["version"] == 2
     assert [entry["version"] for entry in history] == [1, 2]
@@ -74,47 +73,47 @@ exported = await workflows.export("classify_ticket", version=2)
 @pytest.mark.asyncio
 async def test_artifact_search_export_import_and_overwrite_controls(tmp_path: Path) -> None:
     base = tmp_path / ".marionette"
-    runtime = CodeRuntime.from_base(base, venv="none")
-
-    await runtime.save_artifact(
-        "reports/q1.json",
-        {"quarter": "q1", "status": "ok"},
-        description="Quarterly operations report",
-        metadata={"team": "ops", "tags": ["quarterly", "reviewed"]},
-    )
-    await runtime.save_artifact(
-        "scratch/raw.txt",
-        "temporary notes",
-        description="Scratchpad",
-        metadata={"team": "research", "tags": ["draft"]},
-    )
-
-    matches = await runtime.search_artifacts(
-        "operations",
-        prefix="reports/",
-        metadata={"team": "ops", "tags": "quarterly"},
-    )
-    exported = await runtime.export_artifact("reports/q1.json")
-    imported = await runtime.import_artifact({**exported, "name": "archives/q1.json"}, overwrite=False)
-
-    with pytest.raises(FileExistsError, match="Artifact already exists"):
-        await runtime.import_artifact({**exported, "name": "archives/q1.json"}, overwrite=False)
-
-    overwritten = await runtime.import_artifact(
-        {**exported, "name": "archives/q1.json", "data": {"quarter": "q1", "status": "rechecked"}},
-        overwrite=True,
-    )
-    loaded = await runtime.load_artifact("archives/q1.json")
+    runtime = Runtime.from_base(base)
     async with runtime:
-        agent_lifecycle = await runtime.run(
-            '''
+        await runtime.artifacts.save(
+            "reports/q1.json",
+            {"quarter": "q1", "status": "ok"},
+            description="Quarterly operations report",
+            metadata={"team": "ops", "tags": ["quarterly", "reviewed"]},
+        )
+        await runtime.artifacts.save(
+            "scratch/raw.txt",
+            "temporary notes",
+            description="Scratchpad",
+            metadata={"team": "research", "tags": ["draft"]},
+        )
+
+        matches = await runtime.artifacts.search(
+            "operations",
+            prefix="reports/",
+            metadata={"team": "ops", "tags": "quarterly"},
+        )
+        exported = await runtime.artifacts.export("reports/q1.json")
+        imported = await runtime.artifacts.import_artifact({**exported, "name": "archives/q1.json"}, overwrite=False)
+
+        with pytest.raises(FileExistsError, match="Artifact already exists"):
+            await runtime.artifacts.import_artifact({**exported, "name": "archives/q1.json"}, overwrite=False)
+
+        overwritten = await runtime.artifacts.import_artifact(
+            {**exported, "name": "archives/q1.json", "data": {"quarter": "q1", "status": "rechecked"}},
+            overwrite=True,
+        )
+        loaded = await runtime.artifacts.load("archives/q1.json")
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            agent_lifecycle = await session.run(
+                '''
 matches = await artifacts.search("operations", prefix="reports/", metadata={"team": "ops", "tags": "quarterly"})
 exported = await artifacts.export("reports/q1.json")
 await artifacts.import_artifact({**exported, "name": "archives/q1-agent.json"}, overwrite=False)
 {"matches": [item["name"] for item in matches], "imported": await artifacts.load("archives/q1-agent.json")}
 ''',
-            timeout=30.0,
-        )
+                timeout=30.0,
+            )
 
     assert [artifact["name"] for artifact in matches] == ["reports/q1.json"]
     assert exported["description"] == "Quarterly operations report"
@@ -126,7 +125,6 @@ await artifacts.import_artifact({**exported, "name": "archives/q1-agent.json"}, 
         "matches": ["reports/q1.json"],
         "imported": {"quarter": "q1", "status": "ok"},
     }
-
 
 def test_workflow_delete_removes_history_and_expected_version_checks_shared_file_state(tmp_path: Path) -> None:
     store = FileWorkflowStore(tmp_path / "workflows")

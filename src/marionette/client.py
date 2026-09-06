@@ -1,0 +1,350 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Self
+from urllib.parse import quote, urlsplit, urlunsplit
+
+import httpx
+from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import ConnectionClosed
+
+from marionette.guest import decode_wire, encode_wire
+from marionette.results import RunEvent, RunResult, collect_events
+from marionette.services import make_services
+from marionette.session import SessionBusyError, SessionClosedError
+
+
+class RemoteRuntimeError(RuntimeError):
+    """An authenticated Runtime operation failed on the satellite."""
+
+    def __init__(self, message: str, *, kind: str = "remote_error") -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+class RemoteRuntimeUnauthorizedError(RemoteRuntimeError):
+    def __init__(self, message: str = "Bearer authentication required") -> None:
+        super().__init__(message, kind="unauthorized")
+
+
+@dataclass(slots=True)
+class RuntimeClient:
+    """Client facade for a hosted Runtime served by :class:`SatelliteServer`."""
+
+    base_url: str
+    token: str | None
+    insecure: bool = False
+    request_timeout: float = 30.0
+    _http: httpx.AsyncClient | None = field(default=None, init=False, repr=False)
+    _state: str = field(default="new", init=False, repr=False)
+    _sessions: set[RemoteSession] = field(default_factory=set, init=False, repr=False)
+    tools: Any = field(init=False)
+    artifacts: Any = field(init=False)
+    workflows: Any = field(init=False)
+    deps: Any = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.base_url = _http_url(self.base_url).rstrip("/")
+        if not self.insecure and not self.token:
+            raise ValueError("RuntimeClient token is required unless insecure=True")
+        if self.request_timeout <= 0:
+            raise ValueError("request_timeout must be positive")
+        self.tools, self.artifacts, self.workflows, self.deps = make_services(self.call)
+
+    @classmethod
+    def connect(
+        cls,
+        url: str,
+        *,
+        token: str | None,
+        insecure: bool = False,
+        request_timeout: float = 30.0,
+    ) -> Self:
+        """Build an async context manager for a hosted Runtime."""
+
+        return cls(url, token, insecure=insecure, request_timeout=request_timeout)
+
+    @property
+    def is_running(self) -> bool:
+        return self._state == "open"
+
+    async def __aenter__(self) -> Self:
+        return await self.start()
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+
+    async def start(self) -> Self:
+        if self.is_running:
+            return self
+        if self._state != "new":
+            raise RuntimeError("A closed RuntimeClient cannot be reopened")
+        headers = {} if self.insecure else {"Authorization": f"Bearer {self.token}"}
+        self._http = httpx.AsyncClient(
+            base_url=self.base_url,
+            headers=headers,
+            timeout=self.request_timeout,
+        )
+        self._state = "open"
+        return self
+
+    async def close(self) -> None:
+        if self._state == "closed":
+            return
+        sessions = tuple(self._sessions)
+        if sessions:
+            await asyncio.gather(*(session.close() for session in sessions), return_exceptions=True)
+        self._state = "closing"
+        http = self._http
+        self._http = None
+        if http is not None:
+            await http.aclose()
+        self._state = "closed"
+
+    def session(self, *, timeout: float | None = None, sync_deps: bool = False) -> RemoteSession:
+        return RemoteSession(self, timeout=timeout, sync_deps=sync_deps)
+
+    async def call(
+        self,
+        target: str,
+        method: str,
+        arguments: dict[str, Any],
+        *,
+        session_id: str | None = None,
+        caller: str = "sdk",
+    ) -> Any:
+        payload = {
+            "target": target,
+            "method": method,
+            "arguments": dict(arguments),
+            "session_id": session_id,
+            "caller": caller,
+        }
+        result = await self._request("POST", "/call", payload)
+        return result.get("value") if isinstance(result, dict) and result.get("ok") else result
+
+    async def _open_session(self, session: RemoteSession) -> None:
+        payload = {"timeout": session.timeout, "sync_deps": session.sync_deps}
+        result = await self._request("POST", "/sessions", payload)
+        session._session_id = str(result["session_id"])
+        session._state = "open"
+        self._sessions.add(session)
+
+    async def _delete_session(self, session: RemoteSession) -> None:
+        session_id = session._session_id
+        if session_id is None:
+            return
+        with contextlib.suppress(RemoteRuntimeError):
+            await self._request("DELETE", f"/sessions/{quote(session_id, safe='')}", None)
+        self._sessions.discard(session)
+        session._state = "closed"
+
+    async def _cancel_session(self, session: RemoteSession) -> None:
+        if session._session_id is None or not session.is_running:
+            return
+        await self._request("POST", f"/sessions/{quote(session._session_id, safe='')}/cancel", {})
+
+    async def _request(self, method: str, path: str, payload: dict[str, Any] | None) -> dict[str, Any]:
+        if not self.is_running or self._http is None:
+            raise RuntimeError("Enter RuntimeClient before using it")
+        body = None if payload is None else encode_wire(payload)
+        response = await self._http.request(method, path, json=body)
+        try:
+            data = decode_wire(response.json())
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            raise RemoteRuntimeError(f"Invalid satellite response ({response.status_code})") from exc
+        if not isinstance(data, dict):
+            raise RemoteRuntimeError("Satellite response must be an object")
+        if response.status_code == 401:
+            error = dict(data.get("error") or {})
+            raise RemoteRuntimeUnauthorizedError(str(error.get("message") or "Bearer authentication required"))
+        if response.status_code >= 400:
+            error = dict(data.get("error") or {})
+            raise RemoteRuntimeError(
+                str(error.get("message") or f"Satellite request failed with HTTP {response.status_code}"),
+                kind=str(error.get("kind") or "remote_error"),
+            )
+        return data
+
+    async def _connect_stream(self, session: RemoteSession) -> ClientConnection:
+        if not self.is_running or session._session_id is None:
+            raise RuntimeError("Enter RuntimeClient and RemoteSession before streaming")
+        endpoint = _stream_url(self.base_url, session._session_id)
+        headers = {} if self.insecure else {"Authorization": f"Bearer {self.token}"}
+        try:
+            return await asyncio.wait_for(
+                connect(endpoint, additional_headers=headers, open_timeout=self.request_timeout),
+                timeout=self.request_timeout,
+            )
+        except Exception as exc:
+            raise RemoteRuntimeError(f"Unable to connect to remote session stream: {exc}") from exc
+
+
+@dataclass(eq=False, slots=True)
+class RemoteSession:
+    """A server-owned Runtime session with scoped incremental streams."""
+
+    client: RuntimeClient
+    timeout: float | None = None
+    sync_deps: bool = False
+    _session_id: str | None = field(default=None, init=False, repr=False)
+    _state: str = field(default="new", init=False, repr=False)
+    _active: bool = field(default=False, init=False, repr=False)
+
+    @property
+    def id(self) -> str:
+        return self._session_id or ""
+
+    @property
+    def is_running(self) -> bool:
+        return self._state == "open"
+    async def __aenter__(self) -> Self:
+        if self.is_running:
+            return self
+        if self._state != "new":
+            raise RuntimeError("A closed RemoteSession cannot be reopened")
+        await self.client._open_session(self)
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+    async def close(self) -> None:
+        if self not in self.client._sessions:
+            self._state = "closed"
+            self._active = False
+            return
+        await self.client._delete_session(self)
+        self._active = False
+    async def cancel(self) -> None:
+        if not self._active or not self.is_running:
+            return
+        try:
+            await self.client._cancel_session(self)
+        finally:
+            self._active = False
+            self._state = "closed"
+
+    async def run(self, code: str, *, timeout: float | None = None) -> RunResult:
+        events: list[RunEvent] = []
+        async with self.stream(code, timeout=timeout) as stream:
+            async for event in stream:
+                events.append(event)
+        return collect_events(events)
+
+    @asynccontextmanager
+    async def stream(self, code: str, *, timeout: float | None = None) -> AsyncIterator[AsyncIterator[RunEvent]]:
+        if not self.is_running:
+            raise SessionClosedError("Remote session is not running; open a new session")
+        if self._active:
+            raise SessionBusyError("Session already has an active execution")
+        self._active = True
+        websocket: ClientConnection | None = None
+        finished = False
+        try:
+            websocket = await self.client._connect_stream(self)
+            request_id = f"exec-{id(websocket)}"
+            await websocket.send(_wire_message({"type": "exec", "id": request_id, "code": code, "timeout": timeout}))
+
+            async def events() -> AsyncIterator[RunEvent]:
+                nonlocal finished
+                while True:
+                    try:
+                        payload = await websocket.recv()
+                    except ConnectionClosed as exc:
+                        if finished:
+                            return
+                        raise RemoteRuntimeError("Remote session stream disconnected") from exc
+                    message = _decode_message(payload)
+                    if message.get("type") == "event":
+                        event = RunEvent(
+                            kind=str(message.get("kind") or ""),
+                            data=dict(message.get("data") or {}),
+                            **({"timestamp": str(message["timestamp"])} if message.get("timestamp") else {}),
+                        )
+                        if event.kind == "run.completed":
+                            finished = True
+                            if str(event.data.get("status")) in {"timeout", "interrupted"}:
+                                self._state = "closed"
+                        yield event
+                        if finished:
+                            return
+                        continue
+                    if message.get("type") == "error":
+                        error = dict(message.get("error") or {})
+                        finished = True
+                        yield RunEvent(
+                            kind="run.completed",
+                            data={
+                                "status": "error",
+                                "value": None,
+                                "stdout": "",
+                                "stderr": "",
+                                "error": error,
+                            },
+                        )
+                        return
+                    raise RemoteRuntimeError(f"Unexpected stream message: {message!r}")
+
+            yield events()
+        except BaseException:
+            if not finished and self.is_running:
+                with contextlib.suppress(Exception):
+                    await self.cancel()
+            raise
+        finally:
+            if not finished and self.is_running:
+                with contextlib.suppress(Exception):
+                    await self.cancel()
+            if not finished:
+                self._state = "closed"
+            self._active = False
+            if websocket is not None:
+                with contextlib.suppress(Exception):
+                    await websocket.close()
+
+    def as_tool(
+        self,
+        *,
+        name: str = "python_code",
+        description: str | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        from marionette.agent_tool import CodeExecutionTool
+
+        return CodeExecutionTool(self, name=name, description=description, timeout=timeout)
+
+def _http_url(url: str) -> str:
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"http", "https", "ws", "wss"} or not parsed.netloc:
+        raise ValueError("RuntimeClient url must use an http(s) or ws(s) URL")
+    scheme = "https" if parsed.scheme in {"https", "wss"} else "http"
+    return urlunsplit((scheme, parsed.netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def _stream_url(url: str, session_id: str) -> str:
+    parsed = urlsplit(url)
+    scheme = "wss" if parsed.scheme == "https" else "ws"
+    path = parsed.path.rstrip("/") + f"/sessions/{quote(session_id, safe='')}/stream"
+    return urlunsplit((scheme, parsed.netloc, path, "", ""))
+
+
+def _wire_message(message: dict[str, Any]) -> str | bytes:
+    payload = encode_wire(message)
+    if isinstance(payload, str):
+        return payload
+    if isinstance(payload, bytes):
+        return payload
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def _decode_message(payload: str | bytes) -> dict[str, Any]:
+    if isinstance(payload, bytes):
+        payload = payload.decode()
+    value = decode_wire(json.loads(payload))
+    if not isinstance(value, dict):
+        raise RemoteRuntimeError("Remote stream message must be an object")
+    return dict(value)

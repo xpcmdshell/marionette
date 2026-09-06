@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import socket
 import subprocess
 import sys
@@ -9,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from marionette import CodeRuntime, LocalSubprocessExecutor, load_tool_providers
+from marionette import LocalPython, Runtime, load_tool_providers
 
 
 def _free_port() -> int:
@@ -93,23 +92,18 @@ tags: [web, search]
 """.strip()
     )
 
-    runtime = CodeRuntime(
-        executor=LocalSubprocessExecutor(workdir=tmp_path / "work", venv="none"),
-        tools=load_tool_providers(tools_path),
-    )
+    runtime = Runtime(tools=load_tool_providers(tools_path))
 
     async with runtime:
-        result = await runtime.run(
-            """
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            result = await session.run(
+                """
 callables = await tools.exa.list()
 value = await tools.exa.search(query="agent tool orchestration", limit=3)
-{
-    "callables": callables,
-    "value": value,
-}
+{"callables": callables, "value": value}
 """,
-            timeout=30.0,
-        )
+                timeout=30.0,
+            )
 
     assert result.status == "ok"
     assert result.value["callables"] == [
@@ -182,20 +176,18 @@ tags: [remote]
 """.strip()
         )
 
-        runtime = CodeRuntime(
-            executor=LocalSubprocessExecutor(workdir=tmp_path / f"work-{transport}", venv="none"),
-            tools=load_tool_providers(tools_path),
-        )
+        runtime = Runtime(tools=load_tool_providers(tools_path))
 
         async with runtime:
-            result = await runtime.run(
-                f"""
+            async with runtime.session(executor=LocalPython(workdir=tmp_path / f"work-{transport}", venv="none")) as session:
+                result = await session.run(
+                    f"""
 callables = await tools.remote.list()
 value = await tools.remote.ping(text="hello {transport}")
 {{"callables": callables, "value": value}}
 """,
-                timeout=30.0,
-            )
+                    timeout=30.0,
+                )
 
         assert result.status == "ok"
         assert result.value["callables"] == [

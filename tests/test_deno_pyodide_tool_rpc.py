@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from marionette import CodeRuntime, DenoPyodideExecutor, PythonToolProvider, Sandbox
+from marionette import Pyodide, PythonToolProvider, Runtime
 
 
 def add(a: int, b: int) -> int:
@@ -14,31 +14,32 @@ def add(a: int, b: int) -> int:
 
 
 @pytest.mark.asyncio
-async def test_sandboxed_python_calls_host_tool_through_generated_binding(tmp_path: Path) -> None:
+async def test_pyodide_python_calls_host_tool_through_runtime_boundary(tmp_path: Path) -> None:
     observed_calls: list[tuple[str, dict[str, Any], str]] = []
 
     async def audit_middleware(request: Any, context: Any, call_next: Any) -> Any:
         observed_calls.append((request.name, request.arguments, context.caller))
         return await call_next(request, context)
 
-    runtime = CodeRuntime(
-        executor=DenoPyodideExecutor(
-            deno_executable=os.environ.get("MARIONETTE_DENO", "deno"),
-            deno_dir=tmp_path / "deno-cache",
-        ),
-        sandbox=Sandbox.locked(),
+    runtime = Runtime(
         tools=[PythonToolProvider(namespace="math", functions={"add": add})],
-        middleware=[audit_middleware],
+        tool_middleware=[audit_middleware],
     )
 
     async with runtime:
-        result = await runtime.run(
-            """
+        async with runtime.session(
+            executor=Pyodide(
+                deno_executable=os.environ.get("MARIONETTE_DENO", "deno"),
+                deno_dir=tmp_path / "deno-cache",
+            )
+        ) as session:
+            result = await session.run(
+                """
 value = await tools.math.add(a=20, b=22)
 value
 """,
-            timeout=120.0,
-        )
+                timeout=120.0,
+            )
 
     assert result.status == "ok"
     assert result.value == 42

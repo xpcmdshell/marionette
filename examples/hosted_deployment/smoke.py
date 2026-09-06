@@ -7,7 +7,7 @@ from urllib.parse import urlparse, urlunparse
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Validate hosted Marionette deployment wiring.")
+    parser = argparse.ArgumentParser(description="Print hosted Marionette deployment wiring.")
     parser.add_argument("--auth-token", required=True)
     parser.add_argument("--redis-url", required=True)
     parser.add_argument("--image", required=True)
@@ -24,10 +24,14 @@ def main(argv: list[str] | None = None) -> None:
         "0.0.0.0",
         "--port",
         str(args.port),
+        "--auth-token",
+        "$MARIONETTE_AUTH_TOKEN",
         "--redis-url",
-        redacted_redis_url,
+        "$MARIONETTE_REDIS_URL",
+        "--redis-prefix",
+        "$MARIONETTE_REDIS_PREFIX",
         "--workspace-id",
-        args.workspace_id,
+        "$MARIONETTE_WORKSPACE_ID",
         "--venv",
         "managed",
     ]
@@ -44,7 +48,7 @@ def main(argv: list[str] | None = None) -> None:
         "satellite_command": satellite_command,
         "client_probe": {
             "base_url": f"http://{args.host}:{args.port}",
-            "auth_token_configured": bool(args.auth_token),
+            "uses": "RuntimeClient.connect(url, token=auth_token)",
         },
     }
     sys.stdout.write(json.dumps(payload, sort_keys=True) + "\n")

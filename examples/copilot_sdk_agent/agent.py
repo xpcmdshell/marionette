@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
 import sys
 import threading
@@ -16,18 +17,18 @@ from typing import Any
 from marionette import (
     CLICommand,
     CLIToolProvider,
-    CodeRuntime,
     FileStorage,
     HTTPEndpoint,
     HTTPToolProvider,
-    LocalSubprocessExecutor,
+    LocalPython,
     PythonToolProvider,
     RedisStorage,
-    RemoteSatelliteExecutor,
-    Sandbox,
+    RemotePython,
+    Runtime,
+    RuntimeClient,
     SatelliteServer,
-    Storage,
 )
+from marionette.results import collect_events
 
 
 INCIDENTS = [
@@ -38,23 +39,35 @@ INCIDENTS = [
 ]
 
 
-def fetch_incidents() -> list[dict[str, Any]]:
+async def fetch_incidents() -> list[dict[str, Any]]:
     """Return recent incidents for the example incident-analysis task."""
     return list(INCIDENTS)
 
 
 @dataclass(slots=True)
 class ExampleResources:
-    runtime: CodeRuntime
-    storage: Storage | None
+    runtime: Runtime
+    storage: Any
     audit_log: list[dict[str, Any]]
-    runbook_server: RunbookServer | None
-    satellite: SatelliteServer | None = None
+    runbook_server: RunbookServer
+    executor_factory: Callable[[], Any]
+
+    async def close(self) -> None:
+        await self.runbook_server.close()
+        close = getattr(self.storage, "close", None)
+        if close is not None:
+            close()
 
 
 def make_audit_middleware(audit_log: list[dict[str, Any]]) -> Callable[[Any, Any, Any], Any]:
     async def middleware(request: Any, context: Any, call_next: Any) -> Any:
-        audit_log.append({"tool": request.name, "arguments": request.arguments, "caller": context.caller})
+        audit_log.append(
+            {
+                "tool": request.name,
+                "arguments": dict(request.arguments),
+                "caller": context.caller,
+            }
+        )
         return await call_next(request, context)
 
     return middleware
@@ -164,72 +177,47 @@ class RunbookServer:
 async def build_resources(
     *,
     workspace: Path,
-    satellite: bool,
-    satellite_url: str | None = None,
-    auth_token: str | None = None,
-    redis_url: str | None = None,
-    redis_client: Any | None = None,
-    redis_prefix: str = "marionette",
-    workspace_id: str = "copilot-sdk-agent",
+    auth_token: str | None,
+    redis_url: str | None,
+    redis_prefix: str,
+    workspace_id: str,
+    worker_url: str | None = None,
 ) -> ExampleResources:
-    if satellite and satellite_url is not None:
-        raise ValueError("satellite and satellite_url are mutually exclusive")
-    if redis_url is not None and redis_client is not None:
-        raise ValueError("redis_url and redis_client are mutually exclusive")
     audit_log: list[dict[str, Any]] = []
+    runbooks = RunbookServer()
+    await runbooks.start()
 
-    if satellite_url is not None:
-        runtime = CodeRuntime(
-            executor=RemoteSatelliteExecutor(base_url=satellite_url, auth_token=auth_token),
-            sandbox=Sandbox.locked(),
-        )
-        return ExampleResources(runtime=runtime, storage=None, audit_log=audit_log, runbook_server=None)
-
-    storage: Storage
-    if redis_url is not None or redis_client is not None:
+    if redis_url is not None:
         storage = RedisStorage(
             url=redis_url,
-            client=redis_client,
             prefix=redis_prefix,
             workspace_id=workspace_id,
             allow_runtime_deps=True,
         )
     else:
-        storage = FileStorage(workspace / "storage", workspace_id=workspace_id, allow_runtime_deps=True)
-    storage.dependency_store().add("packaging")
-
-    runbooks = RunbookServer()
-    await runbooks.start()
+        storage = FileStorage(workspace / "storage", allow_runtime_deps=True)
 
     providers = make_tool_providers(runbooks.url)
-
-    if satellite:
-        server = SatelliteServer(
-            runtime_factory=lambda session_id: CodeRuntime(
-                executor=LocalSubprocessExecutor(workdir=workspace / "satellite-work" / session_id, venv="none"),
-                sandbox=Sandbox.locked(),
-                storage=storage,
-                tools=providers,
-                middleware=[make_audit_middleware(audit_log)],
-            ),
-            auth_token="marionette-example",
-            max_timeout=60.0,
-        )
-        await server.start()
-        runtime = CodeRuntime(
-            executor=RemoteSatelliteExecutor(base_url=server.url, auth_token="marionette-example"),
-            sandbox=Sandbox.locked(),
-        )
-        return ExampleResources(runtime=runtime, storage=storage, audit_log=audit_log, runbook_server=runbooks, satellite=server)
-
-    runtime = CodeRuntime(
-        executor=LocalSubprocessExecutor(workdir=workspace / "work", venv="none"),
-        sandbox=Sandbox.locked(),
+    runtime = Runtime(
         storage=storage,
         tools=providers,
-        middleware=[make_audit_middleware(audit_log)],
+        tool_middleware=[make_audit_middleware(audit_log)],
     )
-    return ExampleResources(runtime=runtime, storage=storage, audit_log=audit_log, runbook_server=runbooks)
+
+    if worker_url is None:
+        executor_factory = lambda: LocalPython(workdir=workspace / "work", venv="none")
+    else:
+        if auth_token is None:
+            raise ValueError("--auth-token or MARIONETTE_AUTH_TOKEN is required with --worker-url")
+        executor_factory = lambda: RemotePython(worker_url, token=auth_token)
+
+    return ExampleResources(
+        runtime=runtime,
+        storage=storage,
+        audit_log=audit_log,
+        runbook_server=runbooks,
+        executor_factory=executor_factory,
+    )
 
 
 async def serve_example_satellite(
@@ -238,64 +226,37 @@ async def serve_example_satellite(
     host: str,
     port: int,
     auth_token: str | None,
-    insecure_local_dev: bool,
     redis_url: str | None,
     redis_prefix: str,
     workspace_id: str,
 ) -> None:
-    token = auth_token or (None if insecure_local_dev else _env_auth_token())
-    if token is None and not insecure_local_dev:
-        raise SystemExit("--auth-token or MARIONETTE_AUTH_TOKEN is required unless --insecure-local-dev is set")
-    if token is not None and insecure_local_dev:
-        raise SystemExit("--auth-token and --insecure-local-dev are mutually exclusive")
+    if auth_token is None:
+        raise SystemExit("--auth-token or MARIONETTE_AUTH_TOKEN is required with --serve-satellite")
 
     resources = await build_resources(
         workspace=workspace,
-        satellite=False,
+        auth_token=auth_token,
         redis_url=redis_url,
         redis_prefix=redis_prefix,
         workspace_id=workspace_id,
     )
-    providers = make_tool_providers(resources.runbook_server.url if resources.runbook_server is not None else "")
-    server = SatelliteServer(
-        runtime_factory=lambda session_id: CodeRuntime(
-            executor=LocalSubprocessExecutor(workdir=workspace / "satellite-work" / session_id, venv="none"),
-            sandbox=Sandbox.locked(),
-            storage=resources.storage,
-            tools=providers,
-            middleware=[make_audit_middleware(resources.audit_log)],
-        ),
-        auth_token=token,
-        host=host,
-        port=port,
-        max_timeout=60.0,
-        health_metadata={
-            "example": "copilot-sdk-agent",
-            "storage": "redis" if redis_url is not None else "file",
-            "workspace_id": workspace_id,
-            "auth": "disabled-local-dev" if insecure_local_dev else "bearer-token",
-        },
-    )
-    await server.start()
+    server: SatelliteServer | None = None
     try:
-        await asyncio.Event().wait()
+        async with resources.runtime:
+            server = SatelliteServer(
+                resources.runtime,
+                executor_factory=lambda: LocalPython(venv="none"),
+                auth_token=auth_token,
+                host=host,
+                port=port,
+            )
+            await server.start()
+            print(server.url, flush=True)
+            await asyncio.Event().wait()
     finally:
-        await server.close()
-        await resources.runtime.close()
-        if resources.runbook_server is not None:
-            await resources.runbook_server.close()
-        if resources.storage is not None and hasattr(resources.storage, "close"):
-            resources.storage.close()
-
-
-def _env_auth_token() -> str | None:
-    return _env("MARIONETTE_AUTH_TOKEN")
-
-
-def _env(name: str) -> str | None:
-    import os
-
-    return os.environ.get(name)
+        if server is not None:
+            await server.close()
+        await resources.close()
 
 
 INCIDENT_TASK = """
@@ -310,8 +271,7 @@ Use the marionette_python tool to solve this as real code, not prose:
    and returns a summary for a requested service.
 7. Invoke the generated workflow binding for checkout.
 8. Return a concise final answer containing the worst service, total minutes by service,
-   runbook owner, workflow result, artifact names, configured deps, and evidence that
-   Marionette events were emitted.
+   runbook owner, workflow result, artifact names, configured deps, and event evidence.
 """
 
 
@@ -364,17 +324,21 @@ report
 '''
 
 
-async def run_smoke(resources: ExampleResources) -> dict[str, Any]:
-    tool = resources.runtime.as_tool(name="marionette_python", timeout=60.0)
-    async with tool:
-        result = await tool(code=MARIONETTE_SOLUTION_CODE)
-    report = dict(result["value"])
-    report["marionette_event_kinds"] = [event["kind"] for event in result["events"]]
-    report["audit_log"] = resources.audit_log
+async def run_smoke(session: Any, audit_log: list[dict[str, Any]]) -> dict[str, Any]:
+    events = []
+    async with session.stream(MARIONETTE_SOLUTION_CODE, timeout=60.0) as stream:
+        async for event in stream:
+            events.append(event)
+    result = collect_events(events)
+    if result.status != "ok":
+        raise RuntimeError(result.error.message if result.error else "Marionette smoke run failed")
+    report = dict(result.value)
+    report["marionette_event_kinds"] = [event.kind for event in result.events]
+    report["audit_log"] = audit_log
     return report
 
 
-async def run_copilot(resources: ExampleResources, *, model: str) -> None:
+async def run_copilot(session: Any, *, model: str) -> None:
     try:
         from copilot import CopilotClient, define_tool
         from copilot.generated.session_events import AssistantMessageDeltaData, SessionIdleData, ToolExecutionStartData
@@ -391,14 +355,18 @@ async def run_copilot(resources: ExampleResources, *, model: str) -> None:
         code: str
         timeout: float | None = None
 
-    tool = resources.runtime.as_tool(name="marionette_python", timeout=60.0)
-
-    @define_tool(
+    tool = session.as_tool(
         name="marionette_python",
         description=(
             "Execute Python in Marionette. Use this for all data fetching, host tools, "
             "artifacts, workflows, dependencies, and report generation."
         ),
+        timeout=60.0,
+    )
+
+    @define_tool(
+        name="marionette_python",
+        description=tool.description,
         skip_permission=True,
     )
     async def marionette_python(params: MarionettePythonParams) -> ToolResult:
@@ -411,87 +379,119 @@ async def run_copilot(resources: ExampleResources, *, model: str) -> None:
             tool_telemetry={"marionette_event_count": len(result["events"])},
         )
 
-    async with tool:
-        async with CopilotClient() as client:
-            async with await client.create_session(
-                on_permission_request=PermissionHandler.approve_all,
-                model=model,
-                streaming=True,
-                tools=[marionette_python],
-            ) as session:
-                done = asyncio.Event()
+    async with CopilotClient() as client:
+        async with await client.create_session(
+            on_permission_request=PermissionHandler.approve_all,
+            model=model,
+            streaming=True,
+            tools=[marionette_python],
+        ) as copilot_session:
+            done = asyncio.Event()
 
-                def on_event(event: Any) -> None:
-                    match event.data:
-                        case AssistantMessageDeltaData() as data:
-                            sys.stdout.write(data.delta_content or "")
-                            sys.stdout.flush()
-                        case ToolExecutionStartData() as data:
-                            print(f"\n[copilot tool call: {data.tool_name}]\n", flush=True)
-                        case SessionIdleData():
-                            done.set()
+            def on_event(event: Any) -> None:
+                match event.data:
+                    case AssistantMessageDeltaData() as data:
+                        sys.stdout.write(data.delta_content or "")
+                        sys.stdout.flush()
+                    case ToolExecutionStartData() as data:
+                        print(f"\n[copilot tool call: {data.tool_name}]\n", flush=True)
+                    case SessionIdleData():
+                        done.set()
 
-                session.on(on_event)
-                await session.send(INCIDENT_TASK)
-                await done.wait()
+            copilot_session.on(on_event)
+            await copilot_session.send(INCIDENT_TASK)
+            await done.wait()
+
+
+async def run_runtime(
+    runtime: Runtime,
+    *,
+    executor_factory: Callable[[], Any],
+    smoke: bool,
+    model: str,
+    audit_log: list[dict[str, Any]],
+) -> None:
+    async with runtime.session(executor=executor_factory(), timeout=60.0) as session:
+        if smoke:
+            print(json.dumps(await run_smoke(session, audit_log), indent=2, sort_keys=True))
+        else:
+            await run_copilot(session, model=model)
+
+
+async def run_client(client: RuntimeClient, *, smoke: bool, model: str) -> None:
+    async with client.session(timeout=60.0) as session:
+        if smoke:
+            print(json.dumps(await run_smoke(session, []), indent=2, sort_keys=True))
+        else:
+            await run_copilot(session, model=model)
+
+
+def _env(name: str) -> str | None:
+    return os.environ.get(name)
 
 
 async def async_main() -> None:
     parser = argparse.ArgumentParser(description="Run a Copilot SDK agent backed by Marionette.")
     parser.add_argument("--workspace", type=Path, default=Path(".marionette-copilot-example"))
     parser.add_argument("--model", default="gpt-5")
-    parser.add_argument("--satellite", action="store_true", help="Run Marionette behind an authenticated HTTP satellite.")
-    parser.add_argument("--satellite-url", help="Connect to an already-running Copilot example satellite.")
-    parser.add_argument("--auth-token", help="Bearer token for --satellite-url or --serve-satellite. Defaults to MARIONETTE_AUTH_TOKEN.")
-    parser.add_argument("--serve-satellite", action="store_true", help="Run the Copilot example satellite server and wait forever.")
+    parser.add_argument("--remote-url", help="Connect to a hosted RuntimeClient.")
+    parser.add_argument("--worker-url", help="Use RemotePython against a SatelliteServer worker.")
+    parser.add_argument("--auth-token", help="Bearer token for --remote-url, --worker-url, or --serve-satellite.")
+    parser.add_argument("--serve-satellite", action="store_true", help="Serve this example's Runtime and worker endpoints.")
     parser.add_argument("--host", default="127.0.0.1", help="Host for --serve-satellite.")
     parser.add_argument("--port", type=int, default=8765, help="Port for --serve-satellite.")
-    parser.add_argument("--insecure-local-dev", action="store_true", help="Disable satellite auth for local development only.")
-    parser.add_argument("--redis-url", help="Use Redis for persistent Marionette artifacts, workflows, deps, and vectors.")
-    parser.add_argument("--redis-prefix", help="Redis key prefix for Marionette storage.")
-    parser.add_argument("--workspace-id", help="Persistent Marionette workspace ID.")
-    parser.add_argument("--smoke", action="store_true", help="Run the deterministic Marionette tool smoke path without Copilot.")
+    parser.add_argument("--redis-url", help="Use Redis for persistent artifacts, workflows, deps, and vectors.")
+    parser.add_argument("--redis-prefix", help="Redis key prefix.")
+    parser.add_argument("--workspace-id", help="Persistent workspace ID.")
+    parser.add_argument("--smoke", action="store_true", help="Run the deterministic path without Copilot.")
     args = parser.parse_args()
 
-    auth_token = args.auth_token or _env_auth_token()
+    if sum(value is not None for value in (args.remote_url, args.worker_url)) + int(args.serve_satellite) > 1:
+        parser.error("--remote-url, --worker-url, and --serve-satellite are mutually exclusive")
+
+    auth_token = args.auth_token or _env("MARIONETTE_AUTH_TOKEN")
     redis_url = args.redis_url or _env("MARIONETTE_REDIS_URL")
     redis_prefix = args.redis_prefix or _env("MARIONETTE_REDIS_PREFIX") or "marionette"
     workspace_id = args.workspace_id or _env("MARIONETTE_WORKSPACE_ID") or "copilot-sdk-agent"
+
     if args.serve_satellite:
         await serve_example_satellite(
             workspace=args.workspace,
             host=args.host,
             port=args.port,
             auth_token=auth_token,
-            insecure_local_dev=args.insecure_local_dev,
             redis_url=redis_url,
             redis_prefix=redis_prefix,
             workspace_id=workspace_id,
         )
         return
 
+    if args.remote_url:
+        if auth_token is None:
+            parser.error("--auth-token or MARIONETTE_AUTH_TOKEN is required with --remote-url")
+        async with RuntimeClient.connect(args.remote_url, token=auth_token) as client:
+            await run_client(client, smoke=args.smoke, model=args.model)
+        return
+
     resources = await build_resources(
         workspace=args.workspace,
-        satellite=args.satellite,
-        satellite_url=args.satellite_url,
         auth_token=auth_token,
         redis_url=redis_url,
         redis_prefix=redis_prefix,
         workspace_id=workspace_id,
+        worker_url=args.worker_url,
     )
     try:
-        if args.smoke:
-            print(json.dumps(await run_smoke(resources), indent=2, sort_keys=True))
-        else:
-            await run_copilot(resources, model=args.model)
+        async with resources.runtime:
+            await run_runtime(
+                resources.runtime,
+                executor_factory=resources.executor_factory,
+                smoke=args.smoke,
+                model=args.model,
+                audit_log=resources.audit_log,
+            )
     finally:
-        await resources.runtime.close()
-        if resources.satellite is not None:
-            await resources.satellite.close()
-        if resources.runbook_server is not None:
-            await resources.runbook_server.close()
-        if resources.storage is not None and hasattr(resources.storage, "close"):
-            resources.storage.close()
+        await resources.close()
 
 
 def main() -> None:

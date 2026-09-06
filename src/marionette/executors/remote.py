@@ -5,24 +5,30 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
-from uuid import uuid4
+from urllib.parse import urlsplit, urlunsplit
 
-from marionette.results import ErrorInfo, RunEvent, RunResult
-from marionette.sandbox import Sandbox
+from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import ConnectionClosed
+
+from marionette.guest import decode_wire, encode_wire
 
 
-class RemoteSatelliteError(RuntimeError):
+class RemoteError(RuntimeError):
+    """Base error raised while opening or using a remote worker/runtime."""
+
     kind = "remote_error"
 
 
-class RemoteSatelliteUnauthorizedError(RemoteSatelliteError):
+class RemoteUnauthorizedError(RemoteError):
+    """The remote endpoint rejected the configured bearer token."""
+
     kind = "unauthorized"
 
 
 @dataclass(frozen=True, slots=True)
 class ContainerRunPlan:
+    """The explicit container command used by ``marionette-satellite plan``."""
+
     image: str
     host: str = "127.0.0.1"
     container_port: int = 8080
@@ -57,75 +63,105 @@ class ContainerRunPlan:
         return argv
 
 
-@dataclass(frozen=True, slots=True)
-class RemoteSatelliteExecutor:
-    base_url: str
-    auth_token: str | None = None
-    request_timeout: float = 30.0
-
-    async def open(self, **_: Any) -> RemoteSatelliteSession:
-        response = await self._request("POST", "/sessions", {"session_id": f"remote-{uuid4()}"})
-        return RemoteSatelliteSession(executor=self, session_id=str(response["session_id"]))
-
-    def capabilities(self, sandbox: Sandbox | None = None) -> dict[str, Any]:
-        del sandbox
-        return {
-            "executor": "remote-satellite",
-            "transport": "http",
-            "auth": "bearer-token" if self.auth_token else "none",
-            "enforced": {
-                "files": "satellite",
-                "network": "satellite",
-                "commands": "satellite",
-                "resources": "satellite",
-            },
-        }
-
-    async def _request(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
-        return await asyncio.to_thread(self._request_sync, method, path, body)
-
-    def _request_sync(self, method: str, path: str, body: dict[str, Any] | None) -> dict[str, Any]:
-        data = None if body is None else json.dumps(body).encode()
-        headers = {"content-type": "application/json"}
-        if self.auth_token:
-            headers["authorization"] = f"Bearer {self.auth_token}"
-        request = Request(
-            self.base_url.rstrip("/") + path,
-            data=data,
-            headers=headers,
-            method=method,
-        )
-        try:
-            with urlopen(request, timeout=self.request_timeout) as response:
-                return dict(json.loads(response.read().decode()))
-        except HTTPError as exc:
-            payload = json.loads(exc.read().decode() or "{}")
-            if exc.code == 401:
-                raise RemoteSatelliteUnauthorizedError(str(payload.get("message") or "Unauthorized")) from exc
-            raise RemoteSatelliteError(str(payload.get("message") or f"HTTP {exc.code}")) from exc
-
-
 @dataclass(slots=True)
-class RemoteSatelliteSession:
-    executor: RemoteSatelliteExecutor
-    session_id: str
+class RemoteWorkerConnection:
+    """A worker connection backed by the satellite's raw WebSocket endpoint."""
 
-    async def run(self, code: str, *, timeout: float | None) -> RunResult:
-        response = await self.executor._request("POST", f"/sessions/{self.session_id}/run", {"code": code, "timeout": timeout})
-        return _deserialize_result(response)
+    websocket: ClientConnection
+    _send_lock: asyncio.Lock
+    _closed: bool = False
+
+    async def send(self, message: dict[str, Any]) -> None:
+        if self._closed:
+            raise EOFError("Remote worker connection is closed")
+        payload = encode_wire(message)
+        if isinstance(payload, (str, bytes, bytearray)):
+            wire: str | bytes | bytearray = payload
+        else:
+            wire = json.dumps(payload, separators=(",", ":"))
+        async with self._send_lock:
+            try:
+                await self.websocket.send(wire)
+            except ConnectionClosed as exc:
+                self._closed = True
+                raise EOFError("Remote worker connection closed") from exc
+
+    async def receive(self) -> dict[str, Any]:
+        if self._closed:
+            raise EOFError("Remote worker connection is closed")
+        try:
+            payload = await self.websocket.recv()
+        except ConnectionClosed as exc:
+            self._closed = True
+            raise EOFError("Remote worker connection closed") from exc
+        try:
+            if isinstance(payload, bytes):
+                payload = payload.decode()
+            if isinstance(payload, str):
+                payload = json.loads(payload)
+            decoded = decode_wire(payload)
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            raise RemoteError(f"Invalid worker message: {exc}") from exc
+        if not isinstance(decoded, dict):
+            raise RemoteError(f"Worker message must be an object, got {type(decoded).__name__}")
+        return dict(decoded)
 
     async def close(self) -> None:
-        await self.executor._request("DELETE", f"/sessions/{self.session_id}", None)
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            await asyncio.wait_for(self.websocket.close(), timeout=2.0)
+        except (asyncio.TimeoutError, ConnectionClosed, OSError):
+            pass
 
 
-def _deserialize_result(value: dict[str, Any]) -> RunResult:
-    error_data = value.get("error")
-    events = tuple(RunEvent(kind=str(event["kind"]), data=dict(event.get("data") or {})) for event in value.get("events") or ())
-    return RunResult(
-        status=str(value.get("status") or "error"),
-        value=value.get("value"),
-        stdout=str(value.get("stdout") or ""),
-        stderr=str(value.get("stderr") or ""),
-        error=None if error_data is None else ErrorInfo(**dict(error_data)),
-        events=events,
-    )
+@dataclass(frozen=True, slots=True)
+class RemotePython:
+    """Execute guest code through a satellite raw worker WebSocket."""
+
+    url: str
+    token: str | None
+    startup_timeout: float = 30.0
+
+    def __post_init__(self) -> None:
+        if not self.url:
+            raise ValueError("RemotePython url is required")
+        if not self.token:
+            raise ValueError("RemotePython token is required")
+        if self.startup_timeout <= 0:
+            raise ValueError("startup_timeout must be positive")
+
+    async def open(self) -> RemoteWorkerConnection:
+        endpoint = _worker_url(self.url)
+        headers = {"Authorization": f"Bearer {self.token}"}
+        try:
+            websocket = await asyncio.wait_for(
+                connect(endpoint, additional_headers=headers, open_timeout=self.startup_timeout),
+                timeout=self.startup_timeout,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            status = getattr(exc, "response", None)
+            status_code = getattr(status, "status_code", None)
+            if status_code in {401, 403}:
+                raise RemoteUnauthorizedError("Remote worker authentication failed") from exc
+            raise RemoteError(f"Unable to connect to remote worker: {exc}") from exc
+        return RemoteWorkerConnection(websocket=websocket, _send_lock=asyncio.Lock())
+
+    def capabilities(self) -> dict[str, Any]:
+        return {
+            "executor": "remote-python",
+            "transport": "websocket",
+            "auth": "bearer-token",
+        }
+
+
+def _worker_url(url: str) -> str:
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"http", "https", "ws", "wss"}:
+        raise ValueError("RemotePython url must use http(s) or ws(s)")
+    scheme = "wss" if parsed.scheme in {"https", "wss"} else "ws"
+    path = parsed.path.rstrip("/") + "/worker"
+    return urlunsplit((scheme, parsed.netloc, path, parsed.query, parsed.fragment))

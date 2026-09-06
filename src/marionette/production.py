@@ -31,6 +31,8 @@ class PolicyDecision:
 
 
 class PolicyDeniedError(PermissionError):
+    kind = "policy_denied"
+
     def __init__(self, *, tool: str, decision: PolicyDecision, request_id: str | None = None) -> None:
         self.tool = tool
         self.decision = decision
@@ -171,41 +173,27 @@ def boundary_policy_middleware(
     return middleware
 
 
-async def check_runtime_health(runtime: Any, *, probe_code: str = "1 + 1") -> dict[str, Any]:
+async def check_runtime_health(runtime: Any, *, executor: Any = None, probe_code: str = "1 + 1") -> dict[str, Any]:
     opened_here = not runtime.is_running
     try:
-        await runtime.start()
-        probe = await runtime.run(probe_code)
+        if opened_here:
+            await runtime.start()
+        options = {} if executor is None else {"executor": executor}
+        async with runtime.session(**options) as session:
+            probe = await session.run(probe_code, timeout=10)
         if probe.status != "ok":
-            return {
-                "status": "unhealthy",
-                "error": None if probe.error is None else probe.error.to_dict(),
-            }
-        manifest = await runtime.tool_registry.manifest()
-        tool_namespaces = sorted({str(tool["name"]).split(".", 1)[0] for tool in manifest.get("tools", [])})
-        workflows = [] if runtime.workflows is None else runtime.workflows.list()
-        deps = [] if runtime.deps is None else runtime.deps.list()
-        capabilities = (
-            runtime.executor.capabilities(runtime.sandbox)
-            if hasattr(runtime.executor, "capabilities")
-            else {"executor": type(runtime.executor).__name__}
-        )
-        storage = getattr(runtime, "storage", None)
+            return {"status": "unhealthy", "error": None if probe.error is None else probe.error.to_dict()}
+        tools = await runtime.tools.list()
+        workflows = await runtime.workflows.list()
+        dependencies = await runtime.deps.status()
         return {
             "status": "healthy",
-            "storage": None
-            if storage is None
-            else {"type": type(storage).__name__, "workspace_id": getattr(storage, "workspace_id", None)},
-            "tools": {"count": len(tool_namespaces), "namespaces": tool_namespaces},
+            "tools": {"count": len(tools), "namespaces": [tool["name"] for tool in tools]},
             "workflows": {"count": len(workflows)},
-            "dependencies": {
-                "count": len(deps),
-                "runtime_mutation": "enabled" if getattr(runtime.deps, "allow_runtime", False) else "disabled",
-            },
-            "executor": capabilities,
+            "dependencies": dependencies,
         }
     except Exception as exc:
-        return {"status": "unhealthy", "error": {"kind": type(exc).__name__, "message": str(exc), "traceback": None}}
+        return {"status": "unhealthy", "error": {"kind": type(exc).__name__, "message": str(exc)}}
     finally:
         if opened_here:
             await runtime.close()

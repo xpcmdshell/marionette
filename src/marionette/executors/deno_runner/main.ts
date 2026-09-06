@@ -1,16 +1,27 @@
-type RequestMessage =
-  | { id: string; type: "init"; manifest: ToolManifest }
-  | { id: string; type: "exec"; code: string }
-  | { id: string; type: "host.result"; ok: boolean; value?: unknown; error?: { message?: string } }
-  | { id: string; type: "close" };
-
-type ToolManifest = {
-  tools: Array<{ name: string; parameters: string[]; required: string[] }>;
+type ToolRecord = {
+  name: string;
+  parameters?: string[];
+  required?: string[];
+  description?: string;
+  tags?: string[];
+  namespace_description?: string;
 };
+
+type Manifest = {
+  tools: ToolRecord[];
+  workflows?: Array<Record<string, unknown>>;
+};
+
+type RequestMessage =
+  | { id: string; type: "init"; manifest: Manifest }
+  | { id: string; type: "exec"; code: string }
+  | { id: string; type: "host.result"; ok: boolean; value?: unknown; error?: Record<string, unknown> }
+  | { id: string; type: "close" };
 
 type ResponseMessage =
   | { id: string; type: "ready" }
-  | { id: string; type: "exec.result"; stdout: string; stderr: string; value: unknown; error: string | null }
+  | { id: string; type: "event"; kind: "stdout" | "stderr"; data: Record<string, unknown> }
+  | { id: string; type: "exec.result"; status: "ok" | "error"; value?: unknown; error?: Record<string, unknown> | null }
   | { id: string; type: "host.call"; target: string; method: string; kwargs: Record<string, unknown> }
   | { id: string; type: "error"; message: string };
 
@@ -34,6 +45,8 @@ async function* lines() {
       buffer = buffer.slice(index + 1);
     }
   }
+  buffer += decoder.decode();
+  if (buffer) yield buffer;
 }
 
 function startWorker() {
@@ -51,11 +64,27 @@ function startWorker() {
       });
       return;
     }
+    if (message?.type === "event") {
+      write({
+        id: String(message.id),
+        type: "event",
+        kind: message.kind === "stderr" ? "stderr" : "stdout",
+        data: (message.data ?? {}) as Record<string, unknown>,
+      });
+      return;
+    }
     const entry = pending.get(String(message?.id));
     if (!entry) return;
     pending.delete(String(message.id));
     if (message.type === "error") entry.reject(new Error(String(message.message ?? "worker error")));
     else entry.resolve(message);
+  };
+  worker.onerror = (event) => {
+    const error = new Error(String(event.message ?? "Deno worker failed"));
+    for (const [id, entry] of pending) {
+      pending.delete(id);
+      entry.reject(error);
+    }
   };
 }
 
@@ -72,7 +101,7 @@ for await (const line of lines()) {
   if (!line.trim()) continue;
   let request: RequestMessage;
   try {
-    request = JSON.parse(line);
+    request = JSON.parse(line) as RequestMessage;
   } catch (error) {
     write({ id: "parse", type: "error", message: String(error) });
     continue;
@@ -86,18 +115,23 @@ for await (const line of lines()) {
     }
     if (request.type === "exec") {
       workerRequest({ id: request.id, type: "exec", code: request.code })
-        .then((result) => {
+        .then((result: any) => {
           write({
             id: request.id,
             type: "exec.result",
-            stdout: String(result.stdout ?? ""),
-            stderr: String(result.stderr ?? ""),
-            value: result.value ?? null,
+            status: result.status === "error" ? "error" : "ok",
+            value: result.value,
             error: result.error ?? null,
           });
         })
         .catch((error) => {
-          write({ id: request.id, type: "error", message: String((error as Error)?.stack ?? error) });
+          write({
+            id: request.id,
+            type: "exec.result",
+            status: "error",
+            value: null,
+            error: { kind: "worker", message: String(error), traceback: null },
+          });
         });
       continue;
     }
@@ -106,9 +140,12 @@ for await (const line of lines()) {
       continue;
     }
     if (request.type === "close") {
+      for (const [id, entry] of pending) {
+        pending.delete(id);
+        entry.reject(new Error("worker closed"));
+      }
       worker?.terminate();
       worker = null;
-      write({ id: request.id, type: "ready" });
       break;
     }
   } catch (error) {

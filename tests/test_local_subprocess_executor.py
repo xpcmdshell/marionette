@@ -5,13 +5,7 @@ from typing import Any
 
 import pytest
 
-from marionette import (
-    CodeRuntime,
-    FileStorage,
-    LocalSubprocessExecutor,
-    PythonToolProvider,
-    Sandbox,
-)
+from marionette import FileStorage, LocalPython, PythonToolProvider, Runtime
 
 
 def uppercase(text: str) -> str:
@@ -19,24 +13,23 @@ def uppercase(text: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_local_subprocess_executor_keeps_state_and_uses_host_mediated_services(tmp_path: Path) -> None:
+async def test_local_python_keeps_state_and_uses_host_mediated_services(tmp_path: Path) -> None:
     observed: list[tuple[str, dict[str, Any], str]] = []
 
     async def audit_middleware(request: Any, context: Any, call_next: Any) -> Any:
         observed.append((request.name, request.arguments, context.caller))
         return await call_next(request, context)
 
-    runtime = CodeRuntime(
-        executor=LocalSubprocessExecutor(workdir=tmp_path / "work", venv="none"),
-        sandbox=Sandbox.locked(),
+    runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="local"),
         tools=[PythonToolProvider(namespace="text", functions={"uppercase": uppercase})],
-        middleware=[audit_middleware],
+        tool_middleware=[audit_middleware],
     )
 
     async with runtime:
-        first = await runtime.run(
-            '''
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            first = await session.run(
+                '''
 counter = globals().get("counter", 0) + 1
 tool_value = await tools.text.uppercase(text="local")
 await artifacts.save("note.txt", tool_value)
@@ -50,18 +43,18 @@ await workflows.create(
 await artifacts.save("blob.bin", b"abc")
 {"counter": counter, "tool_value": tool_value}
 ''',
-            timeout=30.0,
-        )
-        second = await runtime.run(
-            '''
+                timeout=30.0,
+            )
+            second = await session.run(
+                '''
 counter = globals().get("counter", 0) + 1
 loaded = await artifacts.load("note.txt")
 blob = await artifacts.load("blob.bin")
 workflow_value = await workflows.format_note(prefix="LOCAL")
 {"counter": counter, "loaded": loaded, "blob": list(blob), "workflow_value": workflow_value}
 ''',
-            timeout=30.0,
-        )
+                timeout=30.0,
+            )
 
     assert first.status == "ok"
     assert first.value == {"counter": 1, "tool_value": "LOCAL"}
@@ -71,15 +64,13 @@ workflow_value = await workflows.format_note(prefix="LOCAL")
 
 
 @pytest.mark.asyncio
-async def test_local_subprocess_executor_captures_output_top_level_await_and_errors(tmp_path: Path) -> None:
-    runtime = CodeRuntime(
-        executor=LocalSubprocessExecutor(workdir=tmp_path / "work", venv="none"),
-        sandbox=Sandbox.locked(),
-    )
+async def test_local_python_captures_output_top_level_await_and_errors(tmp_path: Path) -> None:
+    runtime = Runtime()
 
     async with runtime:
-        result = await runtime.run(
-            '''
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            result = await session.run(
+                '''
 import asyncio
 import sys
 print("hello stdout")
@@ -87,9 +78,9 @@ print("hello stderr", file=sys.stderr)
 await asyncio.sleep(0)
 "done"
 ''',
-            timeout=10.0,
-        )
-        error = await runtime.run("1 / 0", timeout=10.0)
+                timeout=10.0,
+            )
+            error = await session.run("1 / 0", timeout=10.0)
 
     assert result.status == "ok"
     assert result.value == "done"
@@ -101,22 +92,17 @@ await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio
-async def test_local_subprocess_executor_manages_venv_dependencies_and_reports_capabilities(tmp_path: Path) -> None:
-    executor = LocalSubprocessExecutor(workdir=tmp_path / "work", venv="managed")
-    capabilities = executor.capabilities(Sandbox.locked())
-    assert capabilities["executor"] == "local-subprocess"
-    assert capabilities["enforced"]["dependencies"] == "managed-venv"
-    assert set(capabilities["unsupported_policy"]) >= {"files.deny", "network.deny", "commands.deny"}
+async def test_local_python_manages_venv_dependencies(tmp_path: Path) -> None:
+    executor = LocalPython(workdir=tmp_path / "work", venv="managed")
 
-    runtime = CodeRuntime(
-        executor=executor,
-        sandbox=Sandbox.locked(),
+    runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="deps", allow_runtime_deps=True),
     )
 
     async with runtime:
-        result = await runtime.run(
-            '''
+        async with runtime.session(executor=executor) as session:
+            result = await session.run(
+                '''
 import sys
 sync = await deps.add("packaging")
 from packaging.version import parse
@@ -127,8 +113,8 @@ from packaging.version import parse
     "failed": sync["failed"],
 }
 ''',
-            timeout=120.0,
-        )
+                timeout=120.0,
+            )
 
     assert result.status == "ok"
     assert result.value == {
@@ -138,19 +124,17 @@ from packaging.version import parse
         "failed": [],
     }
 
-
 @pytest.mark.asyncio
 async def test_local_dependency_sync_reports_install_failure_diagnostics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("UV_NO_INDEX", "1")
     monkeypatch.setenv("PIP_NO_INDEX", "1")
-    runtime = CodeRuntime(
-        executor=LocalSubprocessExecutor(workdir=tmp_path / "work", venv="none"),
-        sandbox=Sandbox.locked(),
+    runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="deps", allow_runtime_deps=True),
     )
 
     async with runtime:
-        added = await runtime.run('await deps.add("marionette-missing-package")', timeout=30.0)
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            added = await session.run('await deps.add("marionette-missing-package")', timeout=30.0)
 
     assert added.status == "ok"
     assert added.value["installed"] == []
@@ -162,29 +146,27 @@ async def test_local_dependency_sync_reports_install_failure_diagnostics(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_local_subprocess_executor_recovers_from_timeout_and_can_restart(tmp_path: Path) -> None:
-    runtime = CodeRuntime(
-        executor=LocalSubprocessExecutor(workdir=tmp_path / "work", venv="none"),
-        sandbox=Sandbox.locked(),
-    )
+async def test_local_python_timeout_retires_session_without_implicit_restart(tmp_path: Path) -> None:
+    runtime = Runtime()
 
     async with runtime:
-        await runtime.run("value = 99", timeout=10.0)
-        timed_out = await runtime.run(
-            '''
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "timed-out", venv="none")) as session:
+            timed_out = await session.run(
+                """
 import time
 time.sleep(10)
 "unreachable"
-''',
-            timeout=0.2,
-        )
-        recovered = await runtime.run("21 * 2", timeout=10.0)
-        await runtime.restart()
-        restarted = await runtime.run('"value" in globals()', timeout=10.0)
+""",
+                timeout=0.2,
+            )
+            assert session.is_running is False
+            with pytest.raises(RuntimeError):
+                await session.run("21 * 2", timeout=10.0)
+
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "fresh", venv="none")) as replacement:
+            restarted = await replacement.run("21 * 2", timeout=10.0)
 
     assert timed_out.status == "timeout"
     assert "timed out" in timed_out.error.message
-    assert recovered.status == "ok"
-    assert recovered.value == 42
     assert restarted.status == "ok"
-    assert restarted.value is False
+    assert restarted.value == 42

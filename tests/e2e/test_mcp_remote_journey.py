@@ -5,15 +5,25 @@ import subprocess
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 
-from .conftest import assert_http_unauthorized, free_port, post_json, terminate_process, wait_for_json_url
+from .conftest import free_port, terminate_process, wait_for_json_url, wait_for_port
 
 
 pytestmark = pytest.mark.e2e
 
 
-def test_mcp_http_server_can_front_a_remote_satellite_as_black_box_client(tmp_path: Path) -> None:
+def _value(result: object) -> object:
+    payload = getattr(result, "structuredContent", None)
+    assert isinstance(payload, dict)
+    return payload.get("result", payload)
+
+
+@pytest.mark.asyncio
+async def test_mcp_http_server_can_front_a_remote_satellite_as_black_box_client(tmp_path: Path) -> None:
     satellite_port = free_port()
     mcp_port = free_port()
     satellite = subprocess.Popen(
@@ -40,16 +50,15 @@ def test_mcp_http_server_can_front_a_remote_satellite_as_black_box_client(tmp_pa
     )
     mcp: subprocess.Popen[str] | None = None
     try:
-        wait_for_json_url(f"http://127.0.0.1:{satellite_port}/health", timeout=30.0)
+        satellite_url = f"http://127.0.0.1:{satellite_port}"
+        wait_for_json_url(f"{satellite_url}/health", timeout=30.0)
         mcp = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
                 "marionette.cli.mcp",
-                "--executor",
-                "remote",
                 "--remote-url",
-                f"http://127.0.0.1:{satellite_port}",
+                satellite_url,
                 "--auth-token",
                 "satellite-secret",
                 "--transport",
@@ -65,19 +74,24 @@ def test_mcp_http_server_can_front_a_remote_satellite_as_black_box_client(tmp_pa
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        wait_for_json_url(f"http://127.0.0.1:{mcp_port}/health", timeout=30.0)
-        assert_http_unauthorized(f"http://127.0.0.1:{mcp_port}/tools")
-        headers = {"authorization": "Bearer mcp-secret"}
-        ready_event = wait_for_json_url(f"http://127.0.0.1:{mcp_port}/tools", headers=headers, timeout=10.0)
-        initialized = _rpc(mcp_port, "initialize", headers=headers)
-        tools = _rpc(mcp_port, "tools/list", headers=headers)
-        run = _rpc(
-            mcp_port,
-            "tools/call",
-            {
-                "name": "run_code",
-                "arguments": {
-                    "code": '''
+        mcp_url = f"http://127.0.0.1:{mcp_port}/mcp"
+        wait_for_port(mcp_port, mcp, timeout=30)
+
+        async with httpx.AsyncClient() as http_client:
+            unauthorized = await http_client.get(mcp_url)
+            assert unauthorized.status_code == 401
+
+        async with httpx.AsyncClient(headers={"Authorization": "Bearer mcp-secret"}) as http_client:
+            async with (
+                streamable_http_client(mcp_url, http_client=http_client) as (read_stream, write_stream, _),
+                ClientSession(read_stream, write_stream) as client,
+            ):
+                initialized = await client.initialize()
+                tools = await client.list_tools()
+                run = await client.call_tool(
+                    "run_code",
+                    {
+                        "code": '''
 await artifacts.save("mcp/remote.json", {"source": "remote-satellite"})
 await workflows.create(
     name="remote_summary",
@@ -88,40 +102,25 @@ await workflows.create(
 )
 await workflows.remote_summary(prefix="mcp")
 '''
-                },
-            },
-            headers=headers,
-        )
-        loaded = _rpc(
-            mcp_port,
-            "tools/call",
-            {"name": "run_code", "arguments": {"code": 'await artifacts.load("mcp/remote.json")'}},
-            headers=headers,
-        )
-        rerun = _rpc(
-            mcp_port,
-            "tools/call",
-            {"name": "run_code", "arguments": {"code": 'await workflows.remote_summary(prefix="again")'}},
-            headers=headers,
-        )
+                    },
+                )
+                loaded = await client.call_tool(
+                    "run_code",
+                    {"code": 'await artifacts.load("mcp/remote.json")'},
+                )
+                rerun = await client.call_tool(
+                    "run_code",
+                    {"code": 'await workflows.remote_summary(prefix="again")'},
+                )
 
-        assert "tools" in ready_event
-        assert initialized["result"]["serverInfo"]["name"] == "marionette"
-        assert {tool["name"] for tool in tools["result"]["tools"]} >= {"run_code", "list_artifacts"}
-        assert run["result"]["structuredContent"]["status"] == "ok"
-        assert run["result"]["structuredContent"]["value"] == "mcp:remote-satellite"
-        assert loaded["result"]["structuredContent"]["value"] == {"source": "remote-satellite"}
-        assert rerun["result"]["structuredContent"]["value"] == "again:remote-satellite"
-        assert _rpc(mcp_port, "shutdown", headers=headers)["result"] == {"ok": True}
+        assert initialized.serverInfo.name == "marionette"
+        assert {tool.name for tool in tools.tools} >= {"run_code", "list_artifacts"}
+        assert not run.isError
+        assert _value(run)["status"] == "ok"  # type: ignore[index]
+        assert _value(run)["value"] == "mcp:remote-satellite"  # type: ignore[index]
+        assert _value(loaded)["value"] == {"source": "remote-satellite"}  # type: ignore[index]
+        assert _value(rerun)["value"] == "again:remote-satellite"  # type: ignore[index]
     finally:
         if mcp is not None:
             terminate_process(mcp)
         terminate_process(satellite)
-
-
-def _rpc(port: int, method: str, params: dict[str, object] | None = None, *, headers: dict[str, str]) -> dict[str, object]:
-    return post_json(
-        f"http://127.0.0.1:{port}/rpc",
-        {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
-        headers=headers,
-    )

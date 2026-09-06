@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from marionette import AuditLog, CodeRuntime, PolicyDecision, policy_middleware
+from marionette import AuditLog, LocalPython, PolicyDecision, Runtime, policy_middleware
 
 from .conftest import free_port, terminate_process, wait_for_port
 
@@ -34,16 +34,14 @@ async def test_public_runtime_facade_drives_real_cli_http_mcp_tools_policy_and_s
 
     try:
         _write_tool_configs(tools, rg=rg, http_port=http_port, mcp_server=mcp_server)
-        runtime = CodeRuntime.from_base(
+        runtime = Runtime.from_base(
             base,
-            venv="none",
-            middleware=[policy_middleware(_tool_policy, audit_log=audit)],
+            tool_middleware=[policy_middleware(_tool_policy, audit_log=audit)],
         )
 
         async with runtime:
-            events = [
-                event
-                async for event in runtime.stream(
+            async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+                async with session.stream(
                     '''
 print("journey-start")
 matches = await tools.ripgrep.text(pattern="alpha", path="data.md")
@@ -57,10 +55,10 @@ await artifacts.save("journey/result.json", {
 {"doc": doc, "reversed": reversed_text}
 ''',
                     timeout=30.0,
-                )
-            ]
-            denied = await runtime.run('await tools.runbook.lookup(service="secret", kind="runbook")', timeout=30.0)
-            reopened = await runtime.run('await artifacts.load("journey/result.json")', timeout=30.0)
+                ) as stream:
+                    events = [event async for event in stream]
+                denied = await session.run('await tools.runbook.lookup(service="secret", kind="runbook")', timeout=30.0)
+                reopened = await session.run('await artifacts.load("journey/result.json")', timeout=30.0)
 
         kinds = [event.kind for event in events]
         assert events[-1].data["status"] == "ok"
@@ -97,25 +95,33 @@ async def test_managed_venv_syncs_preconfigured_dependency_across_reopened_runti
     base.mkdir()
     (base / "requirements.txt").write_text("packaging\n")
 
-    first = CodeRuntime.from_base(base, venv="managed", sync_deps_on_start=True, timeout=60.0)
+    first = Runtime.from_base(base)
     async with first:
-        installed = await first.run(
-            '''
+        async with first.session(
+            executor=LocalPython(workdir=tmp_path / "first-work", venv="managed"),
+            sync_deps=True,
+        ) as session:
+            installed = await session.run(
+                '''
 from packaging.version import Version
 {"version": str(Version("1.2.3")), "deps": await deps.list()}
 ''',
-            timeout=60.0,
-        )
+                timeout=60.0,
+            )
 
-    second = CodeRuntime.from_base(base, venv="managed", sync_deps_on_start=True, timeout=60.0)
+    second = Runtime.from_base(base)
     async with second:
-        reopened = await second.run(
-            '''
+        async with second.session(
+            executor=LocalPython(workdir=tmp_path / "second-work", venv="managed"),
+            sync_deps=True,
+        ) as session:
+            reopened = await session.run(
+                '''
 from packaging.version import Version
 str(Version("2.0.0"))
 ''',
-            timeout=60.0,
-        )
+                timeout=60.0,
+            )
 
     assert installed.status == "ok"
     assert installed.value == {"version": "1.2.3", "deps": ["packaging"]}

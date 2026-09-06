@@ -4,8 +4,15 @@ import argparse
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
-from marionette import AuditLog, CodeRuntime, PolicyDecision, PythonToolProvider, policy_middleware
+from marionette import (
+    AuditLog,
+    PolicyDecision,
+    PythonToolProvider,
+    Runtime,
+    policy_middleware,
+)
 
 
 async def status(scope: str) -> str:
@@ -16,10 +23,8 @@ async def secret(scope: str) -> str:
     return f"{scope}:secret"
 
 
-async def run(workspace: Path) -> dict[str, object]:
-    audit_log = AuditLog()
-
-    def policy(request, _context):
+def make_policy(audit_log: AuditLog) -> Any:
+    def policy(request: Any, _context: Any) -> PolicyDecision:
         if request.name == "ops.secret":
             return PolicyDecision.deny(
                 rule_id="no-secrets",
@@ -32,26 +37,41 @@ async def run(workspace: Path) -> dict[str, object]:
             metadata={"tool": request.name},
         )
 
-    runtime = CodeRuntime.from_base(
+    return policy_middleware(policy, audit_log=audit_log)
+
+
+async def run(workspace: Path) -> dict[str, object]:
+    audit_log = AuditLog()
+    runtime = Runtime.from_base(
         workspace,
-        venv="none",
-        tools=[PythonToolProvider(namespace="ops", functions={"status": status, "secret": secret})],
-        middleware=[policy_middleware(policy, audit_log=audit_log)],
+        allow_runtime_deps=False,
+        tools=[
+            PythonToolProvider(
+                namespace="ops",
+                functions={"status": status, "secret": secret},
+            )
+        ],
+        tool_middleware=[make_policy(audit_log)],
     )
 
     async with runtime:
-        allowed = await runtime.run('await tools.ops.status(scope="public")')
-        denied = await runtime.run('await tools.ops.secret(scope="private")')
+        async with runtime.session(timeout=10) as session:
+            allowed = await session.run('await tools.ops.status(scope="public")')
+            denied = await session.run('await tools.ops.secret(scope="private")')
 
-    denied_rule = None
     entries = audit_log.entries()
-    for event in entries:
-        if event["kind"] == "tool.policy.denied":
-            denied_rule = event["decision"]["rule_id"]
-
+    denied_rule = next(
+        (
+            entry["decision"]["rule_id"]
+            for entry in entries
+            if entry["kind"] == "tool.policy.denied"
+        ),
+        None,
+    )
     return {
         "allowed": allowed.value,
         "denied_status": denied.status,
+        "denied_error_kind": None if denied.error is None else denied.error.kind,
         "audit_kinds": [entry["kind"] for entry in entries],
         "denied_rule": denied_rule,
     }

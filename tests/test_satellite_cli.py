@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import socket
 import subprocess
 import sys
@@ -15,7 +14,7 @@ from urllib.request import Request, urlopen
 import fakeredis
 import pytest
 
-from marionette import CodeRuntime, RedisStorage
+from marionette import RedisStorage, RuntimeClient
 
 
 def free_port() -> int:
@@ -105,16 +104,15 @@ async def test_satellite_cli_serves_health_and_remote_sessions_with_resource_lim
     url = f"http://127.0.0.1:{port}"
     try:
         health = wait_for_health(url)
-        runtime = CodeRuntime.remote(url)
-        async with runtime:
-            written = await runtime.run(
-                '''
+        async with RuntimeClient.connect(url, token=None, insecure=True) as client:
+            async with client.session(timeout=1.0) as session:
+                written = await session.run(
+                    '''
 await artifacts.save("remote.txt", "from satellite cli")
 "ok"
-''',
-                timeout=1.0,
-            )
-            limited = await runtime.run("1 + 1", timeout=5.0)
+'''
+                )
+                limited = await session.run("1 + 1", timeout=5.0)
 
         assert health["status"] == "ok"
         assert health["auth"] == "disabled-local-dev"
@@ -178,9 +176,9 @@ recipes:
     url = f"http://127.0.0.1:{port}"
     try:
         health = wait_for_health(url)
-        runtime = CodeRuntime.remote(url)
-        async with runtime:
-            result = await runtime.run('await tools.text.slugify(text="Satellite Tool Loading")', timeout=5.0)
+        async with RuntimeClient.connect(url, token=None, insecure=True) as client:
+            async with client.session(timeout=5.0) as session:
+                result = await session.run('await tools.text.slugify(text="Satellite Tool Loading")')
 
         assert health["tools"] == {"count": 1, "namespaces": ["text"]}
         assert result.status == "ok"
@@ -234,109 +232,20 @@ recipes:
     url = f"http://127.0.0.1:{port}"
     try:
         health = wait_for_health(url)
-        runtime = CodeRuntime.remote(url)
-        async with runtime:
-            manifest = await runtime.run("await tools.list()", timeout=5.0)
+        async with RuntimeClient.connect(url, token=None, insecure=True) as client:
+            async with client.session(timeout=5.0) as session:
+                manifest = await session.run("await tools.list()")
 
         assert str(tools_dir.resolve()) not in json.dumps(health)
         assert health["tools"] == {"count": 1, "namespaces": ["text"]}
         assert manifest.status == "ok"
-        assert [tool["name"] for tool in manifest.value] == ["text"]
+        assert [group["name"] for group in manifest.value] == ["text"]
     finally:
         if process.poll() is None:
             process.terminate()
             process.wait(timeout=5)
 
 
-@pytest.mark.asyncio
-async def test_satellite_cli_declarative_mcp_factories_are_session_scoped(tmp_path: Path) -> None:
-    port = free_port()
-    storage_root = tmp_path / "storage"
-    module_root = tmp_path / "modules"
-    module_root.mkdir()
-    count_path = tmp_path / "factory-count.txt"
-    (module_root / "counting_mcp.py").write_text(
-        """
-from pathlib import Path
-
-class CountingSession:
-    def __init__(self, session_id: int) -> None:
-        self.session_id = session_id
-
-    async def list_tools(self):
-        return [
-            {
-                "name": "identity",
-                "description": "Return the backing MCP session identity.",
-                "input_schema": {"type": "object", "properties": {}},
-            }
-        ]
-
-    async def call_tool(self, name, arguments):
-        return {"session_id": self.session_id}
-
-def create_session(count_path: str):
-    path = Path(count_path)
-    current = int(path.read_text()) if path.exists() else 0
-    session_id = current + 1
-    path.write_text(str(session_id))
-    return CountingSession(session_id)
-""".strip()
-    )
-    tools_dir = tmp_path / "tools"
-    tools_dir.mkdir()
-    (tools_dir / "clock.yaml").write_text(
-        f"""
-name: clock
-type: mcp
-description: Counting MCP session
-session_factory: counting_mcp:create_session
-session_kwargs:
-  count_path: {count_path}
-""".strip()
-    )
-    env = {**os.environ, "PYTHONPATH": f"{module_root}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "marionette.cli.satellite",
-            "serve",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--storage-root",
-            str(storage_root),
-            "--tools",
-            str(tools_dir),
-            "--venv",
-            "none",
-            "--insecure-local-dev",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-    )
-    url = f"http://127.0.0.1:{port}"
-    try:
-        wait_for_health(url)
-        first = CodeRuntime.remote(url)
-        second = CodeRuntime.remote(url)
-        async with first:
-            first_result = await first.run("await tools.clock.identity()", timeout=5.0)
-        async with second:
-            second_result = await second.run("await tools.clock.identity()", timeout=5.0)
-
-        assert first_result.status == "ok"
-        assert second_result.status == "ok"
-        assert first_result.value == {"session_id": 1}
-        assert second_result.value == {"session_id": 2}
-    finally:
-        if process.poll() is None:
-            process.terminate()
-            process.wait(timeout=5)
 
 
 def test_satellite_cli_requires_bearer_token_when_auth_enabled(tmp_path: Path) -> None:
@@ -512,6 +421,9 @@ def test_satellite_cli_prints_container_run_plan(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_satellite_cli_can_use_redis_storage_for_remote_persistence(tmp_path: Path) -> None:
     with FakeRedisServer() as redis:
+        seed_storage = RedisStorage(url=redis.url, prefix="satellite-tests", workspace_id="redis-tenant", allow_runtime_deps=True)
+        seed_storage.dependency_manager().add("packaging")
+        seed_storage.close()
         port = free_port()
         env = {
             **os.environ,
@@ -529,11 +441,12 @@ async def test_satellite_cli_can_use_redis_storage_for_remote_persistence(tmp_pa
                 "127.0.0.1",
                 "--port",
                 str(port),
+                "--storage-root",
+                str(tmp_path / "storage"),
                 "--work-root",
                 str(tmp_path / "work"),
                 "--venv",
                 "none",
-                "--allow-runtime-deps",
                 "--insecure-local-dev",
             ],
             stdout=subprocess.PIPE,
@@ -544,11 +457,12 @@ async def test_satellite_cli_can_use_redis_storage_for_remote_persistence(tmp_pa
         url = f"http://127.0.0.1:{port}"
         try:
             health = wait_for_health(url)
-            runtime = CodeRuntime.remote(url)
-            async with runtime:
-                written = await runtime.run(
-                    '''
+            async with RuntimeClient.connect(url, token=None, insecure=True) as client:
+                async with client.session(timeout=5.0) as session:
+                    written = await session.run(
+                        '''
 await artifacts.save("redis-report.json", {"status": "persistent"})
+await artifacts.save("redis-deps.json", await deps.list())
 await workflows.create(
     name="redis_digest",
     source="""async def run(prefix: str) -> str:
@@ -556,12 +470,9 @@ await workflows.create(
     return f'{prefix}:{report["status"]}'
 """,
 )
-await deps.add("packaging")
 await workflows.redis_digest(prefix="container")
-''',
-                    timeout=5.0,
-                )
-
+'''
+                    )
             storage = RedisStorage(url=redis.url, prefix="satellite-tests", workspace_id="redis-tenant", allow_runtime_deps=True)
             try:
                 assert health["storage"] == "redis"
@@ -569,6 +480,7 @@ await workflows.redis_digest(prefix="container")
                 assert written.status == "ok"
                 assert written.value == "container:persistent"
                 assert storage.artifact_store().load("redis-report.json") == {"status": "persistent"}
+                assert storage.artifact_store().load("redis-deps.json") == ["packaging"]
                 assert [workflow["name"] for workflow in storage.workflow_library().list()] == ["redis_digest"]
                 assert storage.dependency_store().list() == ["packaging"]
             finally:

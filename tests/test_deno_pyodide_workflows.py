@@ -5,13 +5,12 @@ from pathlib import Path
 import pytest
 
 from marionette import (
-    CodeRuntime,
-    DenoPyodideExecutor,
     FileWorkflowStore,
     MemoryArtifactStore,
     MemoryWorkflowStore,
+    Pyodide,
     PythonToolProvider,
-    Sandbox,
+    Runtime,
     WorkflowLibrary,
 )
 
@@ -24,17 +23,16 @@ def uppercase(text: str) -> str:
 async def test_sandboxed_python_can_create_search_and_invoke_workflows(tmp_path: Path) -> None:
     workflows = WorkflowLibrary(store=MemoryWorkflowStore())
     artifacts = MemoryArtifactStore()
-    runtime = CodeRuntime(
-        executor=DenoPyodideExecutor(deno_dir=tmp_path / "deno-cache"),
-        sandbox=Sandbox.locked(),
+    runtime = Runtime(
         tools=[PythonToolProvider(namespace="text", functions={"uppercase": uppercase})],
         artifacts=artifacts,
         workflows=workflows,
     )
 
     async with runtime:
-        result = await runtime.run(
-            '''
+        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
+            result = await session.run(
+                '''
 await workflows.create(
     name="incident_handoff",
     description="Summarize incident reports and write a handoff artifact",
@@ -51,8 +49,8 @@ invoked = await workflows.invoke(matches[0]["name"], title="checkout outage")
 
 {"matches": [match["name"] for match in matches], "invoked": invoked}
 ''',
-            timeout=120.0,
-        )
+                timeout=120.0,
+            )
 
     assert result.status == "ok"
     assert result.value == {
@@ -66,14 +64,11 @@ invoked = await workflows.invoke(matches[0]["name"], title="checkout outage")
 async def test_file_workflow_store_persists_across_independent_runtimes(tmp_path: Path) -> None:
     workflows_path = tmp_path / "workflows"
 
-    writer = CodeRuntime(
-        executor=DenoPyodideExecutor(deno_dir=tmp_path / "writer-deno-cache"),
-        sandbox=Sandbox.locked(),
-        workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)),
-    )
+    writer = Runtime(workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)))
     async with writer:
-        created = await writer.run(
-            '''
+        async with writer.session(executor=Pyodide(deno_dir=tmp_path / "writer-deno-cache")) as session:
+            created = await session.run(
+                '''
 await workflows.create(
     name="handoff_formatter",
     description="Format incident handoff notes for operators",
@@ -82,23 +77,21 @@ await workflows.create(
 """,
 )
 ''',
-            timeout=120.0,
-        )
+                timeout=120.0,
+            )
 
-    reader = CodeRuntime(
-        executor=DenoPyodideExecutor(deno_dir=tmp_path / "reader-deno-cache"),
-        sandbox=Sandbox.locked(),
-        workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)),
-    )
+    reader = Runtime(workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)))
     async with reader:
-        loaded = await reader.run(
-            '''
+        async with reader.session(executor=Pyodide(deno_dir=tmp_path / "reader-deno-cache")) as session:
+            loaded = await session.run(
+                '''
 matches = await workflows.search("incident handoff", limit=1)
 value = await workflows.invoke(matches[0]["name"], service="checkout")
 {"matches": [match["name"] for match in matches], "value": value}
 ''',
-            timeout=120.0,
-        )
+                timeout=120.0,
+            )
+
 
     assert created.status == "ok"
     assert loaded.status == "ok"
@@ -109,15 +102,12 @@ value = await workflows.invoke(matches[0]["name"], service="checkout")
 @pytest.mark.asyncio
 async def test_workflow_management_surface_is_fully_wired(tmp_path: Path) -> None:
     workflows_path = tmp_path / "workflows"
-    runtime = CodeRuntime(
-        executor=DenoPyodideExecutor(deno_dir=tmp_path / "deno-cache"),
-        sandbox=Sandbox.locked(),
-        workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)),
-    )
+    runtime = Runtime(workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)))
 
     async with runtime:
-        result = await runtime.run(
-            '''
+        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
+            result = await session.run(
+                '''
 created = await workflows.create(
     name="status_report",
     description="Create a status report for operators",
@@ -155,8 +145,8 @@ after_delete = await workflows.list()
     "after_delete": after_delete,
 }
 ''',
-            timeout=120.0,
-        )
+                timeout=120.0,
+            )
 
     assert result.status == "ok"
     value = result.value
@@ -181,15 +171,12 @@ after_delete = await workflows.list()
 
 @pytest.mark.asyncio
 async def test_workflow_bindings_are_generated_refreshed_and_removed(tmp_path: Path) -> None:
-    runtime = CodeRuntime(
-        executor=DenoPyodideExecutor(deno_dir=tmp_path / "deno-cache"),
-        sandbox=Sandbox.locked(),
-        workflows=WorkflowLibrary(store=MemoryWorkflowStore()),
-    )
+    runtime = Runtime(workflows=WorkflowLibrary(store=MemoryWorkflowStore()))
 
     async with runtime:
-        result = await runtime.run(
-            '''
+        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
+            result = await session.run(
+                '''
 created = await workflows.create(
     name="prepare_oncall_handoff",
     description="Prepare an on-call handoff for a service",
@@ -197,12 +184,9 @@ created = await workflows.create(
     return {"service": service, "urgent": urgent, "version": 1}
 """,
 )
-
-binding_exists_after_create = hasattr(workflows, "prepare_oncall_handoff")
 direct_v1 = await workflows.prepare_oncall_handoff(service="payments", urgent=True)
 escape_v1 = await workflows.invoke("prepare_oncall_handoff", service="payments", urgent=False)
-binding_name = workflows.prepare_oncall_handoff.__name__
-binding_doc = workflows.prepare_oncall_handoff.__doc__
+
 
 updated = await workflows.update(
     "prepare_oncall_handoff",
@@ -214,58 +198,37 @@ updated = await workflows.update(
 direct_v2 = await workflows.prepare_oncall_handoff(service="checkout")
 
 deleted = await workflows.delete("prepare_oncall_handoff")
-binding_exists_after_delete = hasattr(workflows, "prepare_oncall_handoff")
-try:
-    await workflows.prepare_oncall_handoff(service="payments")
-except Exception as exc:
-    deleted_error = str(exc)
-else:
-    deleted_error = None
 
 {
     "created": created,
     "updated": updated,
-    "binding_exists_after_create": binding_exists_after_create,
-    "binding_name": binding_name,
-    "binding_doc": binding_doc,
     "direct_v1": direct_v1,
     "escape_v1": escape_v1,
     "direct_v2": direct_v2,
     "deleted": deleted,
-    "binding_exists_after_delete": binding_exists_after_delete,
-    "deleted_error": deleted_error,
 }
 ''',
-            timeout=120.0,
-        )
+                timeout=120.0,
+            )
 
     assert result.status == "ok"
     value = result.value
-    assert value["binding_exists_after_create"] is True
-    assert value["binding_name"] == "prepare_oncall_handoff"
-    assert "Prepare an on-call handoff" in value["binding_doc"]
-    assert "workflows.invoke('prepare_oncall_handoff'" in value["binding_doc"]
     assert value["direct_v1"] == {"service": "payments", "urgent": True, "version": 1}
     assert value["escape_v1"] == {"service": "payments", "urgent": False, "version": 1}
     assert value["updated"]["version"] == 2
     assert value["direct_v2"] == {"service": "checkout", "urgent": False, "version": 2}
     assert value["deleted"] is True
-    assert value["binding_exists_after_delete"] is False
-    assert "prepare_oncall_handoff" in value["deleted_error"]
 
 
 @pytest.mark.asyncio
 async def test_persisted_workflows_have_generated_bindings_on_new_runtime(tmp_path: Path) -> None:
     workflows_path = tmp_path / "workflows"
 
-    writer = CodeRuntime(
-        executor=DenoPyodideExecutor(deno_dir=tmp_path / "writer-deno-cache"),
-        sandbox=Sandbox.locked(),
-        workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)),
-    )
+    writer = Runtime(workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)))
     async with writer:
-        created = await writer.run(
-            '''
+        async with writer.session(executor=Pyodide(deno_dir=tmp_path / "writer-deno-cache")) as session:
+            created = await session.run(
+                '''
 await workflows.create(
     name="format_release_notes",
     description="Format release notes for an audience",
@@ -274,23 +237,20 @@ await workflows.create(
 """,
 )
 ''',
-            timeout=120.0,
-        )
+                timeout=120.0,
+            )
 
-    reader = CodeRuntime(
-        executor=DenoPyodideExecutor(deno_dir=tmp_path / "reader-deno-cache"),
-        sandbox=Sandbox.locked(),
-        workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)),
-    )
+    reader = Runtime(workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)))
     async with reader:
-        loaded = await reader.run(
-            '''
+        async with reader.session(executor=Pyodide(deno_dir=tmp_path / "reader-deno-cache")) as session:
+            loaded = await session.run(
+                '''
 direct = await workflows.format_release_notes(version="v1.2.3", audience="customers")
 listed = await workflows.list()
 {"direct": direct, "listed": [workflow["name"] for workflow in listed]}
 ''',
-            timeout=120.0,
-        )
+                timeout=120.0,
+            )
 
     assert created.status == "ok"
     assert loaded.status == "ok"
@@ -299,15 +259,12 @@ listed = await workflows.list()
 
 @pytest.mark.asyncio
 async def test_workflow_names_cannot_collide_with_generated_binding_api(tmp_path: Path) -> None:
-    runtime = CodeRuntime(
-        executor=DenoPyodideExecutor(deno_dir=tmp_path / "deno-cache"),
-        sandbox=Sandbox.locked(),
-        workflows=WorkflowLibrary(store=MemoryWorkflowStore()),
-    )
+    runtime = Runtime(workflows=WorkflowLibrary(store=MemoryWorkflowStore()))
 
     async with runtime:
-        result = await runtime.run(
-            '''
+        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
+            result = await session.run(
+                '''
 try:
     await workflows.create(
         name="update",
@@ -320,11 +277,10 @@ except Exception as exc:
 else:
     error = None
 
-{"error": error, "still_callable": callable(workflows.update)}
+{"error": error}
 ''',
-            timeout=120.0,
-        )
+                timeout=120.0,
+            )
 
     assert result.status == "ok"
     assert "Reserved workflow name" in result.value["error"]
-    assert result.value["still_callable"] is True

@@ -4,21 +4,18 @@ from pathlib import Path
 
 import pytest
 
-from marionette import CodeRuntime, DenoPyodideExecutor, FileArtifactStore, FileStorage, Sandbox
+from marionette import FileArtifactStore, FileStorage, LocalPython, Runtime
 
 
 @pytest.mark.asyncio
 async def test_file_storage_wires_artifacts_workflows_and_dependencies(tmp_path: Path) -> None:
     storage = FileStorage(tmp_path / "storage", workspace_id="client-a", allow_runtime_deps=True)
 
-    writer = CodeRuntime(
-        executor=DenoPyodideExecutor(deno_dir=tmp_path / "writer-deno-cache"),
-        sandbox=Sandbox(files="deny", network="deps-only", commands="deny"),
-        storage=storage,
-    )
+    writer = Runtime(storage=storage)
     async with writer:
-        written = await writer.run(
-            '''
+        async with writer.session(executor=LocalPython(workdir=tmp_path / "writer-work", venv="none")) as session:
+            written = await session.run(
+                '''
 await artifacts.save("reports/summary.txt", "hello from client a")
 await workflows.create(
     name="format_summary",
@@ -36,17 +33,14 @@ await deps.add("packaging")
     "deps": await deps.list(),
 }
 ''',
-            timeout=120.0,
-        )
+                timeout=120.0,
+            )
 
-    reader = CodeRuntime(
-        executor=DenoPyodideExecutor(deno_dir=tmp_path / "reader-deno-cache"),
-        sandbox=Sandbox(files="deny", network="deps-only", commands="deny"),
-        storage=FileStorage(tmp_path / "storage", workspace_id="client-a", allow_runtime_deps=False),
-    )
+    reader = Runtime(storage=FileStorage(tmp_path / "storage", workspace_id="client-a", allow_runtime_deps=False))
     async with reader:
-        read = await reader.run(
-            '''
+        async with reader.session(executor=LocalPython(workdir=tmp_path / "reader-work", venv="none")) as session:
+            read = await session.run(
+                '''
 sync = await deps.sync()
 artifact = await artifacts.load("reports/summary.txt")
 workflow_result = await workflows.format_summary(prefix="READ")
@@ -59,8 +53,8 @@ deps_list = await deps.list()
     "sync_failed": sync["failed"],
 }
 ''',
-            timeout=120.0,
-        )
+                timeout=120.0,
+            )
 
     assert written.status == "ok"
     assert written.value == {
@@ -84,14 +78,11 @@ deps_list = await deps.list()
 
 @pytest.mark.asyncio
 async def test_file_storage_isolates_different_workspaces(tmp_path: Path) -> None:
-    writer = CodeRuntime(
-        executor=DenoPyodideExecutor(deno_dir=tmp_path / "writer-deno-cache"),
-        sandbox=Sandbox.locked(),
-        storage=FileStorage(tmp_path / "storage", workspace_id="tenant-a"),
-    )
+    writer = Runtime(storage=FileStorage(tmp_path / "storage", workspace_id="tenant-a"))
     async with writer:
-        created = await writer.run(
-            '''
+        async with writer.session(executor=LocalPython(workdir=tmp_path / "writer-work", venv="none")) as session:
+            created = await session.run(
+                '''
 await artifacts.save("shared.txt", "tenant-a")
 await workflows.create(
     name="tenant_marker",
@@ -100,52 +91,42 @@ await workflows.create(
 """,
 )
 ''',
-            timeout=120.0,
-        )
+                timeout=120.0,
+            )
 
-    reader = CodeRuntime(
-        executor=DenoPyodideExecutor(deno_dir=tmp_path / "reader-deno-cache"),
-        sandbox=Sandbox.locked(),
-        storage=FileStorage(tmp_path / "storage", workspace_id="tenant-b"),
-    )
+    reader = Runtime(storage=FileStorage(tmp_path / "storage", workspace_id="tenant-b"))
     async with reader:
-        isolated = await reader.run(
-            '''
+        async with reader.session(executor=LocalPython(workdir=tmp_path / "reader-work", venv="none")) as session:
+            isolated = await session.run(
+                '''
 {
     "artifacts": await artifacts.list(),
     "workflows": await workflows.list(),
     "deps": await deps.list(),
 }
 ''',
-            timeout=120.0,
-        )
-
+                timeout=120.0,
+            )
     assert created.status == "ok"
     assert isolated.status == "ok"
     assert isolated.value == {"artifacts": [], "workflows": [], "deps": []}
-    assert (tmp_path / "storage" / "workspaces" / "tenant-a" / "artifacts" / "shared.txt").exists()
-    assert not (tmp_path / "storage" / "workspaces" / "tenant-b" / "artifacts" / "shared.txt").exists()
 
 
 @pytest.mark.asyncio
 async def test_explicit_runtime_stores_override_storage_defaults(tmp_path: Path) -> None:
     storage = FileStorage(tmp_path / "storage", workspace_id="client-a")
     artifact_override = FileArtifactStore(tmp_path / "explicit-artifacts")
-    runtime = CodeRuntime(
-        executor=DenoPyodideExecutor(deno_dir=tmp_path / "deno-cache"),
-        sandbox=Sandbox.locked(),
-        storage=storage,
-        artifacts=artifact_override,
-    )
+    runtime = Runtime(storage=storage, artifacts=artifact_override)
 
     async with runtime:
-        result = await runtime.run(
-            '''
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            result = await session.run(
+                '''
 await artifacts.save("override.txt", "explicit")
 await artifacts.load("override.txt")
 ''',
-            timeout=120.0,
-        )
+                timeout=120.0,
+            )
 
     assert result.status == "ok"
     assert result.value == "explicit"

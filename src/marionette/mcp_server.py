@@ -1,160 +1,218 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from types import TracebackType
-from typing import Any, Self
+import json
+from contextlib import asynccontextmanager
+from typing import Any
+
+from mcp.server.fastmcp import Context, FastMCP
+from mcp.types import CallToolResult, TextContent
 
 from marionette.agent_tool import serialize_run_result
+from marionette.guest import decode_wire, encode_wire
+
+class BearerAuthMiddleware:
+    """Small ASGI boundary for a static deployment bearer token."""
+
+    def __init__(self, app: Any, token: str) -> None:
+        if not token:
+            raise ValueError("HTTP auth token must not be empty")
+        self.app = app
+        self.token = token
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+        headers = {key.lower(): value for key, value in scope.get("headers", [])}
+        expected = f"Bearer {self.token}".encode()
+        if headers.get(b"authorization") != expected:
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 4401})
+                return
+            body = json.dumps({"error": {"kind": "unauthorized", "message": "Bearer authentication required"}}).encode()
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [(b"content-type", b"application/json"), (b"www-authenticate", b"Bearer")],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+        await self.app(scope, receive, send)
 
 
-@dataclass(slots=True)
-class MarionetteMCPServer:
-    runtime: Any
-    _opened_runtime: bool = field(default=False, init=False)
+def create_mcp_server(
+    runtime_or_client: Any,
+    *,
+    executor: Any | None = None,
+) -> FastMCP:
+    """Create an SDK-backed MCP server over an already-open Runtime facade."""
 
-    async def __aenter__(self) -> Self:
-        self._opened_runtime = not self.runtime.is_running
-        if self._opened_runtime:
-            await self.runtime.start()
-        return self
+    @asynccontextmanager
+    async def lifespan(_server: FastMCP):
+        if not runtime_or_client.is_running:
+            raise RuntimeError("Runtime must be opened before creating an MCP transport")
+        session = runtime_or_client.session() if executor is None else runtime_or_client.session(executor=executor)
+        async with session as opened_session:
+            yield {"session": opened_session}
 
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        if self._opened_runtime:
-            self._opened_runtime = False
-            await self.runtime.close()
+    server = FastMCP(
+        "marionette",
+        instructions="Portable Python code execution and runtime service operations.",
+        lifespan=lifespan,
+    )
 
-    async def list_tools(self) -> list[dict[str, Any]]:
-        return [
-            _tool("run_code", "Execute Python code in the Marionette runtime.", {"code": "string", "timeout": "number"}),
-            _tool("list_tools", "List runtime tool namespaces.", {}),
-            _tool("search_tools", "Search runtime tools by query.", {"query": "string", "limit": "number"}),
-            _tool("list_workflows", "List persisted workflows.", {}),
-            _tool("search_workflows", "Search persisted workflows by query.", {"query": "string", "limit": "number"}),
-            _tool("create_workflow", "Create a persisted workflow.", {"name": "string", "source": "string", "description": "string"}),
-            _tool("delete_workflow", "Delete a persisted workflow.", {"name": "string"}),
-            _tool("list_artifacts", "List stored artifacts.", {}),
-            _tool("list_deps", "List configured dependencies.", {}),
-            _tool("add_dep", "Add a runtime dependency to configuration.", {"package": "string"}),
-            _tool("remove_dep", "Remove a runtime dependency from configuration.", {"package": "string"}),
-        ]
+    def current_session(context: Context) -> Any:
+        return context.request_context.lifespan_context["session"]
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        try:
-            if name == "run_code":
-                return serialize_run_result(await self.runtime.run(str(arguments["code"]), timeout=arguments.get("timeout")))
-            if name == "list_tools":
-                return _ok(_tool_groups((await self.runtime.tool_registry.manifest()).get("tools", [])))
-            if name == "search_tools":
-                return _ok(_search_tools((await self.runtime.tool_registry.manifest()).get("tools", []), str(arguments["query"]), int(arguments.get("limit") or 10)))
-            if name == "list_workflows":
-                return _ok([] if self.runtime.workflows is None else self.runtime.workflows.list())
-            if name == "search_workflows":
-                return _ok([] if self.runtime.workflows is None else self.runtime.workflows.search(str(arguments["query"]), limit=int(arguments.get("limit") or 5)))
-            if name == "create_workflow":
-                if self.runtime.workflows is None:
-                    raise RuntimeError("No workflow library configured")
-                created = self.runtime.workflows.create(
-                    name=str(arguments["name"]),
-                    source=str(arguments["source"]),
-                    description=str(arguments.get("description") or ""),
-                    tags=list(arguments.get("tags") or ()),
-                )
-                await self._refresh_workflow_bindings()
-                return _ok(created)
-            if name == "delete_workflow":
-                if self.runtime.workflows is None:
-                    raise RuntimeError("No workflow library configured")
-                deleted = self.runtime.workflows.delete(str(arguments["name"]))
-                await self._refresh_workflow_bindings()
-                return _ok(deleted)
-            if name == "list_artifacts":
-                return _ok([] if self.runtime.artifacts is None else self.runtime.artifacts.list())
-            if name == "list_deps":
-                return _ok([] if self.runtime.deps is None else self.runtime.deps.list())
-            if name == "add_dep":
-                if self.runtime.deps is None:
-                    raise RuntimeError("No dependency manager configured")
-                return _ok(self.runtime.deps.add(str(arguments["package"])))
-            if name == "remove_dep":
-                if self.runtime.deps is None:
-                    raise RuntimeError("No dependency manager configured")
-                return _ok(self.runtime.deps.remove(str(arguments["package"])))
-            raise LookupError(f"MCP tool not found: {name}")
-        except Exception as exc:
-            return _error(type(exc).__name__, str(exc))
-
-    async def _refresh_workflow_bindings(self) -> None:
-        if self.runtime.is_running:
-            await self.runtime.run("await workflows.refresh()")
-
-
-def create_mcp_server(runtime: Any) -> MarionetteMCPServer:
-    return MarionetteMCPServer(runtime)
-
-
-def _ok(value: Any) -> dict[str, Any]:
-    return {"status": "ok", "value": value, "error": None}
-
-
-def _error(kind: str, message: str) -> dict[str, Any]:
-    return {"status": "error", "value": None, "error": {"kind": kind, "message": message, "traceback": None}}
-
-
-def _tool(name: str, description: str, parameters: dict[str, str]) -> dict[str, Any]:
-    return {
-        "name": name,
-        "description": description,
-        "input_schema": {
-            "type": "object",
-            "properties": {key: {"type": value} for key, value in parameters.items()},
-            "required": [key for key, value in parameters.items() if value == "string"],
-            "additionalProperties": False,
-        },
-    }
-
-
-def _tool_groups(manifest: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    groups: dict[str, dict[str, Any]] = {}
-    for tool in manifest:
-        namespace, method = str(tool["name"]).rsplit(".", 1)
-        group = groups.setdefault(
-            namespace,
-            {"name": namespace, "description": tool.get("namespace_description") or "", "tags": [], "callables": []},
+    @server.tool(name="run_code", description="Execute Python code in the Marionette runtime.")
+    async def run_code(context: Context, code: str, timeout: float | None = None) -> CallToolResult:
+        result = await current_session(context).run(code, timeout=timeout)
+        payload = encode_wire(serialize_run_result(result))
+        return CallToolResult(
+            content=[TextContent(type="text", text=json.dumps(payload, separators=(",", ":")))],
+            structuredContent=payload,
+            isError=result.status != "ok",
         )
-        for tag in list(tool.get("tags") or []):
-            if tag not in group["tags"]:
-                group["tags"].append(tag)
-        group["callables"].append(
-            {
-                "name": method,
-                "description": tool.get("description") or "",
-                "parameters": list(tool.get("parameters") or []),
-                "required": list(tool.get("required") or []),
-                "tags": list(tool.get("tags") or []),
-            }
-        )
-    return [groups[name] for name in sorted(groups)]
+
+    @server.tool(name="list_tools", description="List runtime tool namespaces and callables.")
+    async def list_tools() -> list[dict[str, Any]]:
+        return encode_wire(await runtime_or_client.tools.list())
+
+    @server.tool(name="search_tools", description="Search runtime tools by query.")
+    async def search_tools(query: str, limit: int = 10) -> list[dict[str, Any]]:
+        return encode_wire(await runtime_or_client.tools.search(query, limit=limit))
+
+    @server.tool(name="call_tool", description="Call a runtime tool through the host policy boundary.")
+    async def call_tool(name: str, arguments: dict[str, Any] | None = None) -> Any:
+        return encode_wire(await runtime_or_client.tools.call(name, decode_wire(arguments)))
+
+    @server.tool(name="list_workflows", description="List persisted workflows.")
+    async def list_workflows() -> list[dict[str, Any]]:
+        return encode_wire(await runtime_or_client.workflows.list())
+
+    @server.tool(name="search_workflows", description="Search persisted workflows.")
+    async def search_workflows(query: str, limit: int = 5) -> list[dict[str, Any]]:
+        return encode_wire(await runtime_or_client.workflows.search(query, limit=limit))
+
+    @server.tool(name="get_workflow", description="Get one persisted workflow.")
+    async def get_workflow(name: str) -> dict[str, Any] | None:
+        return encode_wire(await runtime_or_client.workflows.get(name))
+
+    @server.tool(name="create_workflow", description="Create a persisted workflow.")
+    async def create_workflow(
+        name: str,
+        source: str,
+        description: str = "",
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return encode_wire(await runtime_or_client.workflows.create(name, source, description=description, tags=tags or ()))
+
+    @server.tool(name="update_workflow", description="Update a persisted workflow.")
+    async def update_workflow(
+        name: str,
+        source: str | None = None,
+        description: str | None = None,
+        tags: list[str] | None = None,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        return encode_wire(await runtime_or_client.workflows.update(
+            name,
+            source=source,
+            description=description,
+            tags=tags,
+            expected_version=expected_version,
+        ))
+
+    @server.tool(name="history_workflow", description="List workflow revisions.")
+    async def history_workflow(name: str) -> list[dict[str, Any]]:
+        return encode_wire(await runtime_or_client.workflows.history(name))
+
+    @server.tool(name="export_workflow", description="Export a workflow record.")
+    async def export_workflow(name: str, version: int | None = None) -> dict[str, Any]:
+        return encode_wire(await runtime_or_client.workflows.export(name, version=version))
+
+    @server.tool(name="import_workflow", description="Import a workflow record.")
+    async def import_workflow(record: dict[str, Any], overwrite: bool = False) -> dict[str, Any]:
+        return encode_wire(await runtime_or_client.workflows.import_workflow(record, overwrite=overwrite))
+
+    @server.tool(name="delete_workflow", description="Delete a persisted workflow.")
+    async def delete_workflow(name: str) -> bool:
+        return encode_wire(await runtime_or_client.workflows.delete(name))
+
+    @server.tool(name="list_artifacts", description="List stored artifacts.")
+    async def list_artifacts() -> list[dict[str, Any]]:
+        return encode_wire(await runtime_or_client.artifacts.list())
+
+    @server.tool(name="search_artifacts", description="Search stored artifacts.")
+    async def search_artifacts(
+        query: str = "",
+        prefix: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        return encode_wire(await runtime_or_client.artifacts.search(query, prefix=prefix, metadata=metadata, limit=limit))
+
+    @server.tool(name="get_artifact", description="Get artifact metadata.")
+    async def get_artifact(name: str) -> dict[str, Any] | None:
+        return encode_wire(await runtime_or_client.artifacts.get(name))
+
+    @server.tool(name="load_artifact", description="Load artifact data.")
+    async def load_artifact(name: str) -> Any:
+        return encode_wire(await runtime_or_client.artifacts.load(name))
+
+    @server.tool(name="save_artifact", description="Save artifact data.")
+    async def save_artifact(
+        name: str,
+        data: Any,
+        description: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return encode_wire(await runtime_or_client.artifacts.save(name, decode_wire(data), description=description, metadata=metadata))
+
+    @server.tool(name="register_artifact", description="Register artifact data.")
+    async def register_artifact(
+        name: str,
+        data: Any,
+        description: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return encode_wire(await runtime_or_client.artifacts.register(name, data=decode_wire(data), description=description, metadata=metadata))
+
+    @server.tool(name="export_artifact", description="Export an artifact record.")
+    async def export_artifact(name: str) -> dict[str, Any]:
+        return encode_wire(await runtime_or_client.artifacts.export(name))
+
+    @server.tool(name="import_artifact", description="Import an artifact record.")
+    async def import_artifact(record: dict[str, Any], overwrite: bool = False) -> dict[str, Any]:
+        return encode_wire(await runtime_or_client.artifacts.import_artifact(decode_wire(record), overwrite=overwrite))
+
+    @server.tool(name="delete_artifact", description="Delete an artifact.")
+    async def delete_artifact(name: str) -> None:
+        await runtime_or_client.artifacts.delete(name)
+
+    @server.tool(name="list_deps", description="List configured runtime dependencies.")
+    async def list_deps() -> list[str]:
+        return encode_wire(await runtime_or_client.deps.list())
+
+    @server.tool(name="status_deps", description="Report dependency configuration status.")
+    async def status_deps() -> dict[str, Any]:
+        return encode_wire(await runtime_or_client.deps.status())
+
+    @server.tool(name="add_dep", description="Add a dependency to runtime configuration.")
+    async def add_dep(package: str) -> str:
+        return encode_wire(await runtime_or_client.deps.add(package))
+
+    @server.tool(name="remove_dep", description="Remove a dependency from runtime configuration.")
+    async def remove_dep(package: str) -> dict[str, Any]:
+        return encode_wire(await runtime_or_client.deps.remove(package))
+
+    return server
 
 
-def _search_tools(manifest: list[dict[str, Any]], query: str, limit: int) -> list[dict[str, Any]]:
-    tokens = {part.lower() for part in query.replace("_", " ").split() if part}
-    matches: list[tuple[int, str, dict[str, Any]]] = []
-    for group in _tool_groups(manifest):
-        text = " ".join(
-            [
-                group["name"],
-                group.get("description") or "",
-                " ".join(group.get("tags") or []),
-                " ".join(callable_.get("description") or "" for callable_ in group.get("callables") or []),
-            ]
-        ).lower()
-        score = sum(1 for token in tokens if token in text)
-        if score:
-            matches.append((score, group["name"], group))
-    matches.sort(key=lambda item: (-item[0], item[1]))
-    return [group for _, _, group in matches[:limit]]
+def streamable_http_app(server: FastMCP, *, token: str | None = None) -> Any:
+    """Return the official FastMCP Streamable HTTP ASGI app, optionally protected."""
+
+    app = server.streamable_http_app()
+    return app if not token else BearerAuthMiddleware(app, token)

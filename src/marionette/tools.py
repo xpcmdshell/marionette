@@ -8,15 +8,16 @@ import json
 import keyword
 import os
 import re
-import subprocess
 from datetime import timedelta
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
-from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+
+import httpx
+
+from marionette.executors.base import _terminate_process
 
 TOOL_DEFINITION_SUFFIXES = (".yaml", ".yml", ".json")
 
@@ -186,8 +187,12 @@ class CLIToolProvider:
             stderr=asyncio.subprocess.PIPE,
             cwd=command.cwd,
             env={**os.environ, **dict(command.env)} if command.env else None,
+            start_new_session=os.name != "nt",
         )
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=command.timeout)
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=command.timeout)
+        finally:
+            await _terminate_process(process, process_group=process.pid if os.name != "nt" else None)
         if process.returncode != 0:
             raise RuntimeError(
                 f"CLI tool {request.name} failed with exit code {process.returncode}: "
@@ -232,6 +237,10 @@ class HTTPToolProvider:
         self.headers = dict(headers or {})
         self.timeout = timeout
         self.tags = tuple(tags)
+        self._client = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
+
+    async def close(self) -> None:
+        await self._client.aclose()
 
     async def specs(self) -> list[ToolSpec]:
         return [
@@ -261,16 +270,14 @@ class HTTPToolProvider:
         except KeyError as exc:
             raise LookupError(f"Tool not found: {request.name}") from exc
         arguments = {**dict(endpoint.preset), **request.arguments}
-        return ToolResult(value=await asyncio.to_thread(self._call_sync, endpoint, arguments))
+        return ToolResult(value=await self._call(endpoint, arguments))
 
-    def _call_sync(self, endpoint: HTTPEndpoint, arguments: dict[str, Any]) -> Any:
+    async def _call(self, endpoint: HTTPEndpoint, arguments: dict[str, Any]) -> Any:
         self._validate_http_arguments(endpoint, arguments)
         body = None
         method = endpoint.method.upper()
         body_params: dict[str, Any] = {}
         query_params = dict(arguments.get("query_params") or {}) if endpoint.include_query_params else {}
-        if method in {"POST", "PUT", "PATCH"} and body_params:
-            body = json.dumps(body_params).encode()
         headers = dict(self.headers)
         for key, spec in endpoint.param_config.items():
             if key not in arguments or arguments[key] is None:
@@ -291,17 +298,15 @@ class HTTPToolProvider:
             body = json.dumps(body_params).encode()
         if body is not None:
             headers.setdefault("content-type", "application/json")
-        request = Request(url, data=body, headers=headers, method=method)
+        response = await self._client.request(method, url, content=body, headers=headers)
         try:
-            with urlopen(request, timeout=self.timeout) as response:
-                data = response.read()
-                text = data.decode()
-                content_type = response.headers.get("content-type", "")
-        except HTTPError as exc:
-            error_body = exc.read().decode(errors="replace")
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
             raise RuntimeError(
-                f"HTTP tool {self.namespace}.{endpoint.name} failed with status {exc.code}: {error_body}"
+                f"HTTP tool {self.namespace}.{endpoint.name} failed with status {response.status_code}: {response.text}"
             ) from exc
+        text = response.content.decode()
+        content_type = response.headers.get("content-type", "")
         if "json" in content_type:
             return json.loads(text)
         try:
@@ -536,7 +541,7 @@ class _MCPTransportToolProvider:
             )
             await session.initialize()
             return session
-        except Exception:
+        except BaseException:
             await stack.aclose()
             self._stack = None
             raise
@@ -546,20 +551,64 @@ class ToolRegistry:
     def __init__(self, providers: Sequence[ToolProvider], middleware: Sequence[ToolMiddleware]) -> None:
         self.providers = tuple(providers)
         self.middleware = tuple(middleware)
+        self._routes: dict[str, ToolProvider] = {}
+        self._ready: asyncio.Future[dict[str, Any]] | None = None
+        self._owner: asyncio.Task[None] | None = None
+        self._stop = asyncio.Event()
+
+    async def _own_providers(self) -> None:
+        assert self._ready is not None
+        try:
+            specs = []
+            for provider in self.providers:
+                discovered = await provider.specs()
+                specs.extend(discovered)
+                for spec in discovered:
+                    if spec.name in self._routes:
+                        raise ValueError(f"Duplicate tool: {spec.name}")
+                    self._routes[spec.name] = provider
+            _validate_tool_binding_names(specs)
+            self._ready.set_result({"tools": [asdict(spec) for spec in specs]})
+            await self._stop.wait()
+        except asyncio.CancelledError:
+            if not self._ready.done():
+                self._ready.cancel()
+        except Exception as exc:
+            if not self._ready.done():
+                self._ready.set_exception(exc)
+            else:
+                raise
+        finally:
+            errors = []
+            for provider in reversed(self.providers):
+                close = getattr(provider, "close", None)
+                if close is not None:
+                    try:
+                        result = close()
+                        if inspect.isawaitable(result):
+                            await result
+                    except Exception as exc:
+                        errors.append(exc)
+            if errors:
+                raise ExceptionGroup("Failed to close tool providers", errors)
 
     async def manifest(self) -> dict[str, Any]:
-        specs = []
-        for provider in self.providers:
-            specs.extend(await provider.specs())
-        _validate_tool_binding_names(specs)
-        return {"tools": [asdict(spec) for spec in specs]}
+        if self._stop.is_set():
+            raise RuntimeError("Tool registry is closed")
+        if self._owner is None:
+            self._ready = asyncio.get_running_loop().create_future()
+            # MCP transport scopes must be opened and closed by the same task.
+            self._owner = asyncio.create_task(self._own_providers())
+        assert self._ready is not None
+        return await asyncio.shield(self._ready)
 
     async def call(self, request: ToolRequest, context: ToolContext) -> Any:
+        await self.manifest()
         async def provider_call(inner_request: ToolRequest, inner_context: ToolContext) -> ToolResult:
-            for provider in self.providers:
-                if inner_request.name.startswith(f"{provider.namespace}."):
-                    return await provider.call(inner_request, inner_context)
-            raise LookupError(f"Tool not found: {inner_request.name}")
+            provider = self._routes.get(inner_request.name)
+            if provider is None:
+                raise LookupError(f"Tool not found: {inner_request.name}")
+            return await provider.call(inner_request, inner_context)
 
         call_next = provider_call
         for middleware in reversed(self.middleware):
@@ -579,13 +628,11 @@ class ToolRegistry:
         return (await call_next(request, context)).value
 
     async def close(self) -> None:
-        for provider in self.providers:
-            close = getattr(provider, "close", None)
-            if close is None:
-                continue
-            result = close()
-            if inspect.isawaitable(result):
-                await result
+        self._stop.set()
+        if self._owner is not None:
+            if self._ready is not None and not self._ready.done():
+                self._owner.cancel()
+            await asyncio.shield(self._owner)
 
 
 def load_tool_providers(path: str | Path) -> list[ToolProvider]:

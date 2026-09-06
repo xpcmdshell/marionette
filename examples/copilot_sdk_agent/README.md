@@ -1,77 +1,121 @@
 # Copilot SDK agent + Marionette
 
-This example is a full end-to-end DX exercise: a GitHub Copilot SDK agent receives one
-custom tool, `marionette_python`, and must solve a small incident-analysis problem by
-writing code inside Marionette.
+This example gives a GitHub Copilot SDK agent one custom tool, `marionette_python`.
+Copilot must solve a small incident-analysis task by writing Python inside an explicit
+Marionette `Session`. The session owns one interpreter for the entire Copilot turn;
+the adapter returned by `session.as_tool()` borrows that already-open session and
+never owns its lifetime.
 
-The Marionette runtime behind the tool includes:
+The task exercises real capabilities:
 
-- a persistent local Python subprocess, or an authenticated remote satellite;
-- FileStorage- or Redis-backed artifacts, workflows, deps, and vector cache;
-- host-mediated Python, CLI, and HTTP tool providers;
-- audit middleware for host tool calls;
-- configured dependency state;
+- host-mediated Python, CLI, and HTTP providers;
 - artifact persistence;
-- generated workflow bindings;
-- streaming/result events surfaced back through the Copilot tool result;
-- explicit lifecycle cleanup.
+- workflow creation and generated workflow invocation;
+- dependency inspection;
+- scoped streaming and serialized `RunResult` events; and
+- explicit runtime, session, worker, and provider cleanup.
 
-## Run the deterministic smoke path
+## Deterministic local smoke path
 
-The smoke path does not call Copilot. It executes the same Marionette tool that the
-Copilot SDK agent receives, so you can validate the runtime wiring quickly.
+The smoke path does not call Copilot. It consumes the same session stream that the
+Copilot tool uses:
 
 ```bash
-uv run --extra testing python examples/copilot_sdk_agent/agent.py --smoke --satellite
-uv run --extra testing python examples/copilot_sdk_agent/agent.py --smoke --satellite --redis-url redis://localhost:6379/0 --workspace-id copilot-container-demo
+uv run --extra copilot python examples/copilot_sdk_agent/agent.py --smoke
+```
+
+State is file-backed under `.marionette-copilot-example` by default. Use Redis for
+shared state when Redis is available:
+
+```bash
+uv run --extra copilot --extra redis \
+  python examples/copilot_sdk_agent/agent.py \
+  --smoke \
+  --redis-url redis://localhost:6379/0 \
+  --redis-prefix marionette \
+  --workspace-id copilot-container-demo
 ```
 
 ## Run with GitHub Copilot SDK
 
-Prerequisites:
-
-1. Install and authenticate GitHub Copilot CLI.
-2. Install this project with the Copilot extra.
+Install and authenticate the GitHub Copilot CLI, then install the Copilot extra:
 
 ```bash
-uv run --extra copilot python examples/copilot_sdk_agent/agent.py --satellite
-uv run --extra copilot --extra redis python examples/copilot_sdk_agent/agent.py --satellite --redis-url redis://localhost:6379/0 --workspace-id copilot-container-demo
+uv run --extra copilot python examples/copilot_sdk_agent/agent.py
 ```
 
-The agent is asked to solve the incident-analysis task using only the
-`marionette_python` tool. The task intentionally requires tool calls, artifact writes,
-workflow creation/invocation, dependency inspection, and result reporting.
+The agent is instructed to use only `marionette_python`; it must fetch incidents and
+a runbook, call the CLI slugifier, save artifacts, create and invoke a workflow, and
+report the resulting evidence.
 
-## Container satellite + Redis persistence
+## Remote worker versus hosted Runtime
 
-This is the production-shaped setup: Copilot talks to an app process that exposes the
-`marionette_python` tool, Marionette executes through an already-running authenticated
-satellite container, and Redis stores workflows, artifacts, dependencies, and vectors
-across satellite restarts. The satellite container runs this example in
-`--serve-satellite` mode so the incident, CLI, and HTTP providers are registered in the
-remote runtime.
+The example keeps these choices separate:
+
+- `--worker-url` constructs a local `Runtime` with local tools, storage, and policy,
+  then gives each Runtime session a `RemotePython` executor. Only the interpreter
+  runs through the authenticated worker channel; host capabilities remain owned by
+the initiating process.
+- `--remote-url` uses `RuntimeClient.connect` and opens a session on a hosted Runtime.
+  The hosted process owns tools, storage, policy, and worker creation. No local
+  providers or storage are silently mixed into this mode.
+
+Start the example's authenticated server in one terminal:
 
 ```bash
-docker run --rm --name marionette-redis -p 6379:6379 redis:7
-
-export MARIONETTE_AUTH_TOKEN="$(python - <<'PY'
-import secrets
-print(secrets.token_urlsafe(32))
-PY
-)"
-export MARIONETTE_REDIS_URL="redis://host.docker.internal:6379/0"
-
-docker run --rm -p 8765:8080 \
-  -e MARIONETTE_AUTH_TOKEN \
-  -e MARIONETTE_REDIS_URL \
-  -e MARIONETTE_REDIS_PREFIX=marionette \
-  -e MARIONETTE_WORKSPACE_ID=copilot-container-demo \
-  your-marionette-copilot-example-image:latest \
-  python examples/copilot_sdk_agent/agent.py --serve-satellite --host 0.0.0.0 --port 8080
-
+export MARIONETTE_AUTH_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 uv run --extra copilot python examples/copilot_sdk_agent/agent.py \
-  --satellite-url http://127.0.0.1:8765 \
+  --serve-satellite \
+  --host 127.0.0.1 \
+  --port 8765 \
   --auth-token "$MARIONETTE_AUTH_TOKEN"
 ```
 
-For a deterministic no-Copilot check of the same Marionette wiring, use `--smoke`.
+Connect as a whole hosted Runtime from another terminal:
+
+```bash
+uv run --extra copilot python examples/copilot_sdk_agent/agent.py \
+  --remote-url http://127.0.0.1:8765 \
+  --auth-token "$MARIONETTE_AUTH_TOKEN" \
+  --smoke
+```
+
+To exercise only the remote worker boundary while retaining local host ownership,
+keep the server running and use its worker channel:
+
+```bash
+uv run --extra copilot python examples/copilot_sdk_agent/agent.py \
+  --worker-url http://127.0.0.1:8765 \
+  --auth-token "$MARIONETTE_AUTH_TOKEN" \
+  --smoke
+```
+
+The worker endpoint is authenticated. Session cancellation, timeout, and process
+cleanup happen when the explicit session context exits; a timed-out session is not
+silently reset and reused.
+
+## Container satellite + Redis persistence
+
+The hosted deployment example provides a generic Redis-backed container shape. For
+this Copilot-specific server, pass Redis settings to `--serve-satellite`:
+
+```bash
+export MARIONETTE_AUTH_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+export MARIONETTE_REDIS_URL="redis://host.docker.internal:6379/0"
+
+uv run --extra copilot --extra redis \
+  python examples/copilot_sdk_agent/agent.py \
+  --serve-satellite \
+  --host 0.0.0.0 \
+  --port 8080 \
+  --auth-token "$MARIONETTE_AUTH_TOKEN" \
+  --redis-url "$MARIONETTE_REDIS_URL" \
+  --redis-prefix marionette \
+  --workspace-id copilot-container-demo
+```
+
+For Docker Compose and a ready Redis service, see
+`examples/hosted_deployment/`. `/health` is the public health probe; Runtime and
+worker operations require the bearer token. No vendor-specific executor is implied:
+container or gVisor isolation is a deployment decision around the server, not an
+adapter supplied by this example.

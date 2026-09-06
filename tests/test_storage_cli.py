@@ -7,9 +7,8 @@ import threading
 from pathlib import Path
 
 import fakeredis
-import pytest
 
-from marionette import CodeRuntime, FileStorage, RedisStorage
+from marionette import FileStorage, LocalPython, RedisStorage, Runtime
 from marionette.cli.store import _canonical_redis_url
 
 
@@ -110,20 +109,21 @@ def test_store_cli_bootstrap_list_diff_pull_and_runtime_reuse(tmp_path: Path) ->
         "workflows": ["summarize"],
     }
 
-    runtime = CodeRuntime.from_base(pulled, venv="none")
+    runtime = Runtime.from_base(pulled)
     result = None
 
     async def run_pulled() -> None:
         nonlocal result
         async with runtime:
-            result = await runtime.run(
-                '''
+            async with runtime.session(executor=LocalPython(workdir=pulled / "work", venv="none")) as session:
+                result = await session.run(
+                    '''
 upper = await tools.text.upper(text="review")
 summary = await workflows.summarize(prefix=upper)
 {"upper": upper, "summary": summary, "deps": await deps.list()}
 ''',
-                timeout=10.0,
-            )
+                    timeout=10.0,
+                )
 
     import asyncio
 
@@ -185,20 +185,21 @@ def test_store_cli_bootstraps_file_workspace_to_redis_and_pulls_reusable_copy(tm
     assert json.loads(pulled_result.stdout) == expected_list
     assert (copied / "tools" / "text.yaml").exists()
 
-    runtime = CodeRuntime.from_base(pulled, venv="none")
+    runtime = Runtime.from_base(pulled)
     result = None
 
     async def run_pulled() -> None:
         nonlocal result
         async with runtime:
-            result = await runtime.run(
-                '''
+            async with runtime.session(executor=LocalPython(workdir=pulled / "work", venv="none")) as session:
+                result = await session.run(
+                    '''
 upper = await tools.text.upper(text="redis")
 summary = await workflows.summarize(prefix=upper)
 {"upper": upper, "summary": summary, "artifact": await artifacts.load("reports/source.json"), "deps": await deps.list()}
 ''',
-                timeout=10.0,
-            )
+                    timeout=10.0,
+                )
 
     import asyncio
 

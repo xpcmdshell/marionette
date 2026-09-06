@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import subprocess
@@ -11,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from marionette import CodeRuntime, FileStorage, RedisStorage
+from marionette import FileStorage, LocalPython, RedisStorage, Runtime, RuntimeClient
 from marionette.workflows import Workflow
 
 from .conftest import RedisContainer, free_port, run_module, terminate_process, wait_for_json_url
@@ -24,25 +23,23 @@ pytestmark = [pytest.mark.e2e, pytest.mark.redis, pytest.mark.docker]
 async def test_real_redis_storage_shares_state_and_enforces_workflow_versions(
     tmp_path: Path, redis_container: RedisContainer
 ) -> None:
-    first = CodeRuntime.from_base(
+    first = Runtime.from_base(
         tmp_path / "first",
-        venv="none",
         storage=RedisStorage(url=redis_container.url, prefix="e2e-storage", workspace_id="shared", allow_runtime_deps=True),
     )
-    second = CodeRuntime.from_base(
+    second = Runtime.from_base(
         tmp_path / "second",
-        venv="none",
         storage=RedisStorage(url=redis_container.url, prefix="e2e-storage", workspace_id="shared", allow_runtime_deps=True),
     )
-    isolated = CodeRuntime.from_base(
+    isolated = Runtime.from_base(
         tmp_path / "isolated",
-        venv="none",
         storage=RedisStorage(url=redis_container.url, prefix="e2e-storage", workspace_id="isolated", allow_runtime_deps=True),
     )
 
     async with first:
-        seeded = await first.run(
-            '''
+        async with first.session(executor=LocalPython(workdir=tmp_path / "first-work", venv="none")) as session:
+            seeded = await session.run(
+                '''
 await artifacts.save("reports/service.json", {"state": "healthy"}, description="real Redis report")
 await workflows.create(
     name="summarize_service",
@@ -54,31 +51,32 @@ await workflows.create(
 await deps.add("packaging")
 "seeded"
 ''',
-            timeout=20.0,
-        )
+                timeout=20.0,
+            )
     async with second:
-        shared = await second.run(
-            '''
+        async with second.session(executor=LocalPython(workdir=tmp_path / "second-work", venv="none")) as session:
+            shared = await session.run(
+                '''
 {
     "artifact": await artifacts.load("reports/service.json"),
     "workflow": await workflows.summarize_service(prefix="redis"),
     "deps": await deps.list(),
 }
 ''',
-            timeout=20.0,
-        )
+                timeout=20.0,
+            )
     async with isolated:
-        isolated_result = await isolated.run(
-            '''
+        async with isolated.session(executor=LocalPython(workdir=tmp_path / "isolated-work", venv="none")) as session:
+            isolated_result = await session.run(
+                '''
 {
     "artifact_exists": await artifacts.exists("reports/service.json"),
     "workflows": [workflow["name"] for workflow in await workflows.list()],
     "deps": await deps.list(),
 }
 ''',
-            timeout=20.0,
-        )
-
+                timeout=20.0,
+            )
     store = RedisStorage(url=redis_container.url, prefix="e2e-storage", workspace_id="versions").workflow_store()
     store.save(Workflow.from_source(name="versioned", source='async def run():\n    return "v1"\n', version=1))
     store.save_with_expected_version(
@@ -147,26 +145,26 @@ async def test_operator_promotes_file_workspace_to_real_redis_and_satellite_reus
     assert json.loads(pulled_result.stdout) == json.loads(bootstrapped.stdout)
 
     with _satellite_with_real_redis(tmp_path / "satellite-one", redis_container.url) as first_url:
-        first = CodeRuntime.remote(first_url, auth_token="operator-secret")
-        async with first:
-            first_result = await first.run(
-                '''
+        async with RuntimeClient.connect(first_url, token="operator-secret") as client:
+            async with client.session(timeout=20.0) as session:
+                first_result = await session.run(
+                    '''
 {
     "artifact": await artifacts.load("reports/source.json"),
     "workflow": await workflows.summarize(prefix="remote"),
 }
-''',
-                timeout=20.0,
-            )
+'''
+                )
 
     with _satellite_with_real_redis(tmp_path / "satellite-two", redis_container.url) as second_url:
-        second = CodeRuntime.remote(second_url, auth_token="operator-secret")
-        async with second:
-            second_result = await second.run('await workflows.summarize(prefix="restarted")', timeout=20.0)
+        async with RuntimeClient.connect(second_url, token="operator-secret") as client:
+            async with client.session(timeout=20.0) as session:
+                second_result = await session.run('await workflows.summarize(prefix="restarted")')
 
-    pulled_runtime = CodeRuntime.from_base(pulled, venv="none")
+    pulled_runtime = Runtime.from_base(pulled)
     async with pulled_runtime:
-        pulled_result_runtime = await pulled_runtime.run('await workflows.summarize(prefix="pulled")', timeout=20.0)
+        async with pulled_runtime.session(executor=LocalPython(workdir=pulled / "work", venv="none")) as session:
+            pulled_result_runtime = await session.run('await workflows.summarize(prefix="pulled")')
 
     assert first_result.status == "ok"
     assert first_result.value == {"artifact": {"source": "local"}, "workflow": "remote:local"}

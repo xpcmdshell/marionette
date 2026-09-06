@@ -5,32 +5,27 @@ from pathlib import Path
 import fakeredis
 import pytest
 
-from marionette import CodeRuntime, LocalSubprocessExecutor, RedisStorage, Sandbox
+from marionette import LocalPython, RedisStorage, Runtime
 
 
 @pytest.mark.asyncio
 async def test_redis_storage_shares_artifacts_workflows_and_deps_by_workspace(tmp_path: Path) -> None:
     redis = fakeredis.FakeRedis()
 
-    first = CodeRuntime(
-        executor=LocalSubprocessExecutor(workdir=tmp_path / "first", venv="none"),
-        sandbox=Sandbox.locked(),
+    first = Runtime(
         storage=RedisStorage(client=redis, prefix="tests", workspace_id="shared", allow_runtime_deps=True),
     )
-    second = CodeRuntime(
-        executor=LocalSubprocessExecutor(workdir=tmp_path / "second", venv="none"),
-        sandbox=Sandbox.locked(),
+    second = Runtime(
         storage=RedisStorage(client=redis, prefix="tests", workspace_id="shared", allow_runtime_deps=True),
     )
-    isolated = CodeRuntime(
-        executor=LocalSubprocessExecutor(workdir=tmp_path / "isolated", venv="none"),
-        sandbox=Sandbox.locked(),
+    isolated = Runtime(
         storage=RedisStorage(client=redis, prefix="tests", workspace_id="isolated", allow_runtime_deps=True),
     )
 
     async with first:
-        created = await first.run(
-            '''
+        async with first.session(executor=LocalPython(workdir=tmp_path / "first", venv="none")) as session:
+            created = await session.run(
+                '''
 await artifacts.save("report.json", {"status": "ok"}, description="shared report")
 await workflows.create(
     name="summarize",
@@ -42,29 +37,31 @@ await workflows.create(
 await deps.add("packaging")
 "seeded"
 ''',
-            timeout=10.0,
-        )
+                timeout=10.0,
+            )
     async with second:
-        shared = await second.run(
-            '''
+        async with second.session(executor=LocalPython(workdir=tmp_path / "second", venv="none")) as session:
+            shared = await session.run(
+                '''
 artifact = await artifacts.load("report.json")
 workflow = await workflows.summarize(prefix="redis")
 configured_deps = await deps.list()
 {"artifact": artifact, "workflow": workflow, "deps": configured_deps}
 ''',
-            timeout=10.0,
-        )
+                timeout=10.0,
+            )
     async with isolated:
-        isolated_result = await isolated.run(
-            '''
+        async with isolated.session(executor=LocalPython(workdir=tmp_path / "isolated", venv="none")) as session:
+            isolated_result = await session.run(
+                '''
 {
     "artifact_exists": await artifacts.exists("report.json"),
     "workflows": [workflow["name"] for workflow in await workflows.list()],
     "deps": await deps.list(),
 }
 ''',
-            timeout=10.0,
-        )
+                timeout=10.0,
+            )
 
     assert created.status == "ok"
     assert shared.status == "ok"

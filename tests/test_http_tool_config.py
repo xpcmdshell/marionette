@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from marionette import CodeRuntime, LocalSubprocessExecutor, load_tool_providers
+from marionette import LocalPython, Runtime, load_tool_providers
 
 
 @pytest.mark.asyncio
@@ -61,21 +61,19 @@ endpoints:
 """.strip()
         )
 
-        runtime = CodeRuntime(
-            executor=LocalSubprocessExecutor(workdir=tmp_path / "work", venv="none"),
-            tools=load_tool_providers(tools_path),
-        )
+        runtime = Runtime(tools=load_tool_providers(tools_path))
 
         async with runtime:
-            result = await runtime.run(
-                """
+            async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+                result = await session.run(
+                    """
 callables = await tools.github.list()
 issues = await tools.github.list_issues(owner="xpcmdshell", repo="marionette", trace="abc-123")
 created = await tools.github.create_issue(owner="xpcmdshell", repo="marionette", title="Bug")
 {"callables": callables, "issues": issues, "created": created}
 """,
-                timeout=20.0,
-            )
+                    timeout=20.0,
+                )
 
         assert result.status == "ok"
         assert result.value["callables"] == [
@@ -135,13 +133,11 @@ endpoints:
     params: {{}}
 """.strip()
         )
-        runtime = CodeRuntime(
-            executor=LocalSubprocessExecutor(workdir=tmp_path / "work", venv="none"),
-            tools=load_tool_providers(tools_path),
-        )
+        runtime = Runtime(tools=load_tool_providers(tools_path))
 
         async with runtime:
-            result = await runtime.run("await tools.api.teapot()", timeout=20.0)
+            async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+                result = await session.run("await tools.api.teapot()", timeout=20.0)
 
         assert result.status == "error"
         assert "HTTP tool api.teapot failed with status 418" in result.error.message

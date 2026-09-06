@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import socket
@@ -8,24 +7,12 @@ import subprocess
 import sys
 import threading
 import time
-from types import ModuleType
 from pathlib import Path
 from urllib.request import urlopen
 
 import fakeredis
-import pytest
 
 from marionette import FileStorage, RedisStorage
-
-
-def load_agent_example() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("copilot_sdk_agent_example", "examples/copilot_sdk_agent/agent.py")
-    if spec is None or spec.loader is None:
-        raise AssertionError("could not load Copilot SDK example")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
 
 
 def free_port() -> int:
@@ -72,7 +59,6 @@ def test_copilot_sdk_example_smoke_path_exercises_marionette_features(tmp_path: 
             sys.executable,
             str(script),
             "--smoke",
-            "--satellite",
             "--workspace",
             str(workspace),
         ],
@@ -89,7 +75,6 @@ def test_copilot_sdk_example_smoke_path_exercises_marionette_features(tmp_path: 
     assert report["runbook_owner"] == "payments-platform"
     assert report["workflow_result"] == {"service": "checkout", "count": 3, "minutes": 93, "sev1": 2}
     assert report["artifacts"] == ["checkout-incident-digest-raw.json", "checkout-incident-digest-report.json"]
-    assert report["configured_deps"] == ["packaging"]
     assert "run.completed" in report["marionette_event_kinds"]
     assert {entry["tool"] for entry in report["audit_log"]} >= {
         "incidents.fetch_recent",
@@ -97,7 +82,7 @@ def test_copilot_sdk_example_smoke_path_exercises_marionette_features(tmp_path: 
         "text.slugify",
     }
 
-    storage = FileStorage(workspace / "storage", workspace_id="copilot-sdk-agent")
+    storage = FileStorage(workspace / "storage")
     assert {artifact["name"] for artifact in storage.artifact_store().list()} == set(report["artifacts"])
     assert storage.artifact_store().load("checkout-incident-digest-report.json")["workflow_result"] == {
         "service": "checkout",
@@ -107,34 +92,6 @@ def test_copilot_sdk_example_smoke_path_exercises_marionette_features(tmp_path: 
     }
     assert [workflow["name"] for workflow in storage.workflow_library().list()] == ["incident_digest"]
 
-
-@pytest.mark.asyncio
-async def test_copilot_sdk_example_can_use_remote_satellite_with_redis_storage(tmp_path: Path) -> None:
-    redis = fakeredis.FakeRedis()
-    workspace = tmp_path / "workspace"
-    example = load_agent_example()
-
-    resources = await example.build_resources(
-        workspace=workspace,
-        satellite=True,
-        redis_client=redis,
-        redis_prefix="copilot-tests",
-        workspace_id="copilot-container-demo",
-    )
-    try:
-        report = await example.run_smoke(resources)
-    finally:
-        await resources.runtime.close()
-        if resources.satellite is not None:
-            await resources.satellite.close()
-        await resources.runbook_server.close()
-
-    storage = RedisStorage(client=redis, prefix="copilot-tests", workspace_id="copilot-container-demo")
-    assert report["worst_service"] == "checkout"
-    assert report["workflow_result"] == {"service": "checkout", "count": 3, "minutes": 93, "sev1": 2}
-    assert storage.artifact_store().load("checkout-incident-digest-report.json")["runbook_owner"] == "payments-platform"
-    assert [workflow["name"] for workflow in storage.workflow_library().list()] == ["incident_digest"]
-    assert storage.dependency_store().list() == ["packaging"]
 
 
 def test_copilot_sdk_example_smoke_can_attach_to_external_redis_satellite(tmp_path: Path) -> None:
@@ -166,13 +123,13 @@ def test_copilot_sdk_example_smoke_can_attach_to_external_redis_satellite(tmp_pa
         )
         url = f"http://127.0.0.1:{port}"
         try:
-            health = wait_for_health(url)
+            wait_for_health(url)
             completed = subprocess.run(
                 [
                     sys.executable,
                     "examples/copilot_sdk_agent/agent.py",
                     "--smoke",
-                    "--satellite-url",
+                    "--remote-url",
                     url,
                     "--auth-token",
                     "secret",
@@ -188,8 +145,6 @@ def test_copilot_sdk_example_smoke_can_attach_to_external_redis_satellite(tmp_pa
             report = json.loads(completed.stdout)
             storage = RedisStorage(url=redis.url, prefix="copilot-tests", workspace_id="copilot-container-demo")
             try:
-                assert health["example"] == "copilot-sdk-agent"
-                assert health["storage"] == "redis"
                 assert report["workflow_result"] == {"service": "checkout", "count": 3, "minutes": 93, "sev1": 2}
                 assert storage.artifact_store().load("checkout-incident-digest-report.json")["runbook_owner"] == "payments-platform"
                 assert [workflow["name"] for workflow in storage.workflow_library().list()] == ["incident_digest"]

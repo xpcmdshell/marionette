@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import os
 import subprocess
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from marionette import CodeRuntime
+from marionette import RuntimeClient
 
 from .conftest import free_port, wait_for_json_url
 
@@ -28,10 +27,10 @@ async def test_hosted_satellite_container_uses_real_redis_and_survives_satellite
         _wait_for_container_redis(docker_cmd, redis_name)
         first = _SatelliteContainer(docker_cmd, image=image, network=network, port=free_port())
         with first:
-            runtime = CodeRuntime.remote(first.url, auth_token="container-secret")
-            async with runtime:
-                written = await runtime.run(
-                    '''
+            async with RuntimeClient.connect(first.url, token="container-secret") as client:
+                async with client.session(timeout=30.0) as session:
+                    written = await session.run(
+                        '''
 await artifacts.save("container/state.json", {"value": "persisted"})
 await workflows.create(
     name="container_status",
@@ -41,14 +40,13 @@ await workflows.create(
 """,
 )
 await workflows.container_status(prefix="first")
-''',
-                    timeout=30.0,
-                )
+'''
+                    )
         second = _SatelliteContainer(docker_cmd, image=image, network=network, port=free_port())
         with second:
-            runtime = CodeRuntime.remote(second.url, auth_token="container-secret")
-            async with runtime:
-                restored = await runtime.run('await workflows.container_status(prefix="second")', timeout=30.0)
+            async with RuntimeClient.connect(second.url, token="container-secret") as client:
+                async with client.session(timeout=30.0) as session:
+                    restored = await session.run('await workflows.container_status(prefix="second")')
 
         assert written.status == "ok"
         assert written.value == "first:persisted"
@@ -57,7 +55,7 @@ await workflows.container_status(prefix="first")
     finally:
         _docker(docker_cmd, "rm", "-f", redis_id, check=False)
         _docker(docker_cmd, "network", "rm", network, check=False)
-        _docker(docker_cmd, "image", "rm", "-f", image, check=False)
+        _docker(docker_cmd, "image", "rm", image, check=False)
 
 
 class _SatelliteContainer:
@@ -73,7 +71,6 @@ class _SatelliteContainer:
         self.container_id = _docker_stdout(
             self.docker,
             "run",
-            "--rm",
             "-d",
             "--network",
             self.network,
@@ -89,7 +86,14 @@ class _SatelliteContainer:
             "MARIONETTE_WORKSPACE_ID=hosted",
             self.image,
         )
-        wait_for_json_url(f"{self.url}/health", timeout=90.0)
+        try:
+            wait_for_json_url(f"{self.url}/health", timeout=90.0)
+        except BaseException as exc:
+            logs = _docker(self.docker, "logs", self.container_id, check=False)
+            _docker(self.docker, "rm", "-f", self.container_id, check=False)
+            self.container_id = None
+            output = "\n".join(part for part in (logs.stdout, logs.stderr) if part).strip()
+            raise AssertionError(f"Satellite container failed readiness: {exc}\nContainer logs:\n{output}") from exc
         return self
 
     def __exit__(self, *_exc: object) -> None:

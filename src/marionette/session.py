@@ -1,0 +1,309 @@
+from __future__ import annotations
+
+import asyncio
+import math
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any, Self, TYPE_CHECKING
+from uuid import uuid4
+
+from marionette.boundary import BoundaryContext, BoundaryRequest, BoundaryResult, call_boundary
+from marionette.results import ErrorInfo, RunEvent, RunResult, collect_events
+
+if TYPE_CHECKING:
+    from marionette.agent_tool import CodeExecutionTool
+    from marionette.executors.base import Executor, WorkerConnection
+    from marionette.runtime import Runtime
+
+
+class SessionBusyError(RuntimeError):
+    pass
+
+
+class SessionClosedError(RuntimeError):
+    pass
+
+
+def _timeout(value: float | None) -> float | None:
+    if value is not None and (not math.isfinite(value) or value <= 0):
+        raise ValueError("timeout must be a finite positive number or None")
+    return value
+
+
+class Session:
+    """One interpreter. Forced termination retires it rather than hiding lost Python state."""
+
+    def __init__(self, runtime: Runtime, *, executor: Executor, timeout: float | None = None, sync_deps: bool = False) -> None:
+        self.runtime = runtime
+        self.executor = executor
+        self.id = str(uuid4())
+        self.timeout = _timeout(timeout)
+        self._sync_deps = sync_deps
+        self._state = "new"
+        self._connection: WorkerConnection | None = None
+        self._reader: asyncio.Task[None] | None = None
+        self._active: asyncio.Task[None] | None = None
+        self._dispose_task: asyncio.Task[None] | None = None
+        self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._host_tasks: set[asyncio.Task[None]] = set()
+        self._events: asyncio.Queue[RunEvent | None] | None = None
+        self._execution_id: str | None = None
+        self._stdout: list[str] = []
+        self._stderr: list[str] = []
+
+    @property
+    def is_running(self) -> bool:
+        return self._state == "open"
+
+    async def __aenter__(self) -> Self:
+        async with self.runtime._lock:
+            self.runtime._require_open()
+            if self._state != "new":
+                raise RuntimeError("A session may only be entered once")
+            self._state = "starting"
+            try:
+                async with asyncio.timeout(_timeout(self.executor.startup_timeout)):
+                    self._connection = await self.executor.open()
+                    self._reader = asyncio.create_task(self._read_messages())
+                    reply = await self._request({"type": "init", "manifest": {"tools": self.runtime._tool_manifest, "workflows": self.runtime._workflows.list()}})
+                    if reply.get("type") != "ready":
+                        raise RuntimeError(f"Worker initialization failed: {reply!r}")
+                self._state = "open"
+                self.runtime._sessions.add(self)
+            except BaseException:
+                await self._retire()
+                raise
+        if self._sync_deps:
+            try:
+                result = await self.run("await deps.sync()")
+                if result.status != "ok" or (isinstance(result.value, dict) and result.value.get("failed")):
+                    raise RuntimeError(f"Dependency sync failed: {result.error or result.value}")
+            except BaseException:
+                await self.close()
+                raise
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+
+    async def run(self, code: str, *, timeout: float | None = None) -> RunResult:
+        async with self.stream(code, timeout=timeout) as events:
+            return collect_events([event async for event in events])
+
+    @asynccontextmanager
+    async def stream(self, code: str, *, timeout: float | None = None) -> AsyncIterator[AsyncIterator[RunEvent]]:
+        if not self.is_running:
+            raise SessionClosedError("Session is not running; open a new session")
+        if self._active is not None:
+            raise SessionBusyError("Session already has an active execution")
+        deadline = _timeout(self.timeout if timeout is None else timeout)
+        queue: asyncio.Queue[RunEvent | None] = asyncio.Queue()
+        self._events = queue
+        self._stdout = []
+        self._stderr = []
+        self._execution_id = str(uuid4())
+        task = asyncio.create_task(self._execute(str(code), deadline, queue))
+        self._active = task
+
+        def completed(finished: asyncio.Task[None]) -> None:
+            if finished.cancelled():
+                queue.put_nowait(RunResult(status="interrupted", error=ErrorInfo("interrupted", "Execution cancelled; session retired")).completed_event())
+            queue.put_nowait(None)
+
+        task.add_done_callback(completed)
+
+        async def iterate() -> AsyncIterator[RunEvent]:
+            while (event := await queue.get()) is not None:
+                yield event
+            if not task.cancelled():
+                await task
+
+        events = iterate()
+        try:
+            yield events
+        finally:
+            await events.aclose()
+            try:
+                if not task.done():
+                    await self.cancel()
+                elif not task.cancelled():
+                    await task
+            finally:
+                self._active = None
+                self._events = None
+                self._execution_id = None
+
+    async def cancel(self) -> None:
+        task = self._active
+        if task is None or task.done():
+            return
+        task.cancel()
+        await self._retire()
+        await asyncio.gather(task, return_exceptions=True)
+
+    async def close(self) -> None:
+        task = self._active
+        if task is not None and not task.done():
+            task.cancel()
+        await self._retire()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _retire(self) -> None:
+        if self._dispose_task is None:
+            self._dispose_task = asyncio.create_task(self._dispose())
+        try:
+            await asyncio.shield(self._dispose_task)
+        except asyncio.CancelledError:
+            await self._dispose_task
+            raise
+
+    async def _dispose(self) -> None:
+        self._state = "closed"
+        connection, self._connection = self._connection, None
+        if self._reader is not None:
+            self._reader.cancel()
+        tasks = tuple(self._host_tasks)
+        for task in tasks:
+            task.cancel()
+        try:
+            if connection is not None:
+                await connection.close()
+        finally:
+            await asyncio.gather(*tasks, *((self._reader,) if self._reader is not None else ()), return_exceptions=True)
+            for future in self._pending.values():
+                if not future.done():
+                    future.cancel()
+            self.runtime._sessions.discard(self)
+
+    async def _execute(self, code: str, timeout: float | None, queue: asyncio.Queue[RunEvent | None]) -> None:
+        executed = False
+        finished = False
+        request = BoundaryRequest("code", "run", {"code": code, "timeout": timeout}, request_id=self._execution_id)
+        context = BoundaryContext(caller="interpreter", session_id=self.id)
+        queue.put_nowait(RunEvent("run.started", {"code": code, "timeout": timeout}))
+
+        async def execute(next_request: BoundaryRequest, _: BoundaryContext) -> BoundaryResult:
+            nonlocal executed, finished
+            if executed:
+                raise RuntimeError("Execution middleware may invoke an execution only once")
+            executed = True
+            async with asyncio.timeout(_timeout(next_request.arguments.get("timeout"))):
+                response = await self._request({"type": "exec", "id": self._execution_id, "code": str(next_request.arguments["code"])})
+            if response.get("type") != "exec.result":
+                raise RuntimeError(f"Unexpected worker response: {response!r}")
+            finished = True
+            error = response.get("error")
+            return BoundaryResult(RunResult(
+                status=str(response.get("status") or ("error" if error else "ok")),
+                value=response.get("value"),
+                stdout="".join(self._stdout),
+                stderr="".join(self._stderr),
+                error=ErrorInfo(**error) if error else None,
+            ))
+
+        try:
+            result = (await call_boundary(self.runtime.middleware, request, context, execute)).value
+            if not isinstance(result, RunResult):
+                raise TypeError("Execution middleware must return a RunResult")
+        except asyncio.CancelledError:
+            await self._retire()
+            result = RunResult(status="interrupted", error=ErrorInfo("interrupted", "Execution cancelled; session retired"))
+        except TimeoutError:
+            await self._retire()
+            result = RunResult(status="timeout", error=ErrorInfo("timeout", "Execution timed out; session retired"))
+        except Exception as exc:
+            if executed and not finished:
+                await self._retire()
+            result = RunResult(status="error", error=ErrorInfo(str(getattr(exc, "kind", type(exc).__name__)), str(exc)))
+        finally:
+            # Guest-created tasks must not turn a finished run into detached host work.
+            tasks = tuple(self._host_tasks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        queue.put_nowait(result.completed_event())
+
+    async def _request(self, message: dict[str, Any]) -> dict[str, Any]:
+        connection = self._connection
+        if connection is None:
+            raise SessionClosedError("Worker connection is closed")
+        request_id = str(message.get("id") or uuid4())
+        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = future
+        try:
+            await connection.send({**message, "id": request_id})
+            return await future
+        finally:
+            self._pending.pop(request_id, None)
+            if not future.done():
+                future.cancel()
+            elif not future.cancelled():
+                future.exception()
+
+    async def _read_messages(self) -> None:
+        connection = self._connection
+        assert connection is not None
+        try:
+            while True:
+                message = await connection.receive()
+                kind = message.get("type")
+                if kind == "event":
+                    if message.get("id") == self._execution_id and self._events is not None:
+                        event = RunEvent(str(message["kind"]), dict(message.get("data") or {}))
+                        if event.kind == "stdout":
+                            self._stdout.append(str(event.data.get("text", "")))
+                        elif event.kind == "stderr":
+                            self._stderr.append(str(event.data.get("text", "")))
+                        self._events.put_nowait(event)
+                elif kind == "host.call":
+                    if not self.is_running or self._active is None or self._active.done():
+                        raise RuntimeError("Worker attempted a host operation outside execution")
+                    task = asyncio.create_task(self._host_call(message, connection))
+                    self._host_tasks.add(task)
+                    task.add_done_callback(self._host_tasks.discard)
+                else:
+                    future = self._pending.get(str(message.get("id")))
+                    if future is not None and not future.done():
+                        future.set_result(message)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._state = "failed"
+            for future in self._pending.values():
+                if not future.done():
+                    future.set_exception(exc)
+
+    async def _host_call(self, message: dict[str, Any], connection: WorkerConnection) -> None:
+        target, method = str(message["target"]), str(message["method"])
+        arguments = dict(message.get("kwargs") or {})
+        data = {"target": target, "method": method, "arguments": arguments, "request_id": message["id"]}
+        if target == "tools" and method == "call":
+            data["name"] = arguments.get("name")
+        self._emit(RunEvent(f"{target}.{method}.started", data))
+        try:
+            value = await self.runtime.call(target, method, arguments, session_id=self.id, caller="interpreter")
+            response = {"type": "host.result", "id": message["id"], "ok": True, "value": value}
+            self._emit(RunEvent(f"{target}.{method}.completed", data))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            error = {"kind": str(getattr(exc, "kind", type(exc).__name__)), "message": str(exc), "traceback": None}
+            response = {"type": "host.result", "id": message["id"], "ok": False, "error": error}
+            self._emit(RunEvent(f"{target}.{method}.failed", {**data, "error": error}))
+        try:
+            if self._connection is connection and self.is_running:
+                await connection.send(response)
+        except Exception as exc:
+            for future in self._pending.values():
+                if not future.done():
+                    future.set_exception(exc)
+
+    def _emit(self, event: RunEvent) -> None:
+        if self._events is not None:
+            self._events.put_nowait(event)
+
+    def as_tool(self, *, name: str = "python_code", description: str | None = None, timeout: float | None = None) -> CodeExecutionTool:
+        from marionette.agent_tool import CodeExecutionTool
+
+        return CodeExecutionTool(self, name=name, description=description, timeout=timeout)

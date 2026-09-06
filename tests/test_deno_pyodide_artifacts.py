@@ -4,21 +4,18 @@ from pathlib import Path
 
 import pytest
 
-from marionette import CodeRuntime, DenoPyodideExecutor, FileArtifactStore, Sandbox
+from marionette import FileArtifactStore, Pyodide, Runtime
 
 
 @pytest.mark.asyncio
 async def test_sandboxed_python_uses_artifacts_as_filesystem_path(tmp_path: Path) -> None:
     artifact_store = FileArtifactStore(tmp_path / "artifacts")
-    runtime = CodeRuntime(
-        executor=DenoPyodideExecutor(deno_dir=tmp_path / "deno-cache"),
-        sandbox=Sandbox.locked(),
-        artifacts=artifact_store,
-    )
+    runtime = Runtime(artifacts=artifact_store)
 
     async with runtime:
-        result = await runtime.run(
-            """
+        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
+            result = await session.run(
+                """
 from pathlib import Path
 
 report = Path(artifacts.path, "reports", "summary.txt")
@@ -30,8 +27,8 @@ loaded = await artifacts.load("reports/summary.txt")
 
 {"loaded": loaded, "path": metadata["path"], "name": metadata["name"]}
 """,
-            timeout=120.0,
-        )
+                timeout=120.0,
+            )
 
     assert result.status == "ok"
     assert result.value == {

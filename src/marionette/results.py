@@ -91,7 +91,13 @@ def collect_events(events: Sequence[RunEvent]) -> RunResult:
     stderr = "".join(str(event.data.get("text", "")) for event in events if event.kind == "stderr")
     completed = next((event for event in reversed(events) if event.kind == "run.completed"), None)
     if completed is None:
-        return RunResult(status="error", stdout=stdout, stderr=stderr, error=ErrorInfo("protocol", "Run never completed"), events=events)
+        return RunResult(
+            status="error",
+            stdout=stdout,
+            stderr=stderr,
+            error=ErrorInfo("protocol", "Run never completed"),
+            events=events,
+        )
     error_data = completed.data.get("error")
     error = None if error_data is None else ErrorInfo(**dict(error_data))
     return RunResult(

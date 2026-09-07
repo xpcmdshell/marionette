@@ -4,6 +4,7 @@ This module deliberately imports only the Python standard library.  The host
 side supplies the asynchronous ``host_call`` and package installer callbacks;
 all storage, tool policy, and dependency policy therefore remain on the host.
 """
+
 from __future__ import annotations
 
 import ast
@@ -17,7 +18,6 @@ import pathlib
 import traceback
 from collections.abc import Callable, Mapping
 from typing import Any
-
 
 _BYTES_TAG = "__marionette_bytes__"
 
@@ -75,7 +75,9 @@ async def _await_if_needed(value: Any) -> Any:
 
 
 def _identifier(value: str) -> str:
-    normalized = "".join(character if character.isalnum() or character == "_" else "_" for character in value)
+    normalized = "".join(
+        character if character.isalnum() or character == "_" else "_" for character in value
+    )
     if not normalized or not (normalized[0].isalpha() or normalized[0] == "_"):
         normalized = "_" + normalized
     return normalized
@@ -127,7 +129,9 @@ def tool_groups(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [groups[name] for name in sorted(groups)]
 
 
-def search_tools(records: list[dict[str, Any]], query: str, limit: int = 10) -> list[dict[str, Any]]:
+def search_tools(
+    records: list[dict[str, Any]], query: str, limit: int = 10
+) -> list[dict[str, Any]]:
     """Search tool groups using deterministic token-substring scoring."""
 
     tokens = {part.lower() for part in str(query).replace("_", " ").split() if part}
@@ -186,13 +190,17 @@ class _Tools:
         self._install_bindings()
 
     async def call(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
-        return await self._guest.call_host("tools", "call", {"name": name, "arguments": dict(arguments or {})})
+        return await self._guest.call_host(
+            "tools", "call", {"name": name, "arguments": dict(arguments or {})}
+        )
 
     async def list(self) -> list[dict[str, Any]]:
         return list(await self._guest.call_host("tools", "list", {}))
 
     async def search(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
-        return list(await self._guest.call_host("tools", "search", {"query": query, "limit": limit}))
+        return list(
+            await self._guest.call_host("tools", "search", {"query": query, "limit": limit})
+        )
 
     def _install_bindings(self) -> None:
         namespaces: dict[str, list[dict[str, Any]]] = {}
@@ -232,7 +240,9 @@ class _ToolNamespace:
 
         async def binding(*args: Any, **kwargs: Any) -> Any:
             if len(args) > len(ordered_parameters):
-                raise TypeError(f"{name}() takes at most {len(ordered_parameters)} positional arguments ({len(args)} given)")
+                raise TypeError(
+                    f"{name}() takes at most {len(ordered_parameters)} positional arguments ({len(args)} given)"
+                )
             arguments = dict(kwargs)
             for parameter, value in zip(ordered_parameters, args):
                 if parameter in arguments:
@@ -244,11 +254,16 @@ class _ToolNamespace:
             if missing:
                 if len(missing) == 1:
                     raise TypeError(f"{name}() missing required argument: {missing[0]!r}")
-                raise TypeError(f"{name}() missing required arguments: {', '.join(repr(item) for item in missing)}")
+                raise TypeError(
+                    f"{name}() missing required arguments: {', '.join(repr(item) for item in missing)}"
+                )
             return await guest.call_host("tools", "call", {"name": name, "arguments": arguments})
 
         binding.__name__ = _identifier(name.rsplit(".", 1)[-1])
-        binding.__doc__ = (str(record.get("description") or "") + f"\n\nEquivalent: await tools.call('{name}', ...)").strip()
+        binding.__doc__ = (
+            str(record.get("description") or "")
+            + f"\n\nEquivalent: await tools.call('{name}', ...)"
+        ).strip()
         import inspect as _inspect
 
         signature_parameters = [
@@ -286,17 +301,36 @@ class _Artifacts:
         else:
             candidate.write_text(str(data), encoding="utf-8")
 
-    async def save_file(self, path: str | pathlib.Path, *, name: str | None = None, description: str = "", metadata: dict[str, Any] | None = None) -> Any:
+    async def save_file(
+        self,
+        path: str | pathlib.Path,
+        *,
+        name: str | None = None,
+        description: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> Any:
         """Read a guest-local file and save its bytes through the artifact boundary."""
         source = pathlib.Path(path)
-        return await self.save(source.name if name is None else name, source.read_bytes(), description=description, metadata=metadata)
+        return await self.save(
+            source.name if name is None else name,
+            source.read_bytes(),
+            description=description,
+            metadata=metadata,
+        )
 
-    async def save(self, name: str, data: Any, description: str = "", metadata: dict[str, Any] | None = None) -> Any:
+    async def save(
+        self, name: str, data: Any, description: str = "", metadata: dict[str, Any] | None = None
+    ) -> Any:
         self._write_staged(self._path_for(name), data)
         return await self._guest.call_host(
             "artifacts",
             "save",
-            {"name": name, "data": data, "description": description, "metadata": dict(metadata or {})},
+            {
+                "name": name,
+                "data": data,
+                "description": description,
+                "metadata": dict(metadata or {}),
+            },
         )
 
     async def load(self, name: str) -> Any:
@@ -317,7 +351,12 @@ class _Artifacts:
         return await self._guest.call_host(
             "artifacts",
             "search",
-            {"pattern": pattern, "prefix": prefix, "metadata": dict(metadata or {}), "limit": limit},
+            {
+                "pattern": pattern,
+                "prefix": prefix,
+                "metadata": dict(metadata or {}),
+                "limit": limit,
+            },
         )
 
     async def get(self, name: str) -> Any:
@@ -336,7 +375,9 @@ class _Artifacts:
         return record
 
     async def import_artifact(self, record: dict[str, Any], overwrite: bool = False) -> Any:
-        return await self._guest.call_host("artifacts", "import", {"record": dict(record), "overwrite": overwrite})
+        return await self._guest.call_host(
+            "artifacts", "import", {"record": dict(record), "overwrite": overwrite}
+        )
 
 
 class _Workflows:
@@ -390,13 +431,15 @@ class _Workflows:
         schema = dict(workflow.get("input_schema") or {})
         properties = list(dict(schema.get("properties") or {}).keys())
         required = {str(item) for item in list(schema.get("required") or [])}
-        ordered_properties = [property_name for property_name in properties if property_name in required] + [
-            property_name for property_name in properties if property_name not in required
-        ]
+        ordered_properties = [
+            property_name for property_name in properties if property_name in required
+        ] + [property_name for property_name in properties if property_name not in required]
 
         async def binding(*args: Any, **kwargs: Any) -> Any:
             if len(args) > len(ordered_properties):
-                raise TypeError(f"{name}() takes at most {len(ordered_properties)} positional arguments ({len(args)} given)")
+                raise TypeError(
+                    f"{name}() takes at most {len(ordered_properties)} positional arguments ({len(args)} given)"
+                )
             call_kwargs = dict(kwargs)
             for parameter, value in zip(ordered_properties, args):
                 if parameter in call_kwargs:
@@ -404,17 +447,24 @@ class _Workflows:
                 call_kwargs[parameter] = value
             missing = sorted(required.difference(call_kwargs))
             if missing:
-                raise TypeError(f"{name}() missing required arguments: {', '.join(repr(item) for item in missing)}")
+                raise TypeError(
+                    f"{name}() missing required arguments: {', '.join(repr(item) for item in missing)}"
+                )
             return await owner.invoke(name, **call_kwargs)
 
         binding.__name__ = name
-        binding.__doc__ = (str(workflow.get("description") or "") + f"\n\nEquivalent: await workflows.invoke('{name}', ...)").strip()
+        binding.__doc__ = (
+            str(workflow.get("description") or "")
+            + f"\n\nEquivalent: await workflows.invoke('{name}', ...)"
+        ).strip()
         return binding
 
     async def refresh(self) -> None:
         self._install_generated_bindings(list(await self.list()))
 
-    async def create(self, name: str, source: str, description: str = "", tags: list[str] | None = None) -> Any:
+    async def create(
+        self, name: str, source: str, description: str = "", tags: list[str] | None = None
+    ) -> Any:
         created = await self._guest.call_host(
             "workflows",
             "create",
@@ -449,10 +499,14 @@ class _Workflows:
         return await self._guest.call_host("workflows", "history", {"name": name})
 
     async def export(self, name: str, version: int | None = None) -> Any:
-        return await self._guest.call_host("workflows", "export", {"name": name, "version": version})
+        return await self._guest.call_host(
+            "workflows", "export", {"name": name, "version": version}
+        )
 
     async def import_workflow(self, record: dict[str, Any], overwrite: bool = False) -> Any:
-        imported = await self._guest.call_host("workflows", "import", {"record": dict(record), "overwrite": overwrite})
+        imported = await self._guest.call_host(
+            "workflows", "import", {"record": dict(record), "overwrite": overwrite}
+        )
         await self.refresh()
         return imported
 
@@ -510,8 +564,9 @@ class _Deps:
 
     async def sync(self) -> Any:
         packages = await self._guest.call_host("deps", "sync", {})
-        return await self._guest.install_packages([str(package) for package in list(packages or [])])
-
+        return await self._guest.install_packages(
+            [str(package) for package in list(packages or [])]
+        )
 
 
 class Guest:
@@ -534,7 +589,9 @@ class Guest:
         root = pathlib.Path(artifact_path or (pathlib.Path.cwd() / ".marionette" / "artifacts"))
         self.tools = _Tools(self, [dict(record) for record in list(manifest.get("tools") or [])])
         self.artifacts = _Artifacts(self, root)
-        self.workflows = _Workflows(self, [dict(record) for record in list(manifest.get("workflows") or [])])
+        self.workflows = _Workflows(
+            self, [dict(record) for record in list(manifest.get("workflows") or [])]
+        )
         self.deps = _Deps(self)
         self._globals.update(
             {
@@ -567,7 +624,11 @@ class Guest:
     async def _drain_guest_tasks(self, baseline: set[asyncio.Task[Any]]) -> None:
         current = asyncio.current_task()
         while True:
-            pending = [task for task in asyncio.all_tasks() if task not in baseline and task is not current and not task.done()]
+            pending = [
+                task
+                for task in asyncio.all_tasks()
+                if task not in baseline and task is not current and not task.done()
+            ]
             if not pending:
                 return
             for task in pending:
@@ -624,7 +685,6 @@ class Guest:
             "value": _jsonable(value) if error is None else None,
             "error": error,
         }
-
 
 
 __all__ = [

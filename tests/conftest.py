@@ -8,10 +8,11 @@ import pytest
 from marionette import Executor, LocalPython, ModalPython, Pyodide
 
 
-@pytest.fixture(params=["local", "pyodide"] + (["modal"] if os.environ.get("MARIONETTE_RUN_MODAL_E2E") == "1" else []))
-def interpreter_executor(
-    request: pytest.FixtureRequest, tmp_path: Path
-) -> Executor:
+@pytest.fixture(
+    params=["local", "pyodide"]
+    + (["modal"] if os.environ.get("MARIONETTE_RUN_MODAL_E2E") == "1" else [])
+)
+def interpreter_executor(request: pytest.FixtureRequest, tmp_path: Path) -> Executor:
     if request.param == "local":
         return LocalPython(workdir=tmp_path / "work", venv="none")
     if request.param == "modal":

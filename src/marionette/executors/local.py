@@ -9,8 +9,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from marionette.executors.base import SubprocessWorkerConnection, WorkerConnection, _terminate_process
-
+from marionette.executors.base import (
+    SubprocessWorkerConnection,
+    WorkerConnection,
+    _terminate_process,
+)
 
 VenvMode = Literal["managed", "existing", "ephemeral", "none"]
 
@@ -100,7 +103,11 @@ class LocalPython:
     async def _create_venv(self, venv_path: Path) -> None:
         python = str(self.python or sys.executable)
         uv = shutil.which("uv")
-        argv = [uv, "venv", "--python", python, str(venv_path)] if uv else [python, "-m", "venv", str(venv_path)]
+        argv = (
+            [uv, "venv", "--python", python, str(venv_path)]
+            if uv
+            else [python, "-m", "venv", str(venv_path)]
+        )
         process = await asyncio.create_subprocess_exec(
             *argv,
             stdout=asyncio.subprocess.PIPE,
@@ -113,7 +120,9 @@ class LocalPython:
             await _terminate_process(process)
             raise
         if process.returncode:
-            raise RuntimeError(f"Unable to create Python environment: {(stderr or stdout).decode(errors='replace').strip()}")
+            raise RuntimeError(
+                f"Unable to create Python environment: {(stderr or stdout).decode(errors='replace').strip()}"
+            )
 
 
 def _venv_python(venv_path: Path) -> Path:

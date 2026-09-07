@@ -7,7 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from marionette import CLICommand, CLIToolProvider, LocalPython, Runtime, SessionBusyError, SessionClosedError
+from marionette import (
+    CLICommand,
+    CLIToolProvider,
+    LocalPython,
+    Runtime,
+    SessionBusyError,
+    SessionClosedError,
+)
 
 
 def test_session_requires_explicit_execution_boundary() -> None:
@@ -45,10 +52,14 @@ async def test_runtime_and_session_lifecycle_are_explicit_and_idempotent(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_session_cancel_stops_running_code_and_allows_replacement_session(tmp_path: Path) -> None:
+async def test_session_cancel_stops_running_code_and_allows_replacement_session(
+    tmp_path: Path,
+) -> None:
     runtime = Runtime()
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "cancelled", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "cancelled", venv="none")
+        ) as session:
             running = asyncio.create_task(
                 session.run(
                     """
@@ -63,7 +74,9 @@ time.sleep(30)
             await session.cancel()
             interrupted = await running
 
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "replacement", venv="none")) as replacement:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "replacement", venv="none")
+        ) as replacement:
             recovered = await replacement.run("6 * 7", timeout=10.0)
 
     assert interrupted.status == "interrupted"
@@ -78,8 +91,12 @@ time.sleep(30)
 async def test_session_rejects_overlapping_executions_without_hidden_queue(tmp_path: Path) -> None:
     runtime = Runtime()
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "overlap", venv="none")) as session:
-            running = asyncio.create_task(session.run("import time; time.sleep(1); 42", timeout=10.0))
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "overlap", venv="none")
+        ) as session:
+            running = asyncio.create_task(
+                session.run("import time; time.sleep(1); 42", timeout=10.0)
+            )
             await asyncio.sleep(0.1)
             with pytest.raises(SessionBusyError):
                 await session.run("21 * 2", timeout=10.0)
@@ -93,13 +110,17 @@ async def test_session_rejects_overlapping_executions_without_hidden_queue(tmp_p
 async def test_session_timeout_retires_session_and_requires_new_session(tmp_path: Path) -> None:
     runtime = Runtime()
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "timed-out", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "timed-out", venv="none")
+        ) as session:
             timed_out = await session.run("import time; time.sleep(10)", timeout=0.2)
             assert session.is_running is False
             with pytest.raises(SessionClosedError):
                 await session.run("21 * 2", timeout=10.0)
 
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "fresh", venv="none")) as replacement:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "fresh", venv="none")
+        ) as replacement:
             fresh = await replacement.run("21 * 2", timeout=10.0)
 
     assert timed_out.status == "timeout"
@@ -114,7 +135,9 @@ async def test_runtime_context_closes_child_session_after_user_exception(tmp_pat
     session = None
     with pytest.raises(RuntimeError, match="boom"):
         async with runtime:
-            session = runtime.session(executor=LocalPython(workdir=tmp_path / "exception", venv="none"))
+            session = runtime.session(
+                executor=LocalPython(workdir=tmp_path / "exception", venv="none")
+            )
             await session.start()
             result = await session.run("value = 10", timeout=10.0)
             assert result.status == "ok"
@@ -129,9 +152,12 @@ async def test_runtime_context_closes_child_session_after_user_exception(tmp_pat
 async def test_cancellation_terminates_the_active_host_cli_tool(tmp_path: Path) -> None:
     pid_file = tmp_path / "tool.pid"
     code = f"import os, time; from pathlib import Path; Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(30)"
-    provider = CLIToolProvider(namespace="process", commands={
-        "wait": CLICommand(argv=[sys.executable, "-c", code], parameters=()),
-    })
+    provider = CLIToolProvider(
+        namespace="process",
+        commands={
+            "wait": CLICommand(argv=[sys.executable, "-c", code], parameters=()),
+        },
+    )
     async with Runtime(tools=[provider]) as runtime:
         async with runtime.session(executor=LocalPython(venv="none")) as session:
             running = asyncio.create_task(session.run("await tools.process.wait()"))

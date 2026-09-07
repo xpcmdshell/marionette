@@ -15,8 +15,8 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from marionette.guest import decode_wire, encode_wire
-from marionette.session import SessionBusyError
 from marionette.runtime import Runtime
+from marionette.session import SessionBusyError
 
 
 @dataclass(slots=True)
@@ -107,10 +107,15 @@ class SatelliteServer:
         sessions = list(self._sessions.values())
         self._sessions.clear()
         if sessions:
-            await asyncio.gather(*(self._close_session_object(session) for session in sessions), return_exceptions=True)
+            await asyncio.gather(
+                *(self._close_session_object(session) for session in sessions),
+                return_exceptions=True,
+            )
         workers = tuple(self._workers)
         if workers:
-            await asyncio.gather(*(self._close_worker(worker) for worker in workers), return_exceptions=True)
+            await asyncio.gather(
+                *(self._close_worker(worker) for worker in workers), return_exceptions=True
+            )
         server = self._uvicorn
         task = self._serve_task
         if server is not None:
@@ -168,7 +173,9 @@ class SatelliteServer:
                 str(payload["target"]),
                 str(payload["method"]),
                 dict(payload.get("arguments") or {}),
-                session_id=str(payload["session_id"]) if payload.get("session_id") is not None else None,
+                session_id=str(payload["session_id"])
+                if payload.get("session_id") is not None
+                else None,
                 caller=str(payload.get("caller") or "sdk"),
             )
             return JSONResponse(encode_wire({"ok": True, "value": value}))
@@ -200,10 +207,11 @@ class SatelliteServer:
             return denied
         session = await self._pop_session(request.path_params["session_id"])
         if session is None:
-            return JSONResponse({"error": _error_info("not_found", "Session not found")}, status_code=404)
+            return JSONResponse(
+                {"error": _error_info("not_found", "Session not found")}, status_code=404
+            )
         await self._close_session_object(session)
         return JSONResponse({"closed": True})
-
 
     async def _cancel_endpoint(self, request: Request) -> JSONResponse:
         denied = self._authorize_http(request)
@@ -211,7 +219,9 @@ class SatelliteServer:
             return denied
         session = self._sessions.get(request.path_params["session_id"])
         if session is None:
-            return JSONResponse({"error": _error_info("not_found", "Session not found")}, status_code=404)
+            return JSONResponse(
+                {"error": _error_info("not_found", "Session not found")}, status_code=404
+            )
         try:
             await session.cancel()
             return JSONResponse({"cancelled": True})
@@ -226,7 +236,9 @@ class SatelliteServer:
         connection = None
         try:
             executor = self.executor_factory()
-            connection = await asyncio.wait_for(executor.open(), timeout=float(getattr(executor, "startup_timeout", 30.0)))
+            connection = await asyncio.wait_for(
+                executor.open(), timeout=float(getattr(executor, "startup_timeout", 30.0))
+            )
             self._workers.add(connection)
             await self._relay_worker(websocket, connection)
         except (WebSocketDisconnect, EOFError, asyncio.CancelledError):
@@ -290,10 +302,14 @@ class SatelliteServer:
                 payload = request.get("bytes")
             if isinstance(payload, bytes):
                 payload = payload.decode()
-            message = decode_wire(json.loads(payload) if isinstance(payload, str) else payload or {})
+            message = decode_wire(
+                json.loads(payload) if isinstance(payload, str) else payload or {}
+            )
             if not isinstance(message, dict) or message.get("type") != "exec":
                 raise ValueError("stream requires an exec message")
-            timeout = self._request_timeout(session.timeout if message.get("timeout") is None else message["timeout"])
+            timeout = self._request_timeout(
+                session.timeout if message.get("timeout") is None else message["timeout"]
+            )
             async with session.stream(str(message.get("code") or ""), timeout=timeout) as events:
                 event_iterator = events.__aiter__()
                 event_task = asyncio.create_task(event_iterator.__anext__())
@@ -337,14 +353,18 @@ class SatelliteServer:
                     await asyncio.gather(event_task, receive_task, return_exceptions=True)
         except SessionBusyError as exc:
             with contextlib.suppress(Exception):
-                await websocket.send_text(_wire_text({"type": "error", "error": _error_info("busy", str(exc))}))
+                await websocket.send_text(
+                    _wire_text({"type": "error", "error": _error_info("busy", str(exc))})
+                )
         except WebSocketDisconnect:
             pass
         except Exception as exc:
             if not completed:
                 with contextlib.suppress(Exception):
                     kind = "resource_limit" if isinstance(exc, TimeoutError) else type(exc).__name__
-                    await websocket.send_text(_wire_text({"type": "error", "error": _error_info(kind, str(exc))}))
+                    await websocket.send_text(
+                        _wire_text({"type": "error", "error": _error_info(kind, str(exc))})
+                    )
         finally:
             with contextlib.suppress(Exception):
                 await websocket.close()
@@ -359,7 +379,9 @@ class SatelliteServer:
         requested = None if value is None else float(value)
         if self.max_timeout is not None:
             if requested is not None and requested > self.max_timeout:
-                raise TimeoutError(f"Requested timeout {requested} exceeds satellite maximum {self.max_timeout}")
+                raise TimeoutError(
+                    f"Requested timeout {requested} exceeds satellite maximum {self.max_timeout}"
+                )
             if requested is None:
                 return self.max_timeout
         return requested

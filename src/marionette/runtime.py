@@ -5,16 +5,29 @@ import glob
 import re
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Self, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Self
 from uuid import uuid4
 
 from marionette.artifacts import ArtifactStore, MemoryArtifactStore
-from marionette.boundary import BoundaryContext, BoundaryMiddleware, BoundaryRequest, BoundaryResult, call_boundary
+from marionette.boundary import (
+    BoundaryContext,
+    BoundaryMiddleware,
+    BoundaryRequest,
+    BoundaryResult,
+    call_boundary,
+)
 from marionette.dependencies import DependencyManager, MemoryDependencyStore
 from marionette.guest import search_tools, tool_groups
 from marionette.services import make_services
 from marionette.storage import FileStorage, Storage
-from marionette.tools import ToolContext, ToolMiddleware, ToolProvider, ToolRegistry, ToolRequest, load_tool_providers
+from marionette.tools import (
+    ToolContext,
+    ToolMiddleware,
+    ToolProvider,
+    ToolRegistry,
+    ToolRequest,
+    load_tool_providers,
+)
 from marionette.workflows import MemoryWorkflowStore, WorkflowLibrary
 
 if TYPE_CHECKING:
@@ -37,16 +50,32 @@ class Runtime:
         tool_middleware: Sequence[ToolMiddleware] = (),
     ) -> None:
         self.storage = storage
-        self._artifacts = artifacts if artifacts is not None else storage.artifact_store() if storage is not None else MemoryArtifactStore()
-        self._workflows = workflows if workflows is not None else storage.workflow_library() if storage is not None else WorkflowLibrary(store=MemoryWorkflowStore())
+        self._artifacts = (
+            artifacts
+            if artifacts is not None
+            else storage.artifact_store()
+            if storage is not None
+            else MemoryArtifactStore()
+        )
+        self._workflows = (
+            workflows
+            if workflows is not None
+            else storage.workflow_library()
+            if storage is not None
+            else WorkflowLibrary(store=MemoryWorkflowStore())
+        )
         if deps is None:
-            self._deps = storage.dependency_manager() if storage is not None else DependencyManager()
+            self._deps = (
+                storage.dependency_manager() if storage is not None else DependencyManager()
+            )
         elif isinstance(deps, DependencyManager):
             self._deps = deps
         elif isinstance(deps, Sequence) and not isinstance(deps, (str, bytes)):
             self._deps = DependencyManager(store=MemoryDependencyStore(tuple(deps)))
         else:
-            raise TypeError("deps must be a sequence of package requirements or a DependencyManager")
+            raise TypeError(
+                "deps must be a sequence of package requirements or a DependencyManager"
+            )
         self._registry = ToolRegistry(tools, tool_middleware)
         self.middleware = tuple(middleware)
         self.tools, self.artifacts, self.workflows, self.deps = make_services(self.call)
@@ -71,7 +100,9 @@ class Runtime:
         (base / "tools").mkdir(parents=True, exist_ok=True)
         return cls(
             tools=(*load_tool_providers(base / "tools"), *tools),
-            storage=storage if storage is not None else FileStorage(base, layout="flat", allow_runtime_deps=allow_runtime_deps),
+            storage=storage
+            if storage is not None
+            else FileStorage(base, layout="flat", allow_runtime_deps=allow_runtime_deps),
             middleware=middleware,
             tool_middleware=tool_middleware,
         )
@@ -113,7 +144,9 @@ class Runtime:
     async def _close(self) -> None:
         async with self._lock:
             self._state = "closing"
-            results = await asyncio.gather(*(session.close() for session in tuple(self._sessions)), return_exceptions=True)
+            results = await asyncio.gather(
+                *(session.close() for session in tuple(self._sessions)), return_exceptions=True
+            )
             try:
                 await self._registry.close()
             finally:
@@ -122,7 +155,9 @@ class Runtime:
             if errors:
                 raise BaseExceptionGroup("Failed to close runtime sessions", errors)
 
-    def session(self, *, executor: Executor, timeout: float | None = None, sync_deps: bool = True) -> Session:
+    def session(
+        self, *, executor: Executor, timeout: float | None = None, sync_deps: bool = True
+    ) -> Session:
         """Configure an interpreter, provisioning approved dependencies when started.
 
         Choose the executor explicitly because execution environments have different
@@ -131,12 +166,16 @@ class Runtime:
         from marionette.session import Session
 
         if executor is None:
-            raise TypeError("Choose an executor explicitly: LocalPython, Pyodide, ModalPython, or RemotePython")
+            raise TypeError(
+                "Choose an executor explicitly: LocalPython, Pyodide, ModalPython, or RemotePython"
+            )
         return Session(self, executor=executor, timeout=timeout, sync_deps=sync_deps)
 
     def _require_open(self) -> None:
         if not self.is_running:
-            raise RuntimeError("Enter the runtime before using its capabilities or opening sessions")
+            raise RuntimeError(
+                "Enter the runtime before using its capabilities or opening sessions"
+            )
 
     async def call(
         self,
@@ -158,10 +197,18 @@ class Runtime:
             if method == "list":
                 return BoundaryResult(tool_groups(self._tool_manifest))
             if method == "search":
-                return BoundaryResult(search_tools(self._tool_manifest, str(args["query"]), int(args.get("limit", 10))))
+                return BoundaryResult(
+                    search_tools(
+                        self._tool_manifest, str(args["query"]), int(args.get("limit", 10))
+                    )
+                )
             if method == "call":
                 value = await self._registry.call(
-                    ToolRequest(str(args["name"]), dict(args.get("arguments") or {}), request_id=request.request_id),
+                    ToolRequest(
+                        str(args["name"]),
+                        dict(args.get("arguments") or {}),
+                        request_id=request.request_id,
+                    ),
                     ToolContext(caller=context.caller, session_id=context.session_id),
                 )
                 return BoundaryResult(value)
@@ -176,7 +223,12 @@ class Runtime:
     def _artifact_call(self, method: str, args: dict[str, Any]) -> Any:
         store = self._artifacts
         if method == "save":
-            return store.save(str(args["name"]), args.get("data"), description=str(args.get("description") or ""), metadata=dict(args.get("metadata") or {}))
+            return store.save(
+                str(args["name"]),
+                args.get("data"),
+                description=str(args.get("description") or ""),
+                metadata=dict(args.get("metadata") or {}),
+            )
         if method == "load":
             return store.load(str(args["name"]))
         if method == "get":
@@ -186,7 +238,13 @@ class Runtime:
         if method == "list":
             return store.list()
         if method == "search":
-            return _search_artifacts(store.list(), str(args.get("pattern", "**")), prefix=args.get("prefix"), metadata=dict(args.get("metadata") or {}), limit=args.get("limit"))
+            return _search_artifacts(
+                store.list(),
+                str(args.get("pattern", "**")),
+                prefix=args.get("prefix"),
+                metadata=dict(args.get("metadata") or {}),
+                limit=args.get("limit"),
+            )
         if method == "delete":
             return store.delete(str(args["name"]))
         if method == "export":
@@ -200,15 +258,31 @@ class Runtime:
             name = str(record["name"])
             if store.exists(name) and not args.get("overwrite", False):
                 raise FileExistsError(f"Artifact already exists: {name}")
-            return store.save(name, record.get("data"), description=str(record.get("description") or ""), metadata=dict(record.get("metadata") or {}))
+            return store.save(
+                name,
+                record.get("data"),
+                description=str(record.get("description") or ""),
+                metadata=dict(record.get("metadata") or {}),
+            )
         raise ValueError(f"Unsupported artifact operation: {method}")
 
     def _workflow_call(self, method: str, args: dict[str, Any]) -> Any:
         library = self._workflows
         if method == "create":
-            return library.create(name=str(args["name"]), source=str(args["source"]), description=str(args.get("description") or ""), tags=list(args.get("tags") or ()))
+            return library.create(
+                name=str(args["name"]),
+                source=str(args["source"]),
+                description=str(args.get("description") or ""),
+                tags=list(args.get("tags") or ()),
+            )
         if method == "update":
-            return library.update(str(args["name"]), source=args.get("source"), description=args.get("description"), tags=args.get("tags"), expected_version=args.get("expected_version"))
+            return library.update(
+                str(args["name"]),
+                source=args.get("source"),
+                description=args.get("description"),
+                tags=args.get("tags"),
+                expected_version=args.get("expected_version"),
+            )
         if method == "get":
             return library.get(str(args["name"]))
         if method == "list":
@@ -222,7 +296,9 @@ class Runtime:
         if method == "export":
             return library.export(str(args["name"]), version=args.get("version"))
         if method == "import":
-            return library.import_workflow(dict(args["record"]), overwrite=bool(args.get("overwrite", False)))
+            return library.import_workflow(
+                dict(args["record"]), overwrite=bool(args.get("overwrite", False))
+            )
         raise ValueError(f"Unsupported workflow operation: {method}")
 
     def _dependency_call(self, method: str, args: dict[str, Any]) -> Any:
@@ -235,11 +311,23 @@ class Runtime:
         if method == "remove":
             package = str(args["package"])
             removed = self._deps.remove(package)
-            return {"removed": [package] if removed else [], "not_found": [] if removed else [package], "failed": [], "removed_from_config": removed}
+            return {
+                "removed": [package] if removed else [],
+                "not_found": [] if removed else [package],
+                "failed": [],
+                "removed_from_config": removed,
+            }
         raise ValueError(f"Unsupported dependency operation: {method}")
 
 
-def _search_artifacts(artifacts: list[dict[str, Any]], pattern: str, *, prefix: str | None, metadata: dict[str, Any], limit: int | None) -> list[dict[str, Any]]:
+def _search_artifacts(
+    artifacts: list[dict[str, Any]],
+    pattern: str,
+    *,
+    prefix: str | None,
+    metadata: dict[str, Any],
+    limit: int | None,
+) -> list[dict[str, Any]]:
     if limit is not None and limit <= 0:
         return []
     matcher = re.compile(glob.translate(pattern, recursive=True, include_hidden=True, seps="/"))
@@ -251,7 +339,12 @@ def _search_artifacts(artifacts: list[dict[str, Any]], pattern: str, *, prefix: 
         if matcher.match(name) is None:
             continue
         actual = artifact.get("metadata") or {}
-        if not all(value in actual[key] if isinstance(actual.get(key), list | tuple | set) else actual.get(key) == value for key, value in metadata.items()):
+        if not all(
+            value in actual[key]
+            if isinstance(actual.get(key), list | tuple | set)
+            else actual.get(key) == value
+            for key, value in metadata.items()
+        ):
             continue
         matches.append(artifact)
     matches.sort(key=lambda artifact: artifact["name"])

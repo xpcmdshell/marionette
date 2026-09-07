@@ -6,11 +6,20 @@ from pathlib import Path
 
 import pytest
 
-from marionette import CLICommand, CLIToolProvider, LocalPython, PythonToolProvider, Runtime, load_tool_providers
+from marionette import (
+    CLICommand,
+    CLIToolProvider,
+    LocalPython,
+    PythonToolProvider,
+    Runtime,
+    load_tool_providers,
+)
 
 
 @pytest.mark.asyncio
-async def test_local_generated_tool_binding_invokes_command_with_defaults_and_none(tmp_path: Path) -> None:
+async def test_local_generated_tool_binding_invokes_command_with_defaults_and_none(
+    tmp_path: Path,
+) -> None:
     script = tmp_path / "echo.py"
     script.write_text(
         """
@@ -51,7 +60,9 @@ recipes:
     runtime = Runtime(tools=load_tool_providers(tools_path))
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             result = await session.run(
                 """
 default_value = await tools.grep.text(pattern="Needle")
@@ -86,7 +97,9 @@ async def test_tool_binding_names_are_validated_before_interpreter_start(tmp_pat
         tools=[
             CLIToolProvider(
                 namespace="valid",
-                commands={"ok": CLICommand(argv=[sys.executable, "-c", ""], parameters=("bad-param",))},
+                commands={
+                    "ok": CLICommand(argv=[sys.executable, "-c", ""], parameters=("bad-param",))
+                },
             )
         ],
     )

@@ -101,9 +101,7 @@ await started.wait()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "after_cancel", ["await asyncio.sleep(0)", "42"], ids=["await", "return"]
-)
+@pytest.mark.parametrize("after_cancel", ["await asyncio.sleep(0)", "42"], ids=["await", "return"])
 async def test_guest_self_cancellation_reports_error_without_losing_interpreter(
     interpreter_executor: Executor,
     after_cancel: str,
@@ -122,9 +120,7 @@ asyncio.current_task().cancel()
             assert cancelled.status == "error", cancelled
             assert cancelled.error is not None
             assert cancelled.error.kind == "execution"
-            assert "CancelledError" in (
-                cancelled.error.traceback or cancelled.error.message
-            )
+            assert "CancelledError" in (cancelled.error.traceback or cancelled.error.message)
             recovered = await session.run(
                 '{"value": retained + 1, "cancelling": asyncio.current_task().cancelling()}',
                 timeout=15,

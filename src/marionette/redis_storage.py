@@ -8,9 +8,19 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from marionette.artifacts import Artifact
-from marionette.dependencies import DependencyManager, _dependency_metadata, _hash_packages, _normalize_package_spec, _package_base_name
+from marionette.dependencies import (
+    DependencyManager,
+    _dependency_metadata,
+    _hash_packages,
+    _normalize_package_spec,
+    _package_base_name,
+)
 from marionette.storage import _validate_workspace_id
-from marionette.workflows import VectorStore, Workflow, WorkflowLibrary, WorkflowSearch, WorkflowStore
+from marionette.workflows import (
+    Workflow,
+    WorkflowLibrary,
+    WorkflowSearch,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,7 +36,9 @@ class RedisStorage:
         object.__setattr__(self, "workspace_id", _validate_workspace_id(self.workspace_id))
         object.__setattr__(self, "prefix", self.prefix.strip(":"))
         if self.client is None:
-            object.__setattr__(self, "client", _redis_client(self.url or "redis://localhost:6379/0"))
+            object.__setattr__(
+                self, "client", _redis_client(self.url or "redis://localhost:6379/0")
+            )
             object.__setattr__(self, "_owns_client", True)
 
     @property
@@ -46,7 +58,9 @@ class RedisStorage:
         return RedisDependencyStore(self.client, f"{self.key_prefix}:deps")
 
     def dependency_manager(self) -> DependencyManager:
-        return DependencyManager(store=self.dependency_store(), allow_runtime=self.allow_runtime_deps)
+        return DependencyManager(
+            store=self.dependency_store(), allow_runtime=self.allow_runtime_deps
+        )
 
     def vector_store(self) -> RedisVectorStore:
         return RedisVectorStore(self.client, f"{self.key_prefix}:vectors")
@@ -77,14 +91,18 @@ class RedisArtifactStore:
         self.client.hset(
             self._index_key,
             name,
-            json.dumps({"description": description, "created_at": created_at, "metadata": tracked_metadata}),
+            json.dumps(
+                {"description": description, "created_at": created_at, "metadata": tracked_metadata}
+            ),
         )
         return Artifact(
             name=name,
             path=name,
             description=description,
             created_at=created_at,
-            metadata={key: value for key, value in tracked_metadata.items() if not key.startswith("_")},
+            metadata={
+                key: value for key, value in tracked_metadata.items() if not key.startswith("_")
+            },
         ).to_dict()
 
     def load(self, name: str) -> Any:
@@ -98,7 +116,9 @@ class RedisArtifactStore:
 
     def exists(self, name: str) -> bool:
         self._validate_name(name)
-        return bool(self.client.hexists(self._index_key, name) and self.client.hexists(self._data_key, name))
+        return bool(
+            self.client.hexists(self._index_key, name) and self.client.hexists(self._data_key, name)
+        )
 
     def get(self, name: str) -> dict[str, Any] | None:
         self._validate_name(name)
@@ -110,11 +130,19 @@ class RedisArtifactStore:
             path=name,
             description=str(metadata.get("description") or ""),
             created_at=str(metadata.get("created_at") or ""),
-            metadata={key: value for key, value in dict(metadata.get("metadata") or {}).items() if not key.startswith("_")},
+            metadata={
+                key: value
+                for key, value in dict(metadata.get("metadata") or {}).items()
+                if not key.startswith("_")
+            },
         ).to_dict()
 
     def list(self) -> list[dict[str, Any]]:
-        return [artifact for name in sorted(map(_text, self.client.hkeys(self._index_key))) if (artifact := self.get(name)) is not None]
+        return [
+            artifact
+            for name in sorted(map(_text, self.client.hkeys(self._index_key)))
+            if (artifact := self.get(name)) is not None
+        ]
 
     def delete(self, name: str) -> None:
         self._validate_name(name)
@@ -192,7 +220,9 @@ class RedisWorkflowStore:
             tags=list(metadata.get("tags") or ()),
             version=int(metadata.get("version") or 1),
             created_at=str(metadata.get("created_at")) if metadata.get("created_at") else None,
-            provenance=dict(metadata.get("provenance") or {"source": "redis", "created_by": "unknown"}),
+            provenance=dict(
+                metadata.get("provenance") or {"source": "redis", "created_by": "unknown"}
+            ),
             validate_name=False,
         )
 
@@ -214,14 +244,19 @@ class RedisWorkflowStore:
         return bool(deleted)
 
     def list(self) -> list[Workflow]:
-        workflows = [self.load(name) for name in sorted(map(_text, self.client.hkeys(self._source_key)))]
+        workflows = [
+            self.load(name) for name in sorted(map(_text, self.client.hkeys(self._source_key)))
+        ]
         return [workflow for workflow in workflows if workflow is not None]
 
     def history(self, name: str) -> list[Workflow]:
         self._validate_name(name)
         workflows: list[Workflow] = []
-        for field in sorted(map(_text, self.client.hkeys(self._version_source_key)), key=self._version_field_sort_key):
-            workflow_name, version = self._parse_version_field(field)
+        for field_name in sorted(
+            map(_text, self.client.hkeys(self._version_source_key)),
+            key=self._version_field_sort_key,
+        ):
+            workflow_name, version = self._parse_version_field(field_name)
             if workflow_name != name:
                 continue
             loaded = self.load(name, version=version)
@@ -349,14 +384,19 @@ class RedisVectorStore:
                 self.client.hdel(self.key, key)
 
     def list(self) -> list[dict[str, Any]]:
-        return [dict(json.loads(_text(value))) for _, value in sorted(self.client.hgetall(self.key).items())]
+        return [
+            dict(json.loads(_text(value)))
+            for _, value in sorted(self.client.hgetall(self.key).items())
+        ]
 
 
 def _redis_client(url: str) -> Any:
     try:
         import redis
     except ImportError as exc:
-        raise ImportError("RedisStorage requires the redis extra: pip install 'marionette[redis]'") from exc
+        raise ImportError(
+            "RedisStorage requires the redis extra: pip install 'marionette[redis]'"
+        ) from exc
     return redis.Redis.from_url(url)
 
 

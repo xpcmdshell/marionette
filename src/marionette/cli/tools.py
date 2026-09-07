@@ -21,13 +21,19 @@ def main(argv: list[str] | None = None) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Validate and inspect Marionette declarative tool definitions.")
+    parser = argparse.ArgumentParser(
+        description="Validate and inspect Marionette declarative tool definitions."
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    validate = subparsers.add_parser("validate", help="Validate tool definitions and print generated bindings.")
+    validate = subparsers.add_parser(
+        "validate", help="Validate tool definitions and print generated bindings."
+    )
     validate.add_argument("path", type=Path)
 
-    inspect_ = subparsers.add_parser("inspect", help="Inspect tool definitions with full callable metadata.")
+    inspect_ = subparsers.add_parser(
+        "inspect", help="Inspect tool definitions with full callable metadata."
+    )
     inspect_.add_argument("path", type=Path)
 
     return parser
@@ -36,7 +42,11 @@ def build_parser() -> argparse.ArgumentParser:
 async def dispatch(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "validate":
         manifest = await _manifest(Path(args.path))
-        return {"status": "ok", "bindings": _bindings(manifest), "namespaces": _namespaces(manifest)}
+        return {
+            "status": "ok",
+            "bindings": _bindings(manifest),
+            "namespaces": _namespaces(manifest),
+        }
     if args.command == "inspect":
         manifest = await _manifest(Path(args.path))
         return {

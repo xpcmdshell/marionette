@@ -4,8 +4,8 @@ import asyncio
 import contextlib
 import json
 import os
-import signal
 import shutil
+import signal
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 

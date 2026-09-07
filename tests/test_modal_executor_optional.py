@@ -7,7 +7,10 @@ import sys
 
 def test_native_execution_works_without_modal_and_modal_reports_install_requirement(tmp_path):
     completed = subprocess.run(
-        [sys.executable, "-c", '''
+        [
+            sys.executable,
+            "-c",
+            """
 import asyncio
 import builtins
 import json
@@ -34,8 +37,12 @@ async def main():
             print(json.dumps({"local": result.value, "error": str(exc)}))
 
 asyncio.run(main())
-''', str(tmp_path)],
-        text=True, capture_output=True, timeout=30,
+""",
+            str(tmp_path),
+        ],
+        text=True,
+        capture_output=True,
+        timeout=30,
     )
     assert completed.returncode == 0, completed.stderr
     report = json.loads(completed.stdout)

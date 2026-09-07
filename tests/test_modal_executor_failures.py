@@ -5,9 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
-modal = pytest.importorskip("modal")
-
 from marionette import ModalPython, Runtime
+
+modal = pytest.importorskip("modal")
 
 
 @pytest.mark.asyncio
@@ -61,6 +61,7 @@ async def test_cancelled_startup_reclaims_its_sandbox(monkeypatch, repeat_cancel
     monkeypatch.setattr(modal.Sandbox.from_name, "aio", from_name)
 
     async with Runtime() as runtime:
+
         async def open_session():
             async with runtime.session(executor=ModalPython()):
                 pytest.fail("cancelled startup entered a session")

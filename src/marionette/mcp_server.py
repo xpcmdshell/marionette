@@ -9,9 +9,10 @@ from typing import Any
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import CallToolResult, TextContent
 
-from marionette.agent_tool import CodeExecutionTool, TOOL_TIMEOUT_SECONDS, _validated_timeout
+from marionette.agent_tool import TOOL_TIMEOUT_SECONDS, CodeExecutionTool, _validated_timeout
 from marionette.client import RuntimeClient
 from marionette.guest import decode_wire, encode_wire
+
 
 class BearerAuthMiddleware:
     """Small ASGI boundary for a static deployment bearer token."""
@@ -32,17 +33,23 @@ class BearerAuthMiddleware:
             if scope["type"] == "websocket":
                 await send({"type": "websocket.close", "code": 4401})
                 return
-            body = json.dumps({"error": {"kind": "unauthorized", "message": "Bearer authentication required"}}).encode()
+            body = json.dumps(
+                {"error": {"kind": "unauthorized", "message": "Bearer authentication required"}}
+            ).encode()
             await send(
                 {
                     "type": "http.response.start",
                     "status": 401,
-                    "headers": [(b"content-type", b"application/json"), (b"www-authenticate", b"Bearer")],
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"www-authenticate", b"Bearer"),
+                    ],
                 }
             )
             await send({"type": "http.response.body", "body": body})
             return
         await self.app(scope, receive, send)
+
 
 class _ExecutionSession:
     """Serialize execution and replacement so no call uses a closing interpreter."""
@@ -59,7 +66,8 @@ class _ExecutionSession:
         async with self.lock:
             await self._close()
             self.session = (
-                self.runtime.session() if isinstance(self.runtime, RuntimeClient)
+                self.runtime.session()
+                if isinstance(self.runtime, RuntimeClient)
                 else self.runtime.session(executor=self.executor)
             )
             await self.session.start()
@@ -68,7 +76,9 @@ class _ExecutionSession:
     async def run(self, code: str) -> dict[str, Any]:
         async with self.lock:
             if self.tool is None:
-                raise RuntimeError("No interpreter is available; call reset_session to start a new session")
+                raise RuntimeError(
+                    "No interpreter is available; call reset_session to start a new session"
+                )
             return await self.tool(code=code)
 
     async def _close(self) -> None:
@@ -176,7 +186,9 @@ def create_mcp_server(
     async def search_tools(query: str, limit: int = 10) -> list[dict[str, Any]]:
         return encode_wire(await runtime_or_client.tools.search(query, limit=limit))
 
-    @server.tool(name="call_tool", description="Call a runtime tool through the host policy boundary.")
+    @server.tool(
+        name="call_tool", description="Call a runtime tool through the host policy boundary."
+    )
     async def call_tool(name: str, arguments: dict[str, Any] | None = None) -> Any:
         return encode_wire(await runtime_or_client.tools.call(name, decode_wire(arguments)))
 
@@ -199,7 +211,11 @@ def create_mcp_server(
         description: str = "",
         tags: list[str] | None = None,
     ) -> dict[str, Any]:
-        return encode_wire(await runtime_or_client.workflows.create(name, source, description=description, tags=tags or ()))
+        return encode_wire(
+            await runtime_or_client.workflows.create(
+                name, source, description=description, tags=tags or ()
+            )
+        )
 
     @server.tool(name="update_workflow", description="Update a persisted workflow.")
     async def update_workflow(
@@ -209,13 +225,15 @@ def create_mcp_server(
         tags: list[str] | None = None,
         expected_version: int | None = None,
     ) -> dict[str, Any]:
-        return encode_wire(await runtime_or_client.workflows.update(
-            name,
-            source=source,
-            description=description,
-            tags=tags,
-            expected_version=expected_version,
-        ))
+        return encode_wire(
+            await runtime_or_client.workflows.update(
+                name,
+                source=source,
+                description=description,
+                tags=tags,
+                expected_version=expected_version,
+            )
+        )
 
     @server.tool(name="history_workflow", description="List workflow revisions.")
     async def history_workflow(name: str) -> list[dict[str, Any]]:
@@ -227,7 +245,9 @@ def create_mcp_server(
 
     @server.tool(name="import_workflow", description="Import a workflow record.")
     async def import_workflow(record: dict[str, Any], overwrite: bool = False) -> dict[str, Any]:
-        return encode_wire(await runtime_or_client.workflows.import_workflow(record, overwrite=overwrite))
+        return encode_wire(
+            await runtime_or_client.workflows.import_workflow(record, overwrite=overwrite)
+        )
 
     @server.tool(name="delete_workflow", description="Delete a persisted workflow.")
     async def delete_workflow(name: str) -> bool:
@@ -237,14 +257,21 @@ def create_mcp_server(
     async def list_artifacts() -> list[dict[str, Any]]:
         return encode_wire(await runtime_or_client.artifacts.list())
 
-    @server.tool(name="search_artifacts", description="Match artifact names with Python glob patterns (case-sensitive, / separates paths, ** includes nested paths and hidden names). Returns metadata in name order. Example: reports/**/*.pdf.")
+    @server.tool(
+        name="search_artifacts",
+        description="Match artifact names with Python glob patterns (case-sensitive, / separates paths, ** includes nested paths and hidden names). Returns metadata in name order. Example: reports/**/*.pdf.",
+    )
     async def search_artifacts(
         pattern: str = "**",
         prefix: str | None = None,
         metadata: dict[str, Any] | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
-        return encode_wire(await runtime_or_client.artifacts.search(pattern, prefix=prefix, metadata=metadata, limit=limit))
+        return encode_wire(
+            await runtime_or_client.artifacts.search(
+                pattern, prefix=prefix, metadata=metadata, limit=limit
+            )
+        )
 
     @server.tool(name="get_artifact", description="Get artifact metadata.")
     async def get_artifact(name: str) -> dict[str, Any] | None:
@@ -261,7 +288,11 @@ def create_mcp_server(
         description: str = "",
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return encode_wire(await runtime_or_client.artifacts.save(name, decode_wire(data), description=description, metadata=metadata))
+        return encode_wire(
+            await runtime_or_client.artifacts.save(
+                name, decode_wire(data), description=description, metadata=metadata
+            )
+        )
 
     @server.tool(name="export_artifact", description="Export an artifact record.")
     async def export_artifact(name: str) -> dict[str, Any]:
@@ -269,7 +300,11 @@ def create_mcp_server(
 
     @server.tool(name="import_artifact", description="Import an artifact record.")
     async def import_artifact(record: dict[str, Any], overwrite: bool = False) -> dict[str, Any]:
-        return encode_wire(await runtime_or_client.artifacts.import_artifact(decode_wire(record), overwrite=overwrite))
+        return encode_wire(
+            await runtime_or_client.artifacts.import_artifact(
+                decode_wire(record), overwrite=overwrite
+            )
+        )
 
     @server.tool(name="delete_artifact", description="Delete an artifact.")
     async def delete_artifact(name: str) -> None:

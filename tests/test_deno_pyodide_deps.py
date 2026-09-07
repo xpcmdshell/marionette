@@ -5,11 +5,20 @@ from pathlib import Path
 
 import pytest
 
-from marionette import DependencyManager, FileDependencyStore, MemoryDependencyStore, Pyodide, Runtime, Sandbox
+from marionette import (
+    DependencyManager,
+    FileDependencyStore,
+    MemoryDependencyStore,
+    Pyodide,
+    Runtime,
+    Sandbox,
+)
 
 
 @pytest.mark.asyncio
-async def test_preconfigured_dependencies_can_sync_when_runtime_changes_are_disabled(tmp_path: Path) -> None:
+async def test_preconfigured_dependencies_can_sync_when_runtime_changes_are_disabled(
+    tmp_path: Path,
+) -> None:
     deps = DependencyManager(
         store=MemoryDependencyStore(["packaging"]),
         allow_runtime=False,
@@ -17,9 +26,11 @@ async def test_preconfigured_dependencies_can_sync_when_runtime_changes_are_disa
     runtime = Runtime(deps=deps)
 
     async with runtime:
-        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache", sandbox=Sandbox(network="deps-only"))) as session:
+        async with runtime.session(
+            executor=Pyodide(deno_dir=tmp_path / "deno-cache", sandbox=Sandbox(network="deps-only"))
+        ) as session:
             result = await session.run(
-                '''
+                """
 listed = await deps.list()
 sync_result = await deps.sync()
 
@@ -48,7 +59,7 @@ else:
     "remove_error": remove_error,
     "after_denied_changes": await deps.list(),
 }
-''',
+""",
                 timeout=120.0,
             )
 
@@ -68,9 +79,11 @@ async def test_runtime_dependencies_can_be_added_removed_and_validated(tmp_path:
     runtime = Runtime(deps=deps)
 
     async with runtime:
-        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache", sandbox=Sandbox(network="deps-only"))) as session:
+        async with runtime.session(
+            executor=Pyodide(deno_dir=tmp_path / "deno-cache", sandbox=Sandbox(network="deps-only"))
+        ) as session:
             result = await session.run(
-                '''
+                """
 added = await deps.add("PACKAGING")
 from packaging.version import parse
 parsed = str(parse("1.2.3"))
@@ -99,7 +112,7 @@ for spec in [
     "after_remove": after_remove,
     "validation_errors": validation_errors,
 }
-''',
+""",
                 timeout=120.0,
             )
 
@@ -128,12 +141,16 @@ async def test_file_dependency_store_persists_across_independent_runtimes(tmp_pa
     )
     writer = Runtime(deps=writer_deps)
     async with writer:
-        async with writer.session(executor=Pyodide(deno_dir=tmp_path / "writer-deno-cache", sandbox=Sandbox(network="deps-only"))) as session:
+        async with writer.session(
+            executor=Pyodide(
+                deno_dir=tmp_path / "writer-deno-cache", sandbox=Sandbox(network="deps-only")
+            )
+        ) as session:
             written = await session.run(
-                '''
+                """
 await deps.add("packaging")
 await deps.list()
-''',
+""",
                 timeout=120.0,
             )
 
@@ -143,15 +160,19 @@ await deps.list()
     )
     reader = Runtime(deps=reader_deps)
     async with reader:
-        async with reader.session(executor=Pyodide(deno_dir=tmp_path / "reader-deno-cache", sandbox=Sandbox(network="deps-only"))) as session:
+        async with reader.session(
+            executor=Pyodide(
+                deno_dir=tmp_path / "reader-deno-cache", sandbox=Sandbox(network="deps-only")
+            )
+        ) as session:
             read = await session.run(
-                '''
+                """
 listed = await deps.list()
 sync_result = await deps.sync()
 status = await deps.status()
 from packaging.requirements import Requirement
 {"listed": listed, "name": Requirement("packaging").name, "failed": sync_result["failed"], "status": status}
-''',
+""",
                 timeout=120.0,
             )
 
@@ -164,13 +185,19 @@ from packaging.requirements import Requirement
     assert read.value["status"]["packages"] == ["packaging"]
     assert read.value["status"]["runtime_mutation"] == "disabled"
     assert (deps_path / "requirements.txt").read_text() == "packaging\n"
-    assert json.loads((deps_path / "requirements.lock.json").read_text())["packages"] == ["packaging"]
+    assert json.loads((deps_path / "requirements.lock.json").read_text())["packages"] == [
+        "packaging"
+    ]
 
 
 @pytest.mark.asyncio
 async def test_denied_package_download_never_reports_installation_success(tmp_path: Path) -> None:
-    async with Runtime(deps=DependencyManager(store=MemoryDependencyStore(["packaging"]), allow_runtime=False)) as runtime:
-        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "cache"), sync_deps=False) as session:
+    async with Runtime(
+        deps=DependencyManager(store=MemoryDependencyStore(["packaging"]), allow_runtime=False)
+    ) as runtime:
+        async with runtime.session(
+            executor=Pyodide(deno_dir=tmp_path / "cache"), sync_deps=False
+        ) as session:
             synced = await session.run("await deps.sync()", timeout=120)
             assert synced.status == "ok"
             assert synced.value["installed"] == []

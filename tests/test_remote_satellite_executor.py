@@ -2,19 +2,29 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
 import httpx
+import pytest
 
+from marionette import (
+    FileStorage,
+    LocalPython,
+    PythonToolProvider,
+    RemotePython,
+    Runtime,
+    RuntimeClient,
+    SatelliteServer,
+)
 from marionette.client import RemoteRuntimeError, RemoteRuntimeUnauthorizedError
 from marionette.executors.remote import RemoteUnauthorizedError
 
-from marionette import FileStorage, LocalPython, RemotePython, Runtime, RuntimeClient, SatelliteServer
-from marionette import PythonToolProvider
-
 
 @pytest.mark.asyncio
-async def test_remote_satellite_executor_runs_over_authenticated_http_with_persistent_sessions_and_storage(tmp_path: Path) -> None:
-    host_runtime = Runtime(storage=FileStorage(tmp_path / "storage", workspace_id="satellite", allow_runtime_deps=True))
+async def test_remote_satellite_executor_runs_over_authenticated_http_with_persistent_sessions_and_storage(
+    tmp_path: Path,
+) -> None:
+    host_runtime = Runtime(
+        storage=FileStorage(tmp_path / "storage", workspace_id="satellite", allow_runtime_deps=True)
+    )
     server = SatelliteServer(
         host_runtime,
         executor_factory=lambda: LocalPython(workdir=tmp_path / "satellite-work", venv="none"),
@@ -29,11 +39,11 @@ async def test_remote_satellite_executor_runs_over_authenticated_http_with_persi
             await session.start()
             async with session:
                 first = await session.run(
-                    '''
+                    """
 counter = globals().get("counter", 0) + 1
 await artifacts.save("value.txt", str(counter))
 counter
-''',
+""",
                 )
                 second = await session.run("counter", timeout=10.0)
 
@@ -84,7 +94,9 @@ async def test_runtime_client_enforces_auth_and_resource_limits(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_remote_python_worker_callbacks_use_initiating_runtime_capabilities(tmp_path: Path) -> None:
+async def test_remote_python_worker_callbacks_use_initiating_runtime_capabilities(
+    tmp_path: Path,
+) -> None:
     def echo(text: str) -> str:
         return text.upper()
 
@@ -99,7 +111,9 @@ async def test_remote_python_worker_callbacks_use_initiating_runtime_capabilitie
     await server.start()
     try:
         async with runtime:
-            async with runtime.session(executor=RemotePython(server.url, token="secret")) as session:
+            async with runtime.session(
+                executor=RemotePython(server.url, token="secret")
+            ) as session:
                 result = await session.run('await tools.app.echo(text="remote callback")')
     finally:
         await server.close()
@@ -107,9 +121,15 @@ async def test_remote_python_worker_callbacks_use_initiating_runtime_capabilitie
     assert result.status == "ok"
     assert result.value == "REMOTE CALLBACK"
 
+
 @pytest.mark.asyncio
 async def test_hosted_timeout_defaults_retire_and_release_session() -> None:
-    async with SatelliteServer(Runtime(), executor_factory=lambda: LocalPython(venv="none"), auth_token="secret", max_timeout=2) as server:
+    async with SatelliteServer(
+        Runtime(),
+        executor_factory=lambda: LocalPython(venv="none"),
+        auth_token="secret",
+        max_timeout=2,
+    ) as server:
         async with RuntimeClient.connect(server.url, token="secret") as client:
             async with client.session(timeout=0.05) as session:
                 session_id = session.id

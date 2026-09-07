@@ -35,7 +35,9 @@ def wait_for_port(port: int, process: subprocess.Popen[Any], *, timeout: float =
     while time.monotonic() < deadline:
         if process.poll() is not None:
             stdout, stderr = process.communicate(timeout=1)
-            raise AssertionError(f"process exited early with {process.returncode}\nstdout:\n{stdout}\nstderr:\n{stderr}")
+            raise AssertionError(
+                f"process exited early with {process.returncode}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            )
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.2):
                 return
@@ -45,7 +47,9 @@ def wait_for_port(port: int, process: subprocess.Popen[Any], *, timeout: float =
     raise AssertionError(f"timed out waiting for port {port}: {last_error}")
 
 
-def wait_for_json_url(url: str, *, headers: dict[str, str] | None = None, timeout: float = 30.0) -> dict[str, Any]:
+def wait_for_json_url(
+    url: str, *, headers: dict[str, str] | None = None, timeout: float = 30.0
+) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     last_error: Exception | None = None
     while time.monotonic() < deadline:
@@ -59,7 +63,9 @@ def wait_for_json_url(url: str, *, headers: dict[str, str] | None = None, timeou
     raise AssertionError(f"timed out waiting for {url}: {last_error}")
 
 
-def post_json(url: str, payload: dict[str, Any], *, headers: dict[str, str] | None = None) -> dict[str, Any]:
+def post_json(
+    url: str, payload: dict[str, Any], *, headers: dict[str, str] | None = None
+) -> dict[str, Any]:
     request = Request(
         url,
         data=json.dumps(payload).encode(),
@@ -81,7 +87,9 @@ def terminate_process(process: subprocess.Popen[Any]) -> None:
         process.wait(timeout=10)
 
 
-def run_module(*args: str, env: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+def run_module(
+    *args: str, env: dict[str, str] | None = None, cwd: Path | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-m", *args],
         check=True,
@@ -98,9 +106,13 @@ def docker_cmd() -> str:
     docker = shutil.which("docker")
     if docker is None:
         pytest.skip("Docker CLI is not installed")
-    completed = subprocess.run([docker, "info"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    completed = subprocess.run(
+        [docker, "info"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
     if completed.returncode != 0:
-        pytest.skip(f"Docker daemon is not available: {completed.stderr.strip() or completed.stdout.strip()}")
+        pytest.skip(
+            f"Docker daemon is not available: {completed.stderr.strip() or completed.stdout.strip()}"
+        )
     return docker
 
 
@@ -109,11 +121,19 @@ def redis_container(docker_cmd: str, request: pytest.FixtureRequest) -> Iterator
     image = "redis:7-alpine"
     name = f"marionette-e2e-redis-{request.node.name[:32].replace('_', '-')}-{os.getpid()}"
     port = free_port()
-    inspected = subprocess.run([docker_cmd, "image", "inspect", image], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    inspected = subprocess.run(
+        [docker_cmd, "image", "inspect", image],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     if inspected.returncode != 0:
-        pulled = subprocess.run([docker_cmd, "pull", image], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        pulled = subprocess.run(
+            [docker_cmd, "pull", image], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
         if pulled.returncode != 0:
-            pytest.skip(f"Redis image {image!r} is not available and could not be pulled: {pulled.stderr.strip()}")
+            pytest.skip(
+                f"Redis image {image!r} is not available and could not be pulled: {pulled.stderr.strip()}"
+            )
     container_id = subprocess.check_output(
         [
             docker_cmd,
@@ -132,7 +152,11 @@ def redis_container(docker_cmd: str, request: pytest.FixtureRequest) -> Iterator
         _wait_for_container_redis(docker_cmd, name)
         yield RedisContainer(url=f"redis://127.0.0.1:{port}/0", name=name)
     finally:
-        subprocess.run([docker_cmd, "rm", "-f", container_id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(
+            [docker_cmd, "rm", "-f", container_id],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
 
 def _wait_for_container_redis(docker: str, name: str) -> None:

@@ -148,7 +148,9 @@ class RuntimeClient:
             return
         await self._request("POST", f"/sessions/{quote(session._session_id, safe='')}/cancel", {})
 
-    async def _request(self, method: str, path: str, payload: dict[str, Any] | None) -> dict[str, Any]:
+    async def _request(
+        self, method: str, path: str, payload: dict[str, Any] | None
+    ) -> dict[str, Any]:
         if not self.is_running or self._http is None:
             raise RuntimeError("Enter RuntimeClient before using it")
         body = None if payload is None else encode_wire(payload)
@@ -156,16 +158,23 @@ class RuntimeClient:
         try:
             data = decode_wire(response.json())
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
-            raise RemoteRuntimeError(f"Invalid satellite response ({response.status_code})") from exc
+            raise RemoteRuntimeError(
+                f"Invalid satellite response ({response.status_code})"
+            ) from exc
         if not isinstance(data, dict):
             raise RemoteRuntimeError("Satellite response must be an object")
         if response.status_code == 401:
             error = dict(data.get("error") or {})
-            raise RemoteRuntimeUnauthorizedError(str(error.get("message") or "Bearer authentication required"))
+            raise RemoteRuntimeUnauthorizedError(
+                str(error.get("message") or "Bearer authentication required")
+            )
         if response.status_code >= 400:
             error = dict(data.get("error") or {})
             raise RemoteRuntimeError(
-                str(error.get("message") or f"Satellite request failed with HTTP {response.status_code}"),
+                str(
+                    error.get("message")
+                    or f"Satellite request failed with HTTP {response.status_code}"
+                ),
                 kind=str(error.get("kind") or "remote_error"),
             )
         return data
@@ -217,6 +226,7 @@ class RemoteSession:
 
     async def __aexit__(self, *_exc: object) -> None:
         await self.close()
+
     async def close(self) -> None:
         if self not in self.client._sessions:
             self._state = "closed"
@@ -224,6 +234,7 @@ class RemoteSession:
             return
         await self.client._delete_session(self)
         self._active = False
+
     async def cancel(self) -> None:
         if not self._active or not self.is_running:
             return
@@ -241,7 +252,9 @@ class RemoteSession:
         return collect_events(events)
 
     @asynccontextmanager
-    async def stream(self, code: str, *, timeout: float | None = None) -> AsyncIterator[AsyncIterator[RunEvent]]:
+    async def stream(
+        self, code: str, *, timeout: float | None = None
+    ) -> AsyncIterator[AsyncIterator[RunEvent]]:
         if not self.is_running:
             raise SessionClosedError("Remote session is not running; open a new session")
         if self._active:
@@ -252,7 +265,9 @@ class RemoteSession:
         try:
             websocket = await self.client._connect_stream(self)
             request_id = f"exec-{id(websocket)}"
-            await websocket.send(_wire_message({"type": "exec", "id": request_id, "code": code, "timeout": timeout}))
+            await websocket.send(
+                _wire_message({"type": "exec", "id": request_id, "code": code, "timeout": timeout})
+            )
 
             async def events() -> AsyncIterator[RunEvent]:
                 nonlocal finished
@@ -268,7 +283,11 @@ class RemoteSession:
                         event = RunEvent(
                             kind=str(message.get("kind") or ""),
                             data=dict(message.get("data") or {}),
-                            **({"timestamp": str(message["timestamp"])} if message.get("timestamp") else {}),
+                            **(
+                                {"timestamp": str(message["timestamp"])}
+                                if message.get("timestamp")
+                                else {}
+                            ),
                         )
                         if event.kind == "run.completed":
                             finished = True
@@ -321,7 +340,10 @@ class RemoteSession:
     ) -> Any:
         from marionette.agent_tool import CodeExecutionTool
 
-        return CodeExecutionTool(self, name=name, description=description, timeout=timeout, include_events=include_events)
+        return CodeExecutionTool(
+            self, name=name, description=description, timeout=timeout, include_events=include_events
+        )
+
 
 def _http_url(url: str) -> str:
     parsed = urlsplit(url)

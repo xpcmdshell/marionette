@@ -19,7 +19,9 @@ def _sdk():
     try:
         import modal
     except ImportError as exc:
-        raise ImportError('ModalPython requires the optional SDK: pip install "marionette[modal]"') from exc
+        raise ImportError(
+            'ModalPython requires the optional SDK: pip install "marionette[modal]"'
+        ) from exc
     return modal
 
 
@@ -44,7 +46,9 @@ async def _terminate(sandbox: Any) -> None:
             async with asyncio.timeout(10):
                 await sandbox.detach.aio()
     except Exception as exc:
-        raise RemoteError(f"Modal sandbox cleanup failed for {sandbox.object_id}; termination may be unconfirmed: {exc}") from exc
+        raise RemoteError(
+            f"Modal sandbox cleanup failed for {sandbox.object_id}; termination may be unconfirmed: {exc}"
+        ) from exc
 
 
 class _ModalConnection:
@@ -80,7 +84,9 @@ class _ModalConnection:
             try:
                 chunk = await anext(self._stdout)
             except StopAsyncIteration:
-                raise EOFError(f"Modal worker {self._sandbox.object_id} exited: {self._diagnostics}") from None
+                raise EOFError(
+                    f"Modal worker {self._sandbox.object_id} exited: {self._diagnostics}"
+                ) from None
             self._buffer += chunk
         line, _, self._buffer = self._buffer.partition("\n")
         try:
@@ -127,23 +133,35 @@ class ModalPython:
         sdk = _sdk()
         app = await sdk.App.lookup.aio(self.app_name, create_if_missing=True, client=self.client)
         source = Path(__file__).resolve().parent
-        image = self.image if self.image is not None else sdk.Image.debian_slim(python_version="3.12")
+        image = (
+            self.image if self.image is not None else sdk.Image.debian_slim(python_version="3.12")
+        )
         image = (
             image.add_local_file(source.parent / "guest.py", "/opt/marionette/guest.py", copy=True)
-            .add_local_file(source / "local_worker.py", "/opt/marionette/executors/local_worker.py", copy=True)
+            .add_local_file(
+                source / "local_worker.py", "/opt/marionette/executors/local_worker.py", copy=True
+            )
             .workdir("/work")
         )
         name = f"marionette-{uuid4().hex}"
         try:
             sandbox = await sdk.Sandbox.create.aio(
-                app=app, name=name, image=image,
-                cpu=self.cpu, memory=self.memory, timeout=self.sandbox_timeout,
-                block_network=self.block_network, client=self.client,
+                app=app,
+                name=name,
+                image=image,
+                cpu=self.cpu,
+                memory=self.memory,
+                timeout=self.sandbox_timeout,
+                block_network=self.block_network,
+                client=self.client,
             )
         except BaseException as opening_error:
+
             async def reclaim() -> None:
                 async with asyncio.timeout(60):
-                    allocated = await sdk.Sandbox.from_name.aio(self.app_name, name, client=self.client)
+                    allocated = await sdk.Sandbox.from_name.aio(
+                        self.app_name, name, client=self.client
+                    )
                 await _terminate(allocated)
 
             try:
@@ -158,8 +176,11 @@ class ModalPython:
         try:
             # Entrypoint stdout is a truncated log stream, not a lossless transport.
             process = await sandbox.exec.aio(
-                "python", "-u", "/opt/marionette/executors/local_worker.py",
-                timeout=self.sandbox_timeout, text=True,
+                "python",
+                "-u",
+                "/opt/marionette/executors/local_worker.py",
+                timeout=self.sandbox_timeout,
+                text=True,
             )
             return _ModalConnection(sandbox, process)
         except BaseException:

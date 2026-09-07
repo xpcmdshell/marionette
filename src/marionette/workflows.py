@@ -7,13 +7,12 @@ import os
 import re
 import shutil
 import time
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
-
 
 _RESERVED_WORKFLOW_NAMES = {
     "call",
@@ -98,17 +97,13 @@ class Workflow:
 
 @runtime_checkable
 class WorkflowStore(Protocol):
-    def save(self, workflow: Workflow) -> None:
-        ...
+    def save(self, workflow: Workflow) -> None: ...
 
-    def load(self, name: str) -> Workflow | None:
-        ...
+    def load(self, name: str) -> Workflow | None: ...
 
-    def delete(self, name: str) -> bool:
-        ...
+    def delete(self, name: str) -> bool: ...
 
-    def list(self) -> list[Workflow]:
-        ...
+    def list(self) -> list[Workflow]: ...
 
 
 class MemoryWorkflowStore:
@@ -118,7 +113,11 @@ class MemoryWorkflowStore:
 
     def save(self, workflow: Workflow) -> None:
         self._workflows[workflow.name] = workflow
-        versions = [item for item in self._history.get(workflow.name, []) if item.version != workflow.version]
+        versions = [
+            item
+            for item in self._history.get(workflow.name, [])
+            if item.version != workflow.version
+        ]
         versions.append(workflow)
         versions.sort(key=lambda item: item.version)
         self._history[workflow.name] = versions
@@ -196,15 +195,23 @@ class FileWorkflowStore:
 
     def _save_unlocked(self, workflow: Workflow) -> None:
         (self.directory / f"{workflow.name}.py").write_text(workflow.source)
-        (self.directory / f"{workflow.name}.json").write_text(json.dumps(_workflow_metadata(workflow), indent=2))
+        (self.directory / f"{workflow.name}.json").write_text(
+            json.dumps(_workflow_metadata(workflow), indent=2)
+        )
         version_directory = self.versions_directory / workflow.name
         version_directory.mkdir(parents=True, exist_ok=True)
         (version_directory / f"v{workflow.version}.py").write_text(workflow.source)
-        (version_directory / f"v{workflow.version}.json").write_text(json.dumps(_workflow_metadata(workflow), indent=2))
+        (version_directory / f"v{workflow.version}.json").write_text(
+            json.dumps(_workflow_metadata(workflow), indent=2)
+        )
 
     def load(self, name: str, version: int | None = None) -> Workflow | None:
         self._validate_name(name)
-        path = self.directory / f"{name}.py" if version is None else self.versions_directory / name / f"v{version}.py"
+        path = (
+            self.directory / f"{name}.py"
+            if version is None
+            else self.versions_directory / name / f"v{version}.py"
+        )
         if not path.exists():
             return None
         metadata = self._load_metadata(name, version=version)
@@ -215,7 +222,9 @@ class FileWorkflowStore:
             tags=list(metadata.get("tags") or ()),
             version=int(metadata.get("version") or 1),
             created_at=str(metadata.get("created_at")) if metadata.get("created_at") else None,
-            provenance=dict(metadata.get("provenance") or {"source": "file", "created_by": "unknown"}),
+            provenance=dict(
+                metadata.get("provenance") or {"source": "file", "created_by": "unknown"}
+            ),
             validate_name=False,
         )
 
@@ -286,8 +295,7 @@ class FileWorkflowStore:
 
 @runtime_checkable
 class WorkflowSearch(Protocol):
-    def search(self, query: str, workflows: list[Workflow], *, limit: int) -> list[Workflow]:
-        ...
+    def search(self, query: str, workflows: list[Workflow], *, limit: int) -> list[Workflow]: ...
 
 
 class KeywordWorkflowSearch:
@@ -308,29 +316,24 @@ class KeywordWorkflowSearch:
 @runtime_checkable
 class EmbeddingProvider(Protocol):
     @property
-    def dimension(self) -> int:
-        ...
+    def dimension(self) -> int: ...
 
-    def embed(self, texts: Sequence[str]) -> list[list[float]]:
-        ...
+    def embed(self, texts: Sequence[str]) -> list[list[float]]: ...
 
-    def embed_query(self, query: str) -> list[float]:
-        ...
+    def embed_query(self, query: str) -> list[float]: ...
 
 
 @runtime_checkable
 class VectorStore(Protocol):
-    def get(self, *, workflow_name: str, part: str, fingerprint: str) -> list[float] | None:
-        ...
+    def get(self, *, workflow_name: str, part: str, fingerprint: str) -> list[float] | None: ...
 
-    def set(self, *, workflow_name: str, part: str, fingerprint: str, vector: Sequence[float]) -> None:
-        ...
+    def set(
+        self, *, workflow_name: str, part: str, fingerprint: str, vector: Sequence[float]
+    ) -> None: ...
 
-    def prune(self, valid_keys: set[tuple[str, str, str]]) -> None:
-        ...
+    def prune(self, valid_keys: set[tuple[str, str, str]]) -> None: ...
 
-    def list(self) -> list[dict[str, Any]]:
-        ...
+    def list(self) -> list[dict[str, Any]]: ...
 
 
 class MemoryVectorStore:
@@ -341,7 +344,9 @@ class MemoryVectorStore:
         value = self._entries.get((workflow_name, part, fingerprint))
         return None if value is None else list(value)
 
-    def set(self, *, workflow_name: str, part: str, fingerprint: str, vector: Sequence[float]) -> None:
+    def set(
+        self, *, workflow_name: str, part: str, fingerprint: str, vector: Sequence[float]
+    ) -> None:
         self._entries[(workflow_name, part, fingerprint)] = list(map(float, vector))
 
     def prune(self, valid_keys: set[tuple[str, str, str]]) -> None:
@@ -349,7 +354,12 @@ class MemoryVectorStore:
 
     def list(self) -> list[dict[str, Any]]:
         return [
-            {"workflow_name": name, "part": part, "fingerprint": fingerprint, "vector": list(vector)}
+            {
+                "workflow_name": name,
+                "part": part,
+                "fingerprint": fingerprint,
+                "vector": list(vector),
+            }
             for (name, part, fingerprint), vector in sorted(self._entries.items())
         ]
 
@@ -367,7 +377,9 @@ class FileVectorStore:
             return None
         return list(map(float, entry["vector"]))
 
-    def set(self, *, workflow_name: str, part: str, fingerprint: str, vector: Sequence[float]) -> None:
+    def set(
+        self, *, workflow_name: str, part: str, fingerprint: str, vector: Sequence[float]
+    ) -> None:
         entries = self._load()
         entries[_vector_key(workflow_name, part, fingerprint)] = {
             "workflow_name": workflow_name,
@@ -417,9 +429,13 @@ class EmbeddingWorkflowSearch:
             return []
         query_vector = self.embedder.embed_query(query)
         description_vectors = [
-            self._workflow_vector(workflow, part="description", text=workflow.description) for workflow in workflows
+            self._workflow_vector(workflow, part="description", text=workflow.description)
+            for workflow in workflows
         ]
-        source_vectors = [self._workflow_vector(workflow, part="source", text=workflow.source) for workflow in workflows]
+        source_vectors = [
+            self._workflow_vector(workflow, part="source", text=workflow.source)
+            for workflow in workflows
+        ]
         self._prune_cache(workflows)
         scored = []
         for workflow, description_vector, source_vector in zip(
@@ -428,10 +444,9 @@ class EmbeddingWorkflowSearch:
             source_vectors,
             strict=True,
         ):
-            score = (
-                self.description_weight * cosine_similarity(query_vector, description_vector)
-                + self.source_weight * cosine_similarity(query_vector, source_vector)
-            )
+            score = self.description_weight * cosine_similarity(
+                query_vector, description_vector
+            ) + self.source_weight * cosine_similarity(query_vector, source_vector)
             scored.append((score, workflow))
         scored.sort(key=lambda item: (-item[0], item[1].name))
         return [workflow for score, workflow in scored[:limit] if score > 0]
@@ -439,7 +454,9 @@ class EmbeddingWorkflowSearch:
     def _workflow_vector(self, workflow: Workflow, *, part: str, text: str) -> list[float]:
         fingerprint = _fingerprint(text)
         if self.vector_store is not None:
-            cached = self.vector_store.get(workflow_name=workflow.name, part=part, fingerprint=fingerprint)
+            cached = self.vector_store.get(
+                workflow_name=workflow.name, part=part, fingerprint=fingerprint
+            )
             if cached is not None and len(cached) == self.embedder.dimension:
                 return cached
         vector = self.embedder.embed([text])[0]
@@ -514,7 +531,9 @@ class WorkflowLibrary:
         description: str = "",
         tags: Sequence[str] = (),
     ) -> dict[str, Any]:
-        workflow = Workflow.from_source(name=name, source=source, description=description, tags=tags)
+        workflow = Workflow.from_source(
+            name=name, source=source, description=description, tags=tags
+        )
         self.store.save(workflow)
         return workflow.to_dict(include_source=False)
 
@@ -566,7 +585,11 @@ class WorkflowLibrary:
         return [_workflow_history_entry(workflow) for workflow in history]
 
     def export(self, name: str, *, version: int | None = None) -> dict[str, Any]:
-        workflow = _store_load_version(self.store, name, version) if version is not None else self.store.load(name)
+        workflow = (
+            _store_load_version(self.store, name, version)
+            if version is not None
+            else self.store.load(name)
+        )
         if workflow is None:
             suffix = f" version {version}" if version is not None else ""
             raise ValueError(f"Workflow not found: {name}{suffix}")
@@ -587,7 +610,9 @@ class WorkflowLibrary:
             tags=list(record.get("tags") or ()),
             version=int(record.get("version") or 1),
             created_at=str(record.get("created_at")) if record.get("created_at") else None,
-            provenance=dict(record.get("provenance") or {"source": "import", "created_by": "operator"}),
+            provenance=dict(
+                record.get("provenance") or {"source": "import", "created_by": "operator"}
+            ),
         )
         if current is not None and overwrite:
             replace = getattr(self.store, "replace", None)

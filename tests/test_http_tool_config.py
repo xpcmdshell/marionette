@@ -64,7 +64,9 @@ endpoints:
         runtime = Runtime(tools=load_tool_providers(tools_path))
 
         async with runtime:
-            async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            async with runtime.session(
+                executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            ) as session:
                 result = await session.run(
                     """
 callables = await tools.github.list()
@@ -136,7 +138,9 @@ endpoints:
         runtime = Runtime(tools=load_tool_providers(tools_path))
 
         async with runtime:
-            async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            async with runtime.session(
+                executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            ) as session:
                 result = await session.run("await tools.api.teapot()", timeout=20.0)
 
         assert result.status == "error"

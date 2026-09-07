@@ -63,7 +63,16 @@ def _redact_url(value: str) -> str:
     host = parsed.hostname or ""
     if parsed.port is not None:
         host = f"{host}:{parsed.port}"
-    return urlunparse((parsed.scheme, f"<redacted>@{host}", parsed.path, parsed.params, parsed.query, parsed.fragment))
+    return urlunparse(
+        (
+            parsed.scheme,
+            f"<redacted>@{host}",
+            parsed.path,
+            parsed.params,
+            parsed.query,
+            parsed.fragment,
+        )
+    )
 
 
 if __name__ == "__main__":

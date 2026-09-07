@@ -10,32 +10,34 @@ from marionette.workflows import FileWorkflowStore, WorkflowLibrary
 
 
 @pytest.mark.asyncio
-async def test_workflow_versions_expected_version_and_export_import_persist_from_base(tmp_path: Path) -> None:
+async def test_workflow_versions_expected_version_and_export_import_persist_from_base(
+    tmp_path: Path,
+) -> None:
     base = tmp_path / ".marionette"
     runtime = Runtime.from_base(base)
     async with runtime:
         created = await runtime.workflows.create(
             name="classify_ticket",
-            source='''async def run(title: str) -> str:
+            source="""async def run(title: str) -> str:
     return "general:" + title
-''',
+""",
             description="Classify support tickets.",
             tags=("support",),
         )
         updated = await runtime.workflows.update(
             "classify_ticket",
-            source='''async def run(title: str) -> str:
+            source="""async def run(title: str) -> str:
     return "urgent:" + title
-''',
+""",
             expected_version=created["version"],
         )
 
         with pytest.raises(RuntimeError, match="expected version 1"):
             await runtime.workflows.update(
                 "classify_ticket",
-                source='''async def run(title: str) -> str:
+                source="""async def run(title: str) -> str:
     return "stale"
-''',
+""",
                 expected_version=created["version"],
             )
 
@@ -47,15 +49,21 @@ async def test_workflow_versions_expected_version_and_export_import_persist_from
             overwrite=False,
         )
 
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "reopened-work", venv="none")) as session:
-            latest = await session.run('await workflows.classify_ticket(title="db down")', timeout=30.0)
-            legacy = await session.run('await workflows.classify_ticket_legacy(title="db down")', timeout=30.0)
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "reopened-work", venv="none")
+        ) as session:
+            latest = await session.run(
+                'await workflows.classify_ticket(title="db down")', timeout=30.0
+            )
+            legacy = await session.run(
+                'await workflows.classify_ticket_legacy(title="db down")', timeout=30.0
+            )
             agent_lifecycle = await session.run(
-                '''
+                """
 history = await workflows.history("classify_ticket")
 exported = await workflows.export("classify_ticket", version=2)
 {"versions": [item["version"] for item in history], "hash": exported["source_hash"]}
-''',
+""",
                 timeout=30.0,
             )
 
@@ -94,24 +102,34 @@ async def test_artifact_search_export_import_and_overwrite_controls(tmp_path: Pa
             metadata={"team": "ops", "tags": "quarterly"},
         )
         exported = await runtime.artifacts.export("reports/q1.json")
-        imported = await runtime.artifacts.import_artifact({**exported, "name": "archives/q1.json"}, overwrite=False)
+        imported = await runtime.artifacts.import_artifact(
+            {**exported, "name": "archives/q1.json"}, overwrite=False
+        )
 
         with pytest.raises(FileExistsError, match="Artifact already exists"):
-            await runtime.artifacts.import_artifact({**exported, "name": "archives/q1.json"}, overwrite=False)
+            await runtime.artifacts.import_artifact(
+                {**exported, "name": "archives/q1.json"}, overwrite=False
+            )
 
         overwritten = await runtime.artifacts.import_artifact(
-            {**exported, "name": "archives/q1.json", "data": {"quarter": "q1", "status": "rechecked"}},
+            {
+                **exported,
+                "name": "archives/q1.json",
+                "data": {"quarter": "q1", "status": "rechecked"},
+            },
             overwrite=True,
         )
         loaded = await runtime.artifacts.load("archives/q1.json")
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             agent_lifecycle = await session.run(
-                '''
+                """
 matches = await artifacts.search("reports/*.json", prefix="reports/", metadata={"team": "ops", "tags": "quarterly"})
 exported = await artifacts.export("reports/q1.json")
 await artifacts.import_artifact({**exported, "name": "archives/q1-agent.json"}, overwrite=False)
 {"matches": [item["name"] for item in matches], "imported": await artifacts.load("archives/q1-agent.json")}
-''',
+""",
                 timeout=30.0,
             )
 
@@ -126,31 +144,34 @@ await artifacts.import_artifact({**exported, "name": "archives/q1-agent.json"}, 
         "imported": {"quarter": "q1", "status": "ok"},
     }
 
-def test_workflow_delete_removes_history_and_expected_version_checks_shared_file_state(tmp_path: Path) -> None:
+
+def test_workflow_delete_removes_history_and_expected_version_checks_shared_file_state(
+    tmp_path: Path,
+) -> None:
     store = FileWorkflowStore(tmp_path / "workflows")
     first = WorkflowLibrary(store=store)
     second = WorkflowLibrary(store=FileWorkflowStore(tmp_path / "workflows"))
 
     created = first.create(
         name="shared_update",
-        source='''async def run() -> str:
+        source="""async def run() -> str:
     return "one"
-''',
+""",
     )
     first.update(
         "shared_update",
-        source='''async def run() -> str:
+        source="""async def run() -> str:
     return "two"
-''',
+""",
         expected_version=created["version"],
     )
 
     with pytest.raises(RuntimeError, match="expected version 1, current version 2"):
         second.update(
             "shared_update",
-            source='''async def run() -> str:
+            source="""async def run() -> str:
     return "lost"
-''',
+""",
             expected_version=created["version"],
         )
 
@@ -160,13 +181,15 @@ def test_workflow_delete_removes_history_and_expected_version_checks_shared_file
         first.export("shared_update", version=1)
 
 
-def test_existing_workflows_named_like_new_lifecycle_methods_remain_readable(tmp_path: Path) -> None:
+def test_existing_workflows_named_like_new_lifecycle_methods_remain_readable(
+    tmp_path: Path,
+) -> None:
     workflow_dir = tmp_path / "workflows"
     workflow_dir.mkdir()
     (workflow_dir / "history.py").write_text(
-        '''async def run() -> str:
+        """async def run() -> str:
     return "legacy"
-'''
+"""
     )
 
     library = WorkflowLibrary(store=FileWorkflowStore(workflow_dir))
@@ -177,9 +200,9 @@ def test_existing_workflows_named_like_new_lifecycle_methods_remain_readable(tmp
     with pytest.raises(ValueError, match="Reserved workflow name"):
         library.create(
             name="export",
-            source='''async def run() -> str:
+            source="""async def run() -> str:
     return "new collision"
-''',
+""",
         )
 
 
@@ -187,24 +210,24 @@ def test_workflow_import_overwrite_replaces_prior_version_history(tmp_path: Path
     library = WorkflowLibrary(store=FileWorkflowStore(tmp_path / "workflows"))
     library.create(
         name="replace_me",
-        source='''async def run() -> str:
+        source="""async def run() -> str:
     return "old"
-''',
+""",
     )
     library.update(
         "replace_me",
-        source='''async def run() -> str:
+        source="""async def run() -> str:
     return "old-secret"
-''',
+""",
         expected_version=1,
     )
 
     imported = library.import_workflow(
         {
             "name": "replace_me",
-            "source": '''async def run() -> str:
+            "source": """async def run() -> str:
     return "new"
-''',
+""",
             "version": 1,
             "description": "Replacement workflow",
         },
@@ -224,15 +247,15 @@ def test_redis_workflow_store_preserves_and_replaces_lifecycle_history() -> None
 
     created = library.create(
         name="redis_flow",
-        source='''async def run() -> str:
+        source="""async def run() -> str:
     return "one"
-''',
+""",
     )
     library.update(
         "redis_flow",
-        source='''async def run() -> str:
+        source="""async def run() -> str:
     return "two"
-''',
+""",
         expected_version=created["version"],
     )
 
@@ -242,9 +265,9 @@ def test_redis_workflow_store_preserves_and_replaces_lifecycle_history() -> None
     library.import_workflow(
         {
             "name": "redis_flow",
-            "source": '''async def run() -> str:
+            "source": """async def run() -> str:
     return "replacement"
-''',
+""",
             "version": 1,
         },
         overwrite=True,
@@ -281,7 +304,10 @@ async def test_artifact_globs_respect_paths_and_filter_before_limiting() -> None
         ]
 
         filtered = await runtime.artifacts.search(
-            "**/*.pdf", prefix="reports/", metadata={"status": "final"}, limit=1,
+            "**/*.pdf",
+            prefix="reports/",
+            metadata={"status": "final"},
+            limit=1,
         )
         assert [item["name"] for item in filtered] == ["reports/.archive/genai-report-2017.pdf"]
         assert await runtime.artifacts.search("") == []

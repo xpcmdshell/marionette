@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import math
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -40,7 +40,9 @@ def main(argv: list[str] | None = None) -> None:
                 memory=args.memory,
                 cpus=args.cpus,
             )
-            sys.stdout.write(json.dumps({"base_url": plan.base_url, "argv": plan.argv()}, sort_keys=True) + "\n")
+            sys.stdout.write(
+                json.dumps({"base_url": plan.base_url, "argv": plan.argv()}, sort_keys=True) + "\n"
+            )
             return
         if args.command == "serve":
             validate_serve_args(args)
@@ -74,17 +76,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve.add_argument("--redis-prefix")
     serve.add_argument("--workspace-id")
-    serve.add_argument("--tools", action="append", type=Path, help="Additional YAML/JSON tool definition directory.")
+    serve.add_argument(
+        "--tools",
+        action="append",
+        type=Path,
+        help="Additional YAML/JSON tool definition directory.",
+    )
     serve.add_argument("--work-root", type=Path)
-    serve.add_argument("--venv", choices=("managed", "existing", "ephemeral", "none"), help="Local executor venv mode; defaults to 'managed'.")
+    serve.add_argument(
+        "--venv",
+        choices=("managed", "existing", "ephemeral", "none"),
+        help="Local executor venv mode; defaults to 'managed'.",
+    )
     serve.add_argument("--python", type=Path)
     serve.add_argument(
         "--startup-timeout",
         type=float,
         help="Executor startup deadline in seconds; defaults to 30 (local) or 120 (pyodide).",
     )
-    serve.add_argument("--deno-executable", help="Pyodide executor Deno binary; defaults to 'deno'.")
-    serve.add_argument("--deno-dir", type=Path, help="Deno cache directory for the Pyodide executor.")
+    serve.add_argument(
+        "--deno-executable", help="Pyodide executor Deno binary; defaults to 'deno'."
+    )
+    serve.add_argument(
+        "--deno-dir", type=Path, help="Deno cache directory for the Pyodide executor."
+    )
     serve.add_argument("--auth-token")
     serve.add_argument("--insecure-local-dev", action="store_true")
     serve.add_argument("--max-timeout", type=float)
@@ -105,7 +120,9 @@ def build_parser() -> argparse.ArgumentParser:
 def validate_serve_args(args: argparse.Namespace) -> None:
     args.auth_token = args.auth_token or os.environ.get("MARIONETTE_AUTH_TOKEN")
     args.redis_url = args.redis_url or os.environ.get("MARIONETTE_REDIS_URL")
-    args.redis_prefix = args.redis_prefix or os.environ.get("MARIONETTE_REDIS_PREFIX") or "marionette"
+    args.redis_prefix = (
+        args.redis_prefix or os.environ.get("MARIONETTE_REDIS_PREFIX") or "marionette"
+    )
     args.workspace_id = args.workspace_id or os.environ.get("MARIONETTE_WORKSPACE_ID") or "default"
     if not args.auth_token and not args.insecure_local_dev:
         raise ConfigError("satellite auth token is required unless --insecure-local-dev is set")
@@ -117,15 +134,23 @@ def validate_serve_args(args: argparse.Namespace) -> None:
         raise ConfigError(
             "an explicit executor is required: pass --executor local (native Python) or --executor pyodide (Deno sandbox)"
         )
-    if args.startup_timeout is not None and (not math.isfinite(args.startup_timeout) or args.startup_timeout <= 0):
+    if args.startup_timeout is not None and (
+        not math.isfinite(args.startup_timeout) or args.startup_timeout <= 0
+    ):
         raise ConfigError("--startup-timeout must be a finite positive number of seconds")
     if args.executor == "pyodide":
         if args.work_root is not None:
-            raise ConfigError("--work-root configures local worker files and cannot be combined with --executor pyodide")
+            raise ConfigError(
+                "--work-root configures local worker files and cannot be combined with --executor pyodide"
+            )
         if args.venv is not None or args.python is not None:
-            raise ConfigError("--venv and --python configure the local Python executor and cannot be combined with --executor pyodide")
+            raise ConfigError(
+                "--venv and --python configure the local Python executor and cannot be combined with --executor pyodide"
+            )
     elif args.deno_executable is not None or args.deno_dir is not None:
-        raise ConfigError("--deno-executable and --deno-dir configure the Pyodide executor and cannot be combined with --executor local")
+        raise ConfigError(
+            "--deno-executable and --deno-dir configure the Pyodide executor and cannot be combined with --executor local"
+        )
 
 
 async def serve(args: argparse.Namespace) -> None:
@@ -140,7 +165,9 @@ async def serve(args: argparse.Namespace) -> None:
         if path != auto_tool_path
     )
     base_providers = tuple(load_tool_providers(auto_tool_path))
-    extra_providers = tuple(provider for path in tool_paths for provider in load_tool_providers(path))
+    extra_providers = tuple(
+        provider for path in tool_paths for provider in load_tool_providers(path)
+    )
     health_providers = base_providers + extra_providers
     runtime = Runtime.from_base(base, storage=storage, tools=extra_providers)
 
@@ -171,7 +198,10 @@ async def serve(args: argparse.Namespace) -> None:
             "workspace_id": args.workspace_id,
             "storage": "redis" if args.redis_url else "file",
             "executor": args.executor,
-            "tools": {"count": len(health_providers), "namespaces": sorted({provider.namespace for provider in health_providers})},
+            "tools": {
+                "count": len(health_providers),
+                "namespaces": sorted({provider.namespace for provider in health_providers}),
+            },
         },
     )
     try:

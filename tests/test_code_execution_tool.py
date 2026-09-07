@@ -5,7 +5,13 @@ from typing import Any
 
 import pytest
 
-from marionette import CodeExecutionTool, LocalPython, PythonToolProvider, Runtime, SessionClosedError
+from marionette import (
+    CodeExecutionTool,
+    LocalPython,
+    PythonToolProvider,
+    Runtime,
+    SessionClosedError,
+)
 from marionette.agent_tool import serialize_run_result
 
 
@@ -14,7 +20,9 @@ def double(value: int) -> int:
 
 
 @pytest.mark.asyncio
-async def test_runtime_as_tool_exposes_framework_neutral_callable_with_persistent_session(tmp_path: Path) -> None:
+async def test_runtime_as_tool_exposes_framework_neutral_callable_with_persistent_session(
+    tmp_path: Path,
+) -> None:
     observed: list[tuple[str, dict[str, Any], str]] = []
 
     async def audit_middleware(request: Any, context: Any, call_next: Any) -> Any:
@@ -27,12 +35,18 @@ async def test_runtime_as_tool_exposes_framework_neutral_callable_with_persisten
     )
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             tool = session.as_tool(name="python_code", timeout=10.0)
             assert tool.name == "python_code"
 
-            first = await tool(code='counter = globals().get("counter", 0) + 1\nawait tools.math.double(value=21)')
-            second = await tool(code='counter = globals().get("counter", 0) + 1\n{"counter": counter}')
+            first = await tool(
+                code='counter = globals().get("counter", 0) + 1\nawait tools.math.double(value=21)'
+            )
+            second = await tool(
+                code='counter = globals().get("counter", 0) + 1\n{"counter": counter}'
+            )
             failed = await tool(code="1 / 0")
 
     assert first["status"] == "ok"
@@ -48,11 +62,15 @@ async def test_runtime_as_tool_exposes_framework_neutral_callable_with_persisten
 
 
 @pytest.mark.asyncio
-async def test_session_code_execution_tool_does_not_close_caller_owned_session(tmp_path: Path) -> None:
+async def test_session_code_execution_tool_does_not_close_caller_owned_session(
+    tmp_path: Path,
+) -> None:
     runtime = Runtime()
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             tool = session.as_tool(timeout=10.0)
             await tool(code="value = 7")
             assert session.is_running is True
@@ -73,7 +91,9 @@ async def test_agent_timeout_argument_is_rejected_and_tool_still_runs(tmp_path: 
     runtime = Runtime()
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             tool = session.as_tool()
 
             assert "timeout" not in tool.input_schema["properties"]
@@ -93,7 +113,9 @@ async def test_host_configured_deadline_times_out_and_retires_session(tmp_path: 
     runtime = Runtime()
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             tool = session.as_tool(timeout=0.05)
 
             timed_out = await tool(code="import time; time.sleep(5)")
@@ -106,14 +128,20 @@ async def test_host_configured_deadline_times_out_and_retires_session(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_serialized_payload_is_compact_by_default_and_events_are_opt_in(tmp_path: Path) -> None:
+async def test_serialized_payload_is_compact_by_default_and_events_are_opt_in(
+    tmp_path: Path,
+) -> None:
     runtime = Runtime()
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             result = await session.run('print("side effect")\n{"n": 6 * 7}', timeout=10.0)
             compact = await session.as_tool()(code='print("side effect")\n{"n": 6 * 7}')
-            diagnostic = await session.as_tool(include_events=True)(code='print("side effect")\n{"n": 6 * 7}')
+            diagnostic = await session.as_tool(include_events=True)(
+                code='print("side effect")\n{"n": 6 * 7}'
+            )
 
     assert result.status == "ok"
     assert result.value == {"n": 42}
@@ -127,6 +155,8 @@ async def test_serialized_payload_is_compact_by_default_and_events_are_opt_in(tm
     }
     assert compact == serialize_run_result(result)
     assert set(diagnostic) == set(compact) | {"events"}
-    assert [event["kind"] for event in diagnostic["events"]] == ["run.started", "stdout", "run.completed"]
-
-
+    assert [event["kind"] for event in diagnostic["events"]] == [
+        "run.started",
+        "stdout",
+        "run.completed",
+    ]

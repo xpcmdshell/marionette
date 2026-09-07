@@ -28,12 +28,35 @@ from marionette import (
 )
 from marionette.results import collect_events
 
-
 INCIDENTS = [
-    {"id": "INC-100", "service": "checkout", "severity": "sev1", "minutes": 42, "summary": "payment API saturation"},
-    {"id": "INC-101", "service": "checkout", "severity": "sev2", "minutes": 18, "summary": "cart cache misses"},
-    {"id": "INC-102", "service": "search", "severity": "sev2", "minutes": 25, "summary": "index lag"},
-    {"id": "INC-103", "service": "checkout", "severity": "sev1", "minutes": 33, "summary": "retry storm"},
+    {
+        "id": "INC-100",
+        "service": "checkout",
+        "severity": "sev1",
+        "minutes": 42,
+        "summary": "payment API saturation",
+    },
+    {
+        "id": "INC-101",
+        "service": "checkout",
+        "severity": "sev2",
+        "minutes": 18,
+        "summary": "cart cache misses",
+    },
+    {
+        "id": "INC-102",
+        "service": "search",
+        "severity": "sev2",
+        "minutes": 25,
+        "summary": "index lag",
+    },
+    {
+        "id": "INC-103",
+        "service": "checkout",
+        "severity": "sev1",
+        "minutes": 33,
+        "summary": "retry storm",
+    },
 ]
 
 
@@ -146,7 +169,11 @@ class RunbookServer:
                 payload = {
                     "service": service,
                     "owner": "payments-platform" if service == "checkout" else "search-platform",
-                    "first_steps": ["check error budget", "page service owner", "inspect recent deploys"],
+                    "first_steps": [
+                        "check error budget",
+                        "page service owner",
+                        "inspect recent deploys",
+                    ],
                 }
                 data = json.dumps(payload).encode()
                 self.send_response(HTTPStatus.OK)
@@ -214,9 +241,13 @@ async def build_resources(
         raise
 
     if worker_url is None:
-        executor_factory = lambda: LocalPython(workdir=workspace / "work", venv="none")
+
+        def executor_factory():
+            return LocalPython(workdir=workspace / "work", venv="none")
     else:
-        executor_factory = lambda: RemotePython(worker_url, token=auth_token)
+
+        def executor_factory():
+            return RemotePython(worker_url, token=auth_token)
 
     return ExampleResources(
         runtime=runtime,
@@ -486,17 +517,31 @@ async def async_main() -> None:
     parser.add_argument("--model", default="gpt-5")
     parser.add_argument("--remote-url", help="Connect to a hosted RuntimeClient.")
     parser.add_argument("--worker-url", help="Use RemotePython against a SatelliteServer worker.")
-    parser.add_argument("--auth-token", help="Bearer token for --remote-url, --worker-url, or --serve-satellite.")
-    parser.add_argument("--serve-satellite", action="store_true", help="Serve this example's Runtime and worker endpoints.")
+    parser.add_argument(
+        "--auth-token", help="Bearer token for --remote-url, --worker-url, or --serve-satellite."
+    )
+    parser.add_argument(
+        "--serve-satellite",
+        action="store_true",
+        help="Serve this example's Runtime and worker endpoints.",
+    )
     parser.add_argument("--host", default="127.0.0.1", help="Host for --serve-satellite.")
     parser.add_argument("--port", type=int, default=8765, help="Port for --serve-satellite.")
-    parser.add_argument("--redis-url", help="Use Redis for persistent artifacts, workflows, deps, and vectors.")
+    parser.add_argument(
+        "--redis-url", help="Use Redis for persistent artifacts, workflows, deps, and vectors."
+    )
     parser.add_argument("--redis-prefix", help="Redis key prefix.")
     parser.add_argument("--workspace-id", help="Persistent workspace ID.")
-    parser.add_argument("--smoke", action="store_true", help="Run the deterministic path without Copilot.")
+    parser.add_argument(
+        "--smoke", action="store_true", help="Run the deterministic path without Copilot."
+    )
     args = parser.parse_args()
 
-    if sum(value is not None for value in (args.remote_url, args.worker_url)) + int(args.serve_satellite) > 1:
+    if (
+        sum(value is not None for value in (args.remote_url, args.worker_url))
+        + int(args.serve_satellite)
+        > 1
+    ):
         parser.error("--remote-url, --worker-url, and --serve-satellite are mutually exclusive")
 
     auth_token = args.auth_token or _env("MARIONETTE_AUTH_TOKEN")

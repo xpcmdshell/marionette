@@ -78,17 +78,19 @@ def test_workflow_embedding_vectors_are_cached_across_library_instances(tmp_path
     assert [match["name"] for match in first_matches] == ["postmortem_writer"]
     assert sorted(first_embedder.embedded_texts) == sorted(
         [
-        "Prepare outage retrospectives for service reliability teams",
-        "async def run(service: str) -> str:\n    return service\n",
-        "Export billing records for finance review",
-        "async def run(account: str) -> str:\n    return account\n",
+            "Prepare outage retrospectives for service reliability teams",
+            "async def run(service: str) -> str:\n    return service\n",
+            "Export billing records for finance review",
+            "async def run(account: str) -> str:\n    return account\n",
         ]
     )
 
     second_embedder = CountingTopicEmbedder()
     second_library = WorkflowLibrary(
         store=FileWorkflowStore(workflows_path),
-        search=EmbeddingWorkflowSearch(embedder=second_embedder, vector_store=FileVectorStore(tmp_path / "vectors")),
+        search=EmbeddingWorkflowSearch(
+            embedder=second_embedder, vector_store=FileVectorStore(tmp_path / "vectors")
+        ),
     )
 
     second_matches = second_library.search("incident handoff", limit=1)
@@ -98,7 +100,9 @@ def test_workflow_embedding_vectors_are_cached_across_library_instances(tmp_path
     assert second_embedder.queries == ["incident handoff"]
 
 
-def test_workflow_embedding_cache_reindexes_changed_workflows_and_prunes_deleted_workflows(tmp_path) -> None:
+def test_workflow_embedding_cache_reindexes_changed_workflows_and_prunes_deleted_workflows(
+    tmp_path,
+) -> None:
     workflows_path = tmp_path / "workflows"
     vector_store = FileVectorStore(tmp_path / "vectors")
     embedder = CountingTopicEmbedder()
@@ -151,7 +155,9 @@ def test_file_storage_exposes_workspace_scoped_vector_store(tmp_path) -> None:
         source="async def run(service: str) -> str:\n    return service\n",
     )
 
-    assert [match["name"] for match in library.search("incident handoff", limit=1)] == ["postmortem_writer"]
+    assert [match["name"] for match in library.search("incident handoff", limit=1)] == [
+        "postmortem_writer"
+    ]
     assert (storage.vector_path / "workflow_vectors.json").exists()
     assert FileStorage(tmp_path / "storage", workspace_id="tenant-b").vector_store().list() == []
 

@@ -1,9 +1,17 @@
 from __future__ import annotations
 
 from pathlib import Path
+
 import pytest
 
-from marionette import FileStorage, LocalPython, PythonToolProvider, RunError, Runtime, SessionClosedError
+from marionette import (
+    FileStorage,
+    LocalPython,
+    PythonToolProvider,
+    RunError,
+    Runtime,
+    SessionClosedError,
+)
 
 
 def multiply(a: int, b: int) -> int:
@@ -15,7 +23,9 @@ async def test_runtime_stream_emits_run_lifecycle_and_run_collects_events(tmp_pa
     runtime = Runtime()
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             async with session.stream("21 * 2", timeout=10.0) as stream:
                 events = [event async for event in stream]
             result = await session.run("20 + 22", timeout=10.0)
@@ -34,24 +44,26 @@ async def test_runtime_stream_emits_output_events_and_run_aggregates_output(tmp_
     runtime = Runtime()
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             async with session.stream(
-                '''
+                """
 import sys
 print("first")
 print("problem", file=sys.stderr)
 "done"
-''',
+""",
                 timeout=10.0,
             ) as stream:
                 events = [event async for event in stream]
             result = await session.run(
-                '''
+                """
 import sys
 print("collected")
 print("warning", file=sys.stderr)
 123
-''',
+""",
                 timeout=10.0,
             )
 
@@ -63,7 +75,12 @@ print("warning", file=sys.stderr)
     assert result.value == 123
     assert result.stdout == "collected\n"
     assert result.stderr == "warning\n"
-    assert [event.kind for event in result.events] == ["run.started", "stdout", "stderr", "run.completed"]
+    assert [event.kind for event in result.events] == [
+        "run.started",
+        "stdout",
+        "stderr",
+        "run.completed",
+    ]
 
 
 @pytest.mark.asyncio
@@ -74,35 +91,48 @@ async def test_runtime_stream_emits_host_call_lifecycle_events(tmp_path: Path) -
     )
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             async with session.stream(
-                '''
+                """
 product = await tools.math.multiply(a=6, b=7)
 await artifacts.save("answer.txt", str(product))
 await deps.list()
 product
-''',
+""",
                 timeout=10.0,
             ) as stream:
                 events = [event async for event in stream]
 
     kinds = [event.kind for event in events]
     for operation in ("tools.call", "artifacts.save", "deps.list"):
-        assert kinds.index(f"{operation}.started") < kinds.index(f"{operation}.completed") < len(events) - 1
+        assert (
+            kinds.index(f"{operation}.started")
+            < kinds.index(f"{operation}.completed")
+            < len(events) - 1
+        )
     tool_started = next(event for event in events if event.kind == "tools.call.started")
     tool_completed = next(event for event in events if event.kind == "tools.call.completed")
     assert tool_started.data["request_id"] == tool_completed.data["request_id"]
-    assert tool_started.data["arguments"] == {"name": "math.multiply", "arguments": {"a": 6, "b": 7}}
+    assert tool_started.data["arguments"] == {
+        "name": "math.multiply",
+        "arguments": {"a": 6, "b": 7},
+    }
     assert events[-1].data["status"] == "ok"
     assert events[-1].data["value"] == 42
 
 
 @pytest.mark.asyncio
-async def test_runtime_stream_emits_failed_host_call_and_structured_execution_error(tmp_path: Path) -> None:
+async def test_runtime_stream_emits_failed_host_call_and_structured_execution_error(
+    tmp_path: Path,
+) -> None:
     runtime = Runtime(storage=FileStorage(tmp_path / "storage", workspace_id="errors"))
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             result = await session.run('await artifacts.load("missing.txt")', timeout=10.0)
 
     assert result.status == "error"
@@ -116,24 +146,30 @@ async def test_runtime_stream_emits_failed_host_call_and_structured_execution_er
 
 
 @pytest.mark.asyncio
-async def test_runtime_stream_reports_timeout_as_structured_completion_event(tmp_path: Path) -> None:
+async def test_runtime_stream_reports_timeout_as_structured_completion_event(
+    tmp_path: Path,
+) -> None:
     runtime = Runtime()
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "timed-out", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "timed-out", venv="none")
+        ) as session:
             result = await session.run(
-                '''
+                """
 import time
 time.sleep(10)
 "late"
-''',
+""",
                 timeout=0.2,
             )
             assert session.is_running is False
             with pytest.raises(SessionClosedError):
                 await session.run("5 * 5", timeout=10.0)
 
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "fresh", venv="none")) as replacement:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "fresh", venv="none")
+        ) as replacement:
             fresh = await replacement.run("5 * 5", timeout=10.0)
 
     assert result.status == "timeout"
@@ -149,8 +185,12 @@ async def test_early_stream_context_exit_cancels_and_retires_session(tmp_path: P
     runtime = Runtime()
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "early-close", venv="none")) as session:
-            async with session.stream("import time; print('started'); time.sleep(30)", timeout=60.0) as stream:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "early-close", venv="none")
+        ) as session:
+            async with session.stream(
+                "import time; print('started'); time.sleep(30)", timeout=60.0
+            ) as stream:
                 first = await anext(stream)
                 assert first.kind in {"run.started", "stdout"}
 
@@ -162,11 +202,15 @@ async def test_early_stream_context_exit_cancels_and_retires_session(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_raise_for_status_returns_none_on_success_and_preserves_full_result_on_failure(tmp_path: Path) -> None:
+async def test_raise_for_status_returns_none_on_success_and_preserves_full_result_on_failure(
+    tmp_path: Path,
+) -> None:
     runtime = Runtime()
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             ok = await session.run("6 * 7", timeout=10.0)
             assert ok.raise_for_status() is None
 

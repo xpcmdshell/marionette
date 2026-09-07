@@ -30,7 +30,9 @@ def read_secret(name: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_policy_middleware_records_approval_denial_and_policy_evidence(tmp_path: Path) -> None:
+async def test_policy_middleware_records_approval_denial_and_policy_evidence(
+    tmp_path: Path,
+) -> None:
     audit = AuditLog()
 
     def policy(request: Any, context: Any) -> PolicyDecision:
@@ -48,7 +50,9 @@ async def test_policy_middleware_records_approval_denial_and_policy_evidence(tmp
     )
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             allowed = await session.run('await tools.text.echo(text="safe")', timeout=10.0)
             denied = await session.run('await tools.secrets.read(name="token")', timeout=10.0)
 
@@ -79,7 +83,9 @@ async def test_policy_middleware_records_approval_denial_and_policy_evidence(tmp
 
 
 @pytest.mark.asyncio
-async def test_boundary_policy_middleware_guards_code_artifacts_workflows_and_deps(tmp_path: Path) -> None:
+async def test_boundary_policy_middleware_guards_code_artifacts_workflows_and_deps(
+    tmp_path: Path,
+) -> None:
     audit = AuditLog()
 
     def policy(request: BoundaryRequest, context: Any) -> PolicyDecision:
@@ -87,9 +93,13 @@ async def test_boundary_policy_middleware_guards_code_artifacts_workflows_and_de
         if request.name == "code.run" and "blocked execution" in str(request.arguments["code"]):
             return PolicyDecision.deny(rule_id="no-blocked-code", reason="blocked code execution")
         if request.name == "artifacts.save" and request.arguments.get("name") == "secret.json":
-            return PolicyDecision.deny(rule_id="no-secret-artifacts", reason="secret artifacts require approval")
+            return PolicyDecision.deny(
+                rule_id="no-secret-artifacts", reason="secret artifacts require approval"
+            )
         if request.name == "deps.add":
-            return PolicyDecision.deny(rule_id="locked-deps", reason="runtime dependency mutation is locked")
+            return PolicyDecision.deny(
+                rule_id="locked-deps", reason="runtime dependency mutation is locked"
+            )
         return PolicyDecision.allow(rule_id="allowed-boundary", reason="boundary action is allowed")
 
     def redact(request: BoundaryRequest) -> dict[str, Any]:
@@ -106,7 +116,9 @@ async def test_boundary_policy_middleware_guards_code_artifacts_workflows_and_de
     )
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             allowed = await session.run(
                 '''
 await artifacts.save("public.json", {"value": "ok"})
@@ -120,7 +132,9 @@ await workflows.create(
 ''',
                 timeout=10.0,
             )
-            denied_artifact = await session.run('await artifacts.save("secret.json", {"token": "secret-value"})', timeout=10.0)
+            denied_artifact = await session.run(
+                'await artifacts.save("secret.json", {"token": "secret-value"})', timeout=10.0
+            )
             denied_dep = await session.run('await deps.add("requests")', timeout=10.0)
             denied_code = await session.run('"blocked execution"', timeout=10.0)
 
@@ -148,7 +162,11 @@ await workflows.create(
     assert ("boundary.policy.denied", "deps.add") in kinds_by_action
     assert ("boundary.policy.denied", "code.run") in kinds_by_action
     assert all("secret-value" not in str(entry["arguments"]) for entry in entries)
-    assert any(entry["arguments"].get("data") == "<redacted>" for entry in entries if entry["action"] == "artifacts.save")
+    assert any(
+        entry["arguments"].get("data") == "<redacted>"
+        for entry in entries
+        if entry["action"] == "artifacts.save"
+    )
 
 
 @pytest.mark.asyncio
@@ -160,8 +178,12 @@ async def test_boundary_policy_middleware_guards_sdk_convenience_methods(tmp_pat
         if request.name == "artifacts.save" and request.arguments.get("name") == "secret.json":
             return PolicyDecision.deny(rule_id="no-sdk-secrets", reason="SDK artifact is sensitive")
         if request.name == "deps.add":
-            return PolicyDecision.deny(rule_id="locked-sdk-deps", reason="SDK dependency mutation is locked")
-        return PolicyDecision.allow(rule_id="allowed-sdk-boundary", reason="SDK boundary action is allowed")
+            return PolicyDecision.deny(
+                rule_id="locked-sdk-deps", reason="SDK dependency mutation is locked"
+            )
+        return PolicyDecision.allow(
+            rule_id="allowed-sdk-boundary", reason="SDK boundary action is allowed"
+        )
 
     runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="prod", allow_runtime_deps=True),
@@ -172,9 +194,9 @@ async def test_boundary_policy_middleware_guards_sdk_convenience_methods(tmp_pat
         public_artifact = await runtime.artifacts.save("public.json", {"value": "ok"})
         created_workflow = await runtime.workflows.create(
             name="sdk_summary",
-            source='''async def run() -> str:
+            source="""async def run() -> str:
     return "summary"
-''',
+""",
         )
         with pytest.raises(BoundaryPolicyDeniedError, match="no-sdk-secrets"):
             await runtime.artifacts.save("secret.json", {"token": "secret-value"})
@@ -183,17 +205,25 @@ async def test_boundary_policy_middleware_guards_sdk_convenience_methods(tmp_pat
 
     assert public_artifact["name"] == "public.json"
     assert created_workflow["name"] == "sdk_summary"
-    assert ("boundary.call.completed", "artifacts.save") in [(entry["kind"], entry["action"]) for entry in audit.entries()]
-    assert ("boundary.call.completed", "workflows.create") in [(entry["kind"], entry["action"]) for entry in audit.entries()]
-    assert ("boundary.policy.denied", "artifacts.save") in [(entry["kind"], entry["action"]) for entry in audit.entries()]
-    assert ("boundary.policy.denied", "deps.add") in [(entry["kind"], entry["action"]) for entry in audit.entries()]
+    assert ("boundary.call.completed", "artifacts.save") in [
+        (entry["kind"], entry["action"]) for entry in audit.entries()
+    ]
+    assert ("boundary.call.completed", "workflows.create") in [
+        (entry["kind"], entry["action"]) for entry in audit.entries()
+    ]
+    assert ("boundary.policy.denied", "artifacts.save") in [
+        (entry["kind"], entry["action"]) for entry in audit.entries()
+    ]
+    assert ("boundary.policy.denied", "deps.add") in [
+        (entry["kind"], entry["action"]) for entry in audit.entries()
+    ]
     assert all(entry["caller"] == "sdk" for entry in audit.entries())
 
 
-
-
 @pytest.mark.asyncio
-async def test_boundary_policy_middleware_guards_tools_before_tool_middleware(tmp_path: Path) -> None:
+async def test_boundary_policy_middleware_guards_tools_before_tool_middleware(
+    tmp_path: Path,
+) -> None:
     audit = AuditLog()
     tool_calls: list[str] = []
 
@@ -203,7 +233,9 @@ async def test_boundary_policy_middleware_guards_tools_before_tool_middleware(tm
 
     def policy(request: BoundaryRequest, _context: Any) -> PolicyDecision:
         if request.name == "tools.call" and request.arguments["name"] == "secrets.read":
-            return PolicyDecision.deny(rule_id="no-secret-tools", reason="secret tools require approval")
+            return PolicyDecision.deny(
+                rule_id="no-secret-tools", reason="secret tools require approval"
+            )
         return PolicyDecision.allow(rule_id="allowed-boundary", reason="boundary action is allowed")
 
     runtime = Runtime(
@@ -213,17 +245,23 @@ async def test_boundary_policy_middleware_guards_tools_before_tool_middleware(tm
     )
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             denied = await session.run("await tools.secrets.read()", timeout=10.0)
     assert denied.status == "error"
     assert denied.error is not None
     assert "no-secret-tools" in denied.error.message
     assert tool_calls == []
-    assert ("boundary.policy.denied", "tools.call") in [(entry["kind"], entry["action"]) for entry in audit.entries()]
+    assert ("boundary.policy.denied", "tools.call") in [
+        (entry["kind"], entry["action"]) for entry in audit.entries()
+    ]
 
 
 @pytest.mark.asyncio
-async def test_code_run_boundary_applies_once_on_cold_runtime_and_allows_rewrites(tmp_path: Path) -> None:
+async def test_code_run_boundary_applies_once_on_cold_runtime_and_allows_rewrites(
+    tmp_path: Path,
+) -> None:
     calls: list[str] = []
 
     async def rewrite_middleware(request: BoundaryRequest, context: Any, call_next: Any) -> Any:
@@ -238,7 +276,9 @@ async def test_code_run_boundary_applies_once_on_cold_runtime_and_allows_rewrite
 
     runtime = Runtime(middleware=[rewrite_middleware])
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             result = await session.run('"original"', timeout=10.0)
 
     assert result.status == "ok"
@@ -261,7 +301,9 @@ async def test_boundary_middleware_preserves_incremental_output() -> None:
         middleware=[pass_through],
     ) as runtime:
         async with runtime.session(executor=LocalPython(venv="none")) as session:
-            async with session.stream("print('ready'); await tools.control.wait(); 42", timeout=5) as events:
+            async with session.stream(
+                "print('ready'); await tools.control.wait(); 42", timeout=5
+            ) as events:
                 observed_output = False
                 async for event in events:
                     if event.kind == "stdout" and "ready" in event.data["text"]:
@@ -279,7 +321,9 @@ async def test_session_sync_deps_uses_boundary_policy(tmp_path: Path) -> None:
 
     def policy(request: BoundaryRequest, _context: Any) -> PolicyDecision:
         if request.name == "deps.sync":
-            return PolicyDecision.deny(rule_id="no-startup-sync", reason="startup dependency sync requires approval")
+            return PolicyDecision.deny(
+                rule_id="no-startup-sync", reason="startup dependency sync requires approval"
+            )
         return PolicyDecision.allow(rule_id="allowed-boundary", reason="boundary action is allowed")
 
     runtime = Runtime(
@@ -297,7 +341,9 @@ async def test_session_sync_deps_uses_boundary_policy(tmp_path: Path) -> None:
                 pass
 
     assert runtime.is_running is False
-    assert ("boundary.policy.denied", "deps.sync") in [(entry["kind"], entry["action"]) for entry in audit.entries()]
+    assert ("boundary.policy.denied", "deps.sync") in [
+        (entry["kind"], entry["action"]) for entry in audit.entries()
+    ]
 
 
 @pytest.mark.asyncio
@@ -312,7 +358,9 @@ async def test_boundary_denied_stream_preserves_run_lifecycle_events(tmp_path: P
     runtime = Runtime(middleware=[boundary_policy_middleware(policy, audit_log=audit)])
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             async with session.stream('"blocked"', timeout=10.0) as stream:
                 events = [event async for event in stream]
 

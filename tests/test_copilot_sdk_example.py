@@ -77,8 +77,16 @@ def test_copilot_sdk_example_smoke_path_exercises_marionette_features(tmp_path: 
     assert report["worst_service"] == "checkout"
     assert report["total_minutes_by_service"] == {"checkout": 93, "search": 25}
     assert report["runbook_owner"] == "payments-platform"
-    assert report["workflow_result"] == {"service": "checkout", "count": 3, "minutes": 93, "sev1": 2}
-    assert report["artifacts"] == ["checkout-incident-digest-raw.json", "checkout-incident-digest-report.json"]
+    assert report["workflow_result"] == {
+        "service": "checkout",
+        "count": 3,
+        "minutes": 93,
+        "sev1": 2,
+    }
+    assert report["artifacts"] == [
+        "checkout-incident-digest-raw.json",
+        "checkout-incident-digest-report.json",
+    ]
     assert "run.completed" in report["marionette_event_kinds"]
     assert {entry["tool"] for entry in report["audit_log"]} >= {
         "incidents.fetch_recent",
@@ -87,15 +95,20 @@ def test_copilot_sdk_example_smoke_path_exercises_marionette_features(tmp_path: 
     }
 
     storage = FileStorage(workspace / "storage")
-    assert {artifact["name"] for artifact in storage.artifact_store().list()} == set(report["artifacts"])
-    assert storage.artifact_store().load("checkout-incident-digest-report.json")["workflow_result"] == {
+    assert {artifact["name"] for artifact in storage.artifact_store().list()} == set(
+        report["artifacts"]
+    )
+    assert storage.artifact_store().load("checkout-incident-digest-report.json")[
+        "workflow_result"
+    ] == {
         "service": "checkout",
         "count": 3,
         "minutes": 93,
         "sev1": 2,
     }
-    assert [workflow["name"] for workflow in storage.workflow_library().list()] == ["incident_digest"]
-
+    assert [workflow["name"] for workflow in storage.workflow_library().list()] == [
+        "incident_digest"
+    ]
 
 
 def test_copilot_sdk_example_smoke_can_attach_to_external_redis_satellite(tmp_path: Path) -> None:
@@ -147,21 +160,37 @@ def test_copilot_sdk_example_smoke_can_attach_to_external_redis_satellite(tmp_pa
                 timeout=30,
             )
             report = json.loads(completed.stdout)
-            storage = RedisStorage(url=redis.url, prefix="copilot-tests", workspace_id="copilot-container-demo")
+            storage = RedisStorage(
+                url=redis.url, prefix="copilot-tests", workspace_id="copilot-container-demo"
+            )
             try:
-                assert report["workflow_result"] == {"service": "checkout", "count": 3, "minutes": 93, "sev1": 2}
-                assert storage.artifact_store().load("checkout-incident-digest-report.json")["runbook_owner"] == "payments-platform"
-                assert [workflow["name"] for workflow in storage.workflow_library().list()] == ["incident_digest"]
+                assert report["workflow_result"] == {
+                    "service": "checkout",
+                    "count": 3,
+                    "minutes": 93,
+                    "sev1": 2,
+                }
+                assert (
+                    storage.artifact_store().load("checkout-incident-digest-report.json")[
+                        "runbook_owner"
+                    ]
+                    == "payments-platform"
+                )
+                assert [workflow["name"] for workflow in storage.workflow_library().list()] == [
+                    "incident_digest"
+                ]
             finally:
                 storage.close()
         finally:
             if server.poll() is None:
                 server.terminate()
                 server.wait(timeout=5)
- 
+
 
 def _load_agent_module():
-    spec = importlib.util.spec_from_file_location("copilot_sdk_agent", Path("examples/copilot_sdk_agent/agent.py"))
+    spec = importlib.util.spec_from_file_location(
+        "copilot_sdk_agent", Path("examples/copilot_sdk_agent/agent.py")
+    )
     module = importlib.util.module_from_spec(spec)
     # agent.py uses dataclass(slots=True), which resolves the class's module
     # through sys.modules during class creation.
@@ -195,7 +224,13 @@ def test_copilot_example_startup_validates_auth_before_allocations(tmp_path: Pat
 @pytest.mark.parametrize("terminal", ["error", "shutdown", "aborted"])
 async def test_copilot_terminal_failure_survives_idle_and_closes_resources(terminal, monkeypatch):
     copilot = pytest.importorskip("copilot")
-    from copilot.generated.session_events import SessionErrorData, SessionIdleData, SessionShutdownData, ShutdownCodeChanges
+    from copilot.generated.session_events import (
+        SessionErrorData,
+        SessionIdleData,
+        SessionShutdownData,
+        ShutdownCodeChanges,
+    )
+
     from marionette import LocalPython, Runtime
 
     agent = _load_agent_module()
@@ -221,7 +256,9 @@ async def test_copilot_terminal_failure_survives_idle_and_closes_resources(termi
                 data = SessionShutdownData(
                     shutdown_type="error",
                     error_reason="worker crashed",
-                    code_changes=ShutdownCodeChanges(files_modified=[], lines_added=0, lines_removed=0),
+                    code_changes=ShutdownCodeChanges(
+                        files_modified=[], lines_added=0, lines_removed=0
+                    ),
                     model_metrics={},
                     session_start_time=0,
                     total_api_duration_ms=0,

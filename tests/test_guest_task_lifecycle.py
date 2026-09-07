@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+from pathlib import Path
 
 import pytest
 
 from marionette import (
     Executor,
+    LocalPython,
     PythonToolProvider,
     Runtime,
     SessionClosedError,
@@ -173,5 +176,82 @@ await started.wait()
 
         async with runtime.session(executor=interpreter_executor) as replacement:
             recovered = await replacement.run("6 * 7", timeout=15)
+            assert recovered.status == "ok", recovered.error
+            assert recovered.value == 42
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fatal_statement",
+    ["raise SystemExit", "raise KeyboardInterrupt", "raise GeneratorExit"],
+    ids=["system-exit", "keyboard-interrupt", "generator-exit"],
+)
+async def test_uncaught_fatal_exit_retires_native_session_and_runtime_recovers(
+    tmp_path: Path, fatal_statement: str
+) -> None:
+    async with Runtime() as runtime:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "fatal", python=sys.executable)
+        ) as session:
+            async with asyncio.timeout(10):
+                fatal = await session.run(fatal_statement, timeout=8)
+
+            assert fatal.status == "error"
+            assert fatal.error is not None
+            assert session.is_running is False
+            with pytest.raises(SessionClosedError):
+                await session.run("42")
+
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "replacement", python=sys.executable)
+        ) as replacement:
+            recovered = await replacement.run("6 * 7", timeout=10)
+            assert recovered.status == "ok", recovered.error
+            assert recovered.value == 42
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fatal_statement",
+    ["raise SystemExit", "raise GeneratorExit"],
+    ids=["system-exit", "generator-exit"],
+)
+async def test_fatal_exit_from_task_cleanup_retires_native_session(
+    tmp_path: Path, fatal_statement: str
+) -> None:
+    async with Runtime() as runtime:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "cleanup-fatal", python=sys.executable)
+        ) as session:
+            async with asyncio.timeout(10):
+                fatal = await session.run(
+                    f"""
+import asyncio
+started = asyncio.Event()
+
+async def background():
+    try:
+        started.set()
+        await asyncio.Event().wait()
+    finally:
+        {fatal_statement}
+
+asyncio.create_task(background())
+await started.wait()
+42
+""",
+                    timeout=8,
+                )
+
+            assert fatal.status == "error"
+            assert fatal.error is not None
+            assert session.is_running is False
+            with pytest.raises(SessionClosedError):
+                await session.run("42")
+
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "cleanup-replacement", python=sys.executable)
+        ) as replacement:
+            recovered = await replacement.run("6 * 7", timeout=10)
             assert recovered.status == "ok", recovered.error
             assert recovered.value == 42

@@ -248,6 +248,7 @@ async def _serve() -> None:
                     prepare_result=prepare_result,
                     emit=lambda _kind, _data: None,
                     artifact_path=os.path.join(os.getcwd(), ".marionette", "artifacts"),
+                    propagate_fatal_task_exceptions=True,
                 )
                 _write({"type": "ready", "id": request_id})
                 command = message = manifest = None
@@ -314,7 +315,16 @@ def main() -> None:
                 connection.makefile("rb") as _CONTROL_STDIN,
                 connection.makefile("wb") as _CONTROL_STDOUT,
             ):
-                asyncio.run(_serve())
+                runner = asyncio.Runner()
+                try:
+                    runner.run(_serve())
+                except BaseException:
+                    # Once the command loop escapes, the interpreter cannot be
+                    # reused. Closing the runner here can wait indefinitely for
+                    # the control reader blocked in the default executor.
+                    os._exit(1)
+                finally:
+                    runner.close()
     else:
         supervisor = _load_portable("_marionette_native_stdio", "executors/native_stdio.py")
         raise SystemExit(supervisor.run(Path(__file__).resolve(), _WIRE_MODULE))

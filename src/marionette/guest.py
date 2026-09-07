@@ -556,12 +556,16 @@ class Guest:
         prepare_result: Callable[[Any], Any],
         emit: Callable[[str, dict[str, Any]], Any] | None = None,
         artifact_path: str | pathlib.Path | None = None,
+        propagate_fatal_task_exceptions: bool = False,
     ) -> None:
         manifest = dict(manifest or {})
         self._host_call = host_call
         self._install_packages_callback = install_packages
         self._prepare_result = prepare_result
         self._emit_callback = emit or (lambda _kind, _data: None)
+        # Only native workers can fail-stop at an isolated process boundary.
+        # Pyodide keeps its existing behavior by leaving this disabled.
+        self._propagate_fatal_task_exceptions = bool(propagate_fatal_task_exceptions)
         self._globals: dict[str, Any] = {"__name__": "__marionette_guest__"}
         root = pathlib.Path(artifact_path or (pathlib.Path.cwd() / ".marionette" / "artifacts"))
         self.tools = _Tools(self, [dict(record) for record in list(manifest.get("tools") or [])])
@@ -610,7 +614,13 @@ class Guest:
                 return
             for task in pending:
                 task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            results = await asyncio.gather(*pending, return_exceptions=True)
+            if self._propagate_fatal_task_exceptions:
+                for result in results:
+                    if isinstance(result, BaseException) and not isinstance(
+                        result, (Exception, asyncio.CancelledError)
+                    ):
+                        raise result
             # Finalizers can create tasks of their own. Drain those before another run.
 
     async def _execute_code(self, code: str) -> Any:

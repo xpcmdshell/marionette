@@ -21,6 +21,93 @@ _DIAGNOSTIC_BYTES = 64 * 1024
 _HANDSHAKE_BYTES = 512
 _UTF8_ERRORS = "marionette_surrogatepass_replace"
 
+_WINDOWS_JOB_HANDLE: int | None = None
+
+
+def _bind_windows_process_tree() -> None:
+    """Make this supervisor and every descendant die with the supervisor."""
+    global _WINDOWS_JOB_HANDLE
+    if os.name != "nt" or _WINDOWS_JOB_HANDLE is not None:
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_ulonglong),
+            ("WriteOperationCount", ctypes.c_ulonglong),
+            ("OtherOperationCount", ctypes.c_ulonglong),
+            ("ReadTransferCount", ctypes.c_ulonglong),
+            ("WriteTransferCount", ctypes.c_ulonglong),
+            ("OtherTransferCount", ctypes.c_ulonglong),
+        ]
+
+    class _BasicLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _ExtendedLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _BasicLimitInformation),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = (
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    )
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.CreateJobObjectW(None, None)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    assigned = False
+    try:
+        limits = _ExtendedLimitInformation()
+        limits.BasicLimitInformation.LimitFlags = 0x00002000
+        if not kernel32.SetInformationJobObject(
+            handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not kernel32.AssignProcessToJobObject(handle, kernel32.GetCurrentProcess()):
+            raise ctypes.WinError(ctypes.get_last_error())
+        assigned = True
+    finally:
+        if not assigned:
+            kernel32.CloseHandle(handle)
+
+    # The handle is deliberately non-inherited and never closed explicitly.
+    # Windows closes it if the supervisor exits normally or is terminated,
+    # and JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE then kills every descendant. This
+    # remains effective after the supervisor is already gone without requiring
+    # a racy process enumeration by the host.
+    _WINDOWS_JOB_HANDLE = int(handle)
+
 
 def _surrogatepass_replace(error: UnicodeDecodeError) -> tuple[str, int]:
     """Preserve encoded surrogates, but make arbitrary native bytes printable."""
@@ -391,6 +478,7 @@ def _terminate(process: subprocess.Popen[bytes]) -> None:
 
 def run(worker: Path, wire: Any) -> int:
     """Run ``worker`` as an isolated guest and relay its framed protocol."""
+    _bind_windows_process_tree()
     token = secrets.token_urlsafe(32)
     writer = _PacketWriter(sys.stdout.buffer, wire)
 

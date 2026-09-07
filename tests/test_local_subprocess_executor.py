@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import os
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +17,54 @@ from marionette import FileStorage, LocalPython, PythonToolProvider, Runtime, Se
 
 def uppercase(text: str) -> str:
     return text.upper()
+
+
+_DESCENDANT_SERVER = """
+import socket
+import sys
+from pathlib import Path
+
+server = socket.socket()
+server.bind(("127.0.0.1", 0))
+server.listen()
+Path(sys.argv[1]).write_text(str(server.getsockname()[1]))
+while True:
+    connection, _ = server.accept()
+    connection.close()
+"""
+
+
+def _server_accepts(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+            return True
+    except OSError:
+        return False
+
+
+async def _wait_for_server(marker: Path, *, running: bool) -> int:
+    deadline = time.monotonic() + 10
+    port: int | None = None
+    while time.monotonic() < deadline:
+        if port is None:
+            try:
+                port = int(marker.read_text())
+            except (OSError, ValueError):
+                pass
+        if port is not None and _server_accepts(port) is running:
+            return port
+        await asyncio.sleep(0.05)
+    state = "accept connections" if running else "stop accepting connections"
+    raise AssertionError(f"server did not {state}")
+
+
+async def _wait_for_file(path: Path) -> None:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if path.is_file():
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"timed out waiting for {path.name}")
 
 
 @pytest.mark.asyncio
@@ -96,8 +148,8 @@ await asyncio.sleep(0)
 
     assert result.status == "ok"
     assert result.value == "done"
-    assert result.stdout == "hello stdout\n"
-    assert result.stderr == "hello stderr\n"
+    assert result.stdout == f"hello stdout{os.linesep}"
+    assert result.stderr == f"hello stderr{os.linesep}"
     assert error.status == "error"
     assert error.error.kind == "execution"
     assert "ZeroDivisionError" in error.error.traceback
@@ -133,8 +185,11 @@ persisted = 42
 
     assert result.status == "ok", result.error
     assert result.value == {"exit": 0, "input": ""}
-    assert result.stdout == "before\nchild input: ''\nMRN\x01\x00\ufffd\nnative \u20ac\nafter\n"
-    assert result.stderr == "child error\n"
+    assert result.stdout == (
+        f"before{os.linesep}child input: ''{os.linesep}"
+        f"MRN\x01\x00\ufffd\nnative \u20ac\nafter{os.linesep}"
+    )
+    assert result.stderr == f"child error{os.linesep}"
     assert continued.value == 42
 
 
@@ -191,7 +246,7 @@ child = subprocess.Popen(
 
     assert finished.status == "ok", finished.error
     assert finished.value == 0
-    assert finished.stdout == "child finished\n"
+    assert finished.stdout == f"child finished{os.linesep}"
 
 
 @pytest.mark.asyncio
@@ -386,3 +441,86 @@ time.sleep(10)
     assert "timed out" in timed_out.error.message
     assert restarted.status == "ok"
     assert restarted.value == 42
+
+
+@pytest.mark.parametrize("shutdown", ["close", "cancel", "timeout"])
+@pytest.mark.asyncio
+async def test_native_process_tree_lifetime_covers_blocking_guest_and_descendants(
+    tmp_path: Path,
+    shutdown: str,
+) -> None:
+    workdir = tmp_path / shutdown
+    workdir.mkdir()
+    descendant_marker = workdir / "descendant-port"
+    guest_marker = workdir / "guest-port"
+    blocking_marker = workdir / "blocking"
+
+    async with Runtime() as runtime:
+        session = runtime.session(executor=LocalPython(workdir=workdir, python=sys.executable))
+        await session.start()
+        launched = await session.run(
+            f"""
+import socket
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+guest_server = socket.socket()
+guest_server.bind(("127.0.0.1", 0))
+guest_server.listen()
+
+def accept_guest_connections():
+    while True:
+        connection, _ = guest_server.accept()
+        connection.close()
+
+threading.Thread(target=accept_guest_connections, daemon=True).start()
+Path({str(guest_marker)!r}).write_text(str(guest_server.getsockname()[1]))
+
+subprocess.Popen(
+    [sys.executable, "-c", {_DESCENDANT_SERVER!r}, {str(descendant_marker)!r}],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    close_fds=True,
+)
+"started"
+""",
+            timeout=10,
+        )
+        assert launched.status == "ok", launched.error
+
+        port = await _wait_for_server(descendant_marker, running=True)
+        guest_port = await _wait_for_server(guest_marker, running=True)
+        continued = await session.run("6 * 7", timeout=10)
+        assert continued.status == "ok", continued.error
+        assert continued.value == 42
+        assert _server_accepts(port), "descendant died at an execution boundary"
+        assert _server_accepts(guest_port), "guest died at an execution boundary"
+
+        running = asyncio.create_task(
+            session.run(
+                f"""
+import time
+from pathlib import Path
+
+Path({str(blocking_marker)!r}).write_text("started")
+time.sleep(60)
+""",
+                timeout=1 if shutdown == "timeout" else 30,
+            )
+        )
+        await _wait_for_file(blocking_marker)
+
+        if shutdown == "close":
+            await session.close()
+        elif shutdown == "cancel":
+            await session.cancel()
+
+        interrupted = await running
+        expected_status = "timeout" if shutdown == "timeout" else "interrupted"
+        assert interrupted.status == expected_status
+        assert session.is_running is False
+        await _wait_for_server(guest_marker, running=False)
+        await _wait_for_server(descendant_marker, running=False)

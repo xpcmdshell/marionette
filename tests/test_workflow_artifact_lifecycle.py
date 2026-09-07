@@ -89,7 +89,7 @@ async def test_artifact_search_export_import_and_overwrite_controls(tmp_path: Pa
         )
 
         matches = await runtime.artifacts.search(
-            "operations",
+            "reports/*.json",
             prefix="reports/",
             metadata={"team": "ops", "tags": "quarterly"},
         )
@@ -107,7 +107,7 @@ async def test_artifact_search_export_import_and_overwrite_controls(tmp_path: Pa
         async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
             agent_lifecycle = await session.run(
                 '''
-matches = await artifacts.search("operations", prefix="reports/", metadata={"team": "ops", "tags": "quarterly"})
+matches = await artifacts.search("reports/*.json", prefix="reports/", metadata={"team": "ops", "tags": "quarterly"})
 exported = await artifacts.export("reports/q1.json")
 await artifacts.import_artifact({**exported, "name": "archives/q1-agent.json"}, overwrite=False)
 {"matches": [item["name"] for item in matches], "imported": await artifacts.load("archives/q1-agent.json")}
@@ -255,3 +255,34 @@ def test_redis_workflow_store_preserves_and_replaces_lifecycle_history() -> None
         library.export("redis_flow", version=2)
     assert library.delete("redis_flow") is True
     assert library.history("redis_flow") == []
+
+
+@pytest.mark.asyncio
+async def test_artifact_globs_respect_paths_and_filter_before_limiting() -> None:
+    async with Runtime() as runtime:
+        for name, status in [
+            ("reports/nested/genai-report-2019.pdf", "final"),
+            ("reports/genai-report-2018.pdf", "draft"),
+            ("reports/.archive/genai-report-2017.pdf", "final"),
+            ("genai-report-2016.pdf", "final"),
+            ("reports/genai-report-2015.PDF", "final"),
+        ]:
+            await runtime.artifacts.save(name, b"report", metadata={"status": status})
+
+        direct = await runtime.artifacts.search("reports/*.pdf")
+        assert [item["name"] for item in direct] == ["reports/genai-report-2018.pdf"]
+
+        recursive = await runtime.artifacts.search("**/genai-report-201[0-9].pdf")
+        assert [item["name"] for item in recursive] == [
+            "genai-report-2016.pdf",
+            "reports/.archive/genai-report-2017.pdf",
+            "reports/genai-report-2018.pdf",
+            "reports/nested/genai-report-2019.pdf",
+        ]
+
+        filtered = await runtime.artifacts.search(
+            "**/*.pdf", prefix="reports/", metadata={"status": "final"}, limit=1,
+        )
+        assert [item["name"] for item in filtered] == ["reports/.archive/genai-report-2017.pdf"]
+        assert await runtime.artifacts.search("") == []
+        assert await runtime.artifacts.search("genai-report-2016") == []

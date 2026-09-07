@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import glob
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Self, TYPE_CHECKING
@@ -184,7 +186,7 @@ class Runtime:
         if method == "list":
             return store.list()
         if method == "search":
-            return _search_artifacts(store.list(), str(args.get("query") or ""), prefix=args.get("prefix"), metadata=dict(args.get("metadata") or {}), limit=args.get("limit"))
+            return _search_artifacts(store.list(), str(args.get("pattern", "**")), prefix=args.get("prefix"), metadata=dict(args.get("metadata") or {}), limit=args.get("limit"))
         if method == "delete":
             return store.delete(str(args["name"]))
         if method == "export":
@@ -237,24 +239,20 @@ class Runtime:
         raise ValueError(f"Unsupported dependency operation: {method}")
 
 
-def _tokens(text: str) -> set[str]:
-    return set(text.lower().replace(".", " ").replace("_", " ").split())
-
-
-def _search_artifacts(artifacts: list[dict[str, Any]], query: str, *, prefix: str | None, metadata: dict[str, Any], limit: int | None) -> list[dict[str, Any]]:
+def _search_artifacts(artifacts: list[dict[str, Any]], pattern: str, *, prefix: str | None, metadata: dict[str, Any], limit: int | None) -> list[dict[str, Any]]:
     if limit is not None and limit <= 0:
         return []
-    tokens = _tokens(query)
+    matcher = re.compile(glob.translate(pattern, recursive=True, include_hidden=True, seps="/"))
     matches = []
     for artifact in artifacts:
         name = str(artifact["name"])
         if prefix is not None and not name.startswith(prefix):
             continue
+        if matcher.match(name) is None:
+            continue
         actual = artifact.get("metadata") or {}
         if not all(value in actual[key] if isinstance(actual.get(key), list | tuple | set) else actual.get(key) == value for key, value in metadata.items()):
             continue
-        score = len(tokens & _tokens(f"{name} {artifact.get('description', '')} {' '.join(map(str, actual.values()))}")) if tokens else 1
-        if score:
-            matches.append((score, name, artifact))
-    matches.sort(key=lambda match: (-match[0], match[1]))
-    return [match[2] for match in matches[:limit]]
+        matches.append(artifact)
+    matches.sort(key=lambda artifact: artifact["name"])
+    return matches[:limit]

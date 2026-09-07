@@ -182,14 +182,14 @@ def create_mcp_server(
     async def list_artifacts() -> list[dict[str, Any]]:
         return encode_wire(await runtime_or_client.artifacts.list())
 
-    @server.tool(name="search_artifacts", description="Search stored artifacts.")
+    @server.tool(name="search_artifacts", description="Match artifact names with Python glob patterns (case-sensitive, / separates paths, ** includes nested paths and hidden names). Returns metadata in name order. Example: reports/**/*.pdf.")
     async def search_artifacts(
-        query: str = "",
+        pattern: str = "**",
         prefix: str | None = None,
         metadata: dict[str, Any] | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
-        return encode_wire(await runtime_or_client.artifacts.search(query, prefix=prefix, metadata=metadata, limit=limit))
+        return encode_wire(await runtime_or_client.artifacts.search(pattern, prefix=prefix, metadata=metadata, limit=limit))
 
     @server.tool(name="get_artifact", description="Get artifact metadata.")
     async def get_artifact(name: str) -> dict[str, Any] | None:

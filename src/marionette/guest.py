@@ -309,7 +309,7 @@ class _Artifacts:
 
     async def search(
         self,
-        query: str = "",
+        pattern: str = "**",
         prefix: str | None = None,
         metadata: dict[str, Any] | None = None,
         limit: int | None = None,
@@ -317,7 +317,7 @@ class _Artifacts:
         return await self._guest.call_host(
             "artifacts",
             "search",
-            {"query": query, "prefix": prefix, "metadata": dict(metadata or {}), "limit": limit},
+            {"pattern": pattern, "prefix": prefix, "metadata": dict(metadata or {}), "limit": limit},
         )
 
     async def get(self, name: str) -> Any:

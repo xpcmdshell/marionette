@@ -40,8 +40,9 @@ class Artifacts:
     async def list(self) -> list[dict[str, Any]]:
         return await self._call("artifacts", "list", {})
 
-    async def search(self, query: str = "", *, prefix: str | None = None, metadata: dict[str, Any] | None = None, limit: int | None = None) -> list[dict[str, Any]]:
-        return await self._call("artifacts", "search", {"query": query, "prefix": prefix, "metadata": metadata or {}, "limit": limit})
+    async def search(self, pattern: str = "**", *, prefix: str | None = None, metadata: dict[str, Any] | None = None, limit: int | None = None) -> list[dict[str, Any]]:
+        """Match names with Python glob patterns, recursively and including hidden names."""
+        return await self._call("artifacts", "search", {"pattern": pattern, "prefix": prefix, "metadata": metadata or {}, "limit": limit})
 
     async def get(self, name: str) -> dict[str, Any] | None:
         return await self._call("artifacts", "get", {"name": name})

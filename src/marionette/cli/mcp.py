@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import argparse
-import math
 import asyncio
+import math
 import os
 from pathlib import Path
 from typing import Any
 
 import uvicorn
+from marionette.agent_tool import TOOL_TIMEOUT_SECONDS
 from marionette.client import RuntimeClient
 from marionette.mcp_server import create_mcp_server, streamable_http_app
 from marionette.redis_storage import RedisStorage
@@ -29,6 +30,7 @@ REMOTE_INAPPLICABLE_FLAGS = (
     ("--venv", "venv"),
     ("--python", "python"),
     ("--startup-timeout", "startup_timeout"),
+    ("--dangerously-allow-runtime-deps", "dangerously_allow_runtime_deps"),
     ("--deno-executable", "deno_executable"),
     ("--deno-dir", "deno_dir"),
 )
@@ -79,8 +81,20 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         help=f"Executor startup deadline in seconds; defaults to {LOCAL_STARTUP_TIMEOUT:g} (local) or {PYODIDE_STARTUP_TIMEOUT:g} (pyodide).",
     )
+    parser.add_argument(
+        "--execution-timeout",
+        type=float,
+        default=TOOL_TIMEOUT_SECONDS,
+        help=f"Host-side code execution deadline in seconds; defaults to {TOOL_TIMEOUT_SECONDS:g}.",
+    )
     parser.add_argument("--deno-executable", help="Pyodide executor Deno binary; defaults to 'deno'.")
     parser.add_argument("--deno-dir", type=Path, help="Deno cache directory for the Pyodide executor.")
+    parser.add_argument(
+        "--dangerously-allow-runtime-deps",
+        action="store_true",
+        default=None,
+        help="Allow agents to modify runtime dependencies for a local workspace.",
+    )
     parser.add_argument("--transport", choices=("stdio", "http"), default="stdio")
     parser.add_argument("--host", help="HTTP host when --transport http is used; defaults to 127.0.0.1.")
     parser.add_argument("--port", type=int, help="HTTP port when --transport http is used; defaults to 8080.")
@@ -101,6 +115,8 @@ def validate_args(args: argparse.Namespace) -> None:
     """
     if args.startup_timeout is not None and (not math.isfinite(args.startup_timeout) or args.startup_timeout <= 0):
         raise ConfigError("--startup-timeout must be a finite positive number of seconds")
+    if not math.isfinite(args.execution_timeout) or args.execution_timeout <= 0:
+        raise ConfigError("--execution-timeout must be a finite positive number of seconds")
     if args.transport == "stdio":
         http_flags = [flag for flag, value in (
             ("--host", args.host), ("--port", args.port),
@@ -150,7 +166,7 @@ def runtime_from_args(args: argparse.Namespace) -> Runtime | RuntimeClient:
         base,
         storage=storage,
         tools=tuple(providers),
-        allow_runtime_deps=False,
+        allow_runtime_deps=args.dangerously_allow_runtime_deps is True,
     )
 
 
@@ -183,7 +199,7 @@ def _storage_from_args(args: argparse.Namespace) -> Any | None:
             url=args.redis,
             prefix=args.redis_prefix or "marionette",
             workspace_id=args.workspace_id or "default",
-            allow_runtime_deps=False,
+            allow_runtime_deps=args.dangerously_allow_runtime_deps is True,
         )
     return None
 
@@ -207,12 +223,12 @@ async def _serve(args: argparse.Namespace) -> None:
     try:
         if isinstance(runtime, RuntimeClient):
             async with runtime:
-                server = create_mcp_server(runtime)
+                server = create_mcp_server(runtime, execution_timeout=args.execution_timeout)
                 await _serve_transport(server, args)
             return
         await runtime.start()
         executor = executor_from_args(args)
-        server = create_mcp_server(runtime, executor=executor)
+        server = create_mcp_server(runtime, executor=executor, execution_timeout=args.execution_timeout)
         await _serve_transport(server, args)
     finally:
         if isinstance(runtime, Runtime):

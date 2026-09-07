@@ -101,11 +101,17 @@ await deps.add("httpx")
 import httpx
 ```
 
-Package availability, installation, filesystem access, and network access depend on the configured executor and host policy.
+Package availability, installation, filesystem access, and network access depend on the
+configured executor and host policy. Runtime dependency changes are disabled by default;
+package installation can execute third-party code, and `LocalPython` is native Python,
+not a sandbox. A remote host controls whether dependency changes are permitted.
 
 ## Handle failures
 
 - Check the execution result’s `status` and `error`. Ordinary Python exceptions do not reset the interpreter; earlier mutations or side effects may already have happened.
-- Host-enforced timeouts retire the session. Do not assume its variables survive or that retrying restores them.
+- Host-enforced timeouts retire the session. Do not assume its variables survive or that
+  retrying restores them. MCP clients can call `reset_session` after a timeout, or for a
+  deliberate reset, to close the old session and start a fresh interpreter; variables
+  and imports are lost, while persisted artifacts and workflows remain.
 - Await asynchronous work before finishing a call. Do not rely on background tasks continuing between executions.
 - Tool calls and artifact writes are not rolled back when later code fails. Check existing state before retrying operations with side effects.

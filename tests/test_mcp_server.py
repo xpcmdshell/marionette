@@ -167,3 +167,55 @@ def test_mcp_server_rejects_executor_for_runtime_client() -> None:
 
     with pytest.raises(ValueError, match="cannot be provided with a RuntimeClient"):
         create_mcp_server(client, executor=LocalPython(venv="none"))
+
+
+@pytest.mark.asyncio
+async def test_mcp_reset_discards_interpreter_state_but_preserves_workspace(tmp_path: Path) -> None:
+    async with Runtime(storage=FileStorage(tmp_path / "store")) as runtime:
+        server = create_mcp_server(runtime, executor=LocalPython(venv="none"))
+        async with create_connected_server_and_client_session(server) as client:
+            initialized = await client.call_tool("run_code", {"code": '''
+private_value = 23
+import fractions
+await artifacts.save("kept.json", {"value": private_value})
+await workflows.create("kept_flow", "async def run():\\n    return 42")
+'''})
+            assert not initialized.isError
+            reset = await client.call_tool("reset_session", {})
+            assert not reset.isError
+            observed = await client.call_tool("run_code", {"code": '''
+{
+    "variable": "private_value" in globals(),
+    "import": "fractions" in globals(),
+    "artifact": await artifacts.load("kept.json"),
+    "workflow": await workflows.invoke("kept_flow"),
+}
+'''})
+            assert _value(observed)["value"] == {
+                "variable": False, "import": False,
+                "artifact": {"value": 23}, "workflow": 42,
+            }
+
+
+@pytest.mark.asyncio
+async def test_mcp_deadline_requires_explicit_reset_and_survives_reset() -> None:
+    async with Runtime() as runtime:
+        server = create_mcp_server(runtime, executor=LocalPython(venv="none"), execution_timeout=0.2)
+        async with create_connected_server_and_client_session(server) as client:
+            timed_out = await client.call_tool("run_code", {"code": "import time; time.sleep(10)"})
+            assert timed_out.isError
+            assert _value(timed_out)["status"] == "timeout"
+            retired = await client.call_tool("run_code", {"code": "42"})
+            assert retired.isError
+            reset = await client.call_tool("reset_session", {})
+            assert not reset.isError
+            recovered = await client.call_tool("run_code", {"code": "6 * 7"})
+            assert _value(recovered)["value"] == 42
+            timed_out_again = await client.call_tool("run_code", {"code": "import time; time.sleep(10)"})
+            assert _value(timed_out_again)["status"] == "timeout"
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), True])
+def test_mcp_factory_rejects_invalid_execution_timeout(timeout: float) -> None:
+    with pytest.raises(ValueError, match="finite positive"):
+        create_mcp_server(Runtime(), executor=LocalPython(venv="none"), execution_timeout=timeout)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from importlib.resources import files
@@ -8,7 +9,7 @@ from typing import Any
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import CallToolResult, TextContent
 
-from marionette.agent_tool import CodeExecutionTool
+from marionette.agent_tool import CodeExecutionTool, TOOL_TIMEOUT_SECONDS, _validated_timeout
 from marionette.client import RuntimeClient
 from marionette.guest import decode_wire, encode_wire
 
@@ -43,10 +44,49 @@ class BearerAuthMiddleware:
             return
         await self.app(scope, receive, send)
 
+class _ExecutionSession:
+    """Serialize execution and replacement so no call uses a closing interpreter."""
+
+    def __init__(self, runtime: Any, executor: Any, timeout: float) -> None:
+        self.runtime = runtime
+        self.executor = executor
+        self.timeout = timeout
+        self.lock = asyncio.Lock()
+        self.session: Any = None
+        self.tool: CodeExecutionTool | None = None
+
+    async def reset(self) -> None:
+        async with self.lock:
+            await self._close()
+            self.session = (
+                self.runtime.session() if isinstance(self.runtime, RuntimeClient)
+                else self.runtime.session(executor=self.executor)
+            )
+            await self.session.start()
+            self.tool = CodeExecutionTool(self.session, timeout=self.timeout)
+
+    async def run(self, code: str) -> dict[str, Any]:
+        async with self.lock:
+            if self.tool is None:
+                raise RuntimeError("No interpreter is available; call reset_session to start a new session")
+            return await self.tool(code=code)
+
+    async def _close(self) -> None:
+        self.tool = None
+        if self.session is not None:
+            await self.session.close()
+            self.session = None
+
+    async def close(self) -> None:
+        async with self.lock:
+            await self._close()
+
+
 def create_mcp_server(
     runtime_or_client: Any,
     *,
     executor: Any | None = None,
+    execution_timeout: float = TOOL_TIMEOUT_SECONDS,
 ) -> FastMCP:
     """Create an SDK-backed MCP server over an already-open Runtime facade.
 
@@ -54,6 +94,7 @@ def create_mcp_server(
     to a silent default. A RuntimeClient omits it entirely because the hosted
     satellite selects its own executor.
     """
+    execution_timeout = _validated_timeout(execution_timeout)
     if isinstance(runtime_or_client, RuntimeClient):
         if executor is not None:
             raise ValueError(
@@ -70,11 +111,12 @@ def create_mcp_server(
     async def lifespan(_server: FastMCP):
         if not runtime_or_client.is_running:
             raise RuntimeError("Runtime must be opened before creating an MCP transport")
-        session = runtime_or_client.session() if isinstance(runtime_or_client, RuntimeClient) else runtime_or_client.session(executor=executor)
-        async with session as opened_session:
-            # One host-bound adapter per session: the 60s CodeExecutionTool
-            # default is the deadline, and the agent-facing schema stays code-only.
-            yield {"session": opened_session, "run_code": CodeExecutionTool(opened_session)}
+        execution = _ExecutionSession(runtime_or_client, executor, execution_timeout)
+        try:
+            await execution.reset()
+            yield {"execution": execution}
+        finally:
+            await execution.close()
 
     server = FastMCP(
         "marionette",
@@ -105,13 +147,26 @@ def create_mcp_server(
         ),
     )
     async def run_code(context: Context, code: str) -> CallToolResult:
-        tool: CodeExecutionTool = context.request_context.lifespan_context["run_code"]
-        payload = encode_wire(await tool(code=code))
+        execution: _ExecutionSession = context.request_context.lifespan_context["execution"]
+        payload = encode_wire(await execution.run(code))
         return CallToolResult(
             content=[TextContent(type="text", text=json.dumps(payload, separators=(",", ":")))],
             structuredContent=payload,
             isError=payload["status"] != "ok",
         )
+
+    @server.tool(
+        name="reset_session",
+        description=(
+            "Close the current Python interpreter and start a fresh session, including after a timeout. "
+            "Variables and imports are lost; persisted artifacts and workflows are retained. "
+            "Waits for any active run to finish. Does not retry prior code."
+        ),
+    )
+    async def reset_session(context: Context) -> dict[str, str]:
+        execution: _ExecutionSession = context.request_context.lifespan_context["execution"]
+        await execution.reset()
+        return {"status": "ok"}
 
     @server.tool(name="list_tools", description="List runtime tool namespaces and callables.")
     async def list_tools() -> list[dict[str, Any]]:

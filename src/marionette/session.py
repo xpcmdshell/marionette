@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import math
+import weakref
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Self
 from uuid import uuid4
 
@@ -16,6 +18,25 @@ if TYPE_CHECKING:
     from marionette.agent_tool import CodeExecutionTool
     from marionette.executors.base import Executor, WorkerConnection
     from marionette.runtime import Runtime
+
+_session_work: ContextVar[
+    tuple[tuple[weakref.ReferenceType[Session], weakref.ReferenceType[asyncio.Task[Any]]], ...]
+] = ContextVar("marionette_session_work", default=())
+
+
+def _check_shutdown_owner(owner: Session | Runtime) -> None:
+    for session_ref, task_ref in _session_work.get():
+        session, task = session_ref(), task_ref()
+        if (
+            session is not None
+            and task is not None
+            and not task.done()
+            and (session is owner or session.runtime is owner)
+        ):
+            raise RuntimeError(
+                "Session-owned work cannot synchronously shut down its own session or runtime; "
+                "request shutdown from the lifecycle owner"
+            )
 
 
 class SessionBusyError(RuntimeError):
@@ -50,6 +71,7 @@ class Session:
         self._sync_deps = sync_deps
         self._state = "new"
         self._connection: WorkerConnection | None = None
+        self._opening: asyncio.Task[WorkerConnection] | None = None
         self._reader: asyncio.Task[None] | None = None
         self._active: asyncio.Task[None] | None = None
         self._dispose_task: asyncio.Task[None] | None = None
@@ -85,7 +107,12 @@ class Session:
             self._state = "starting"
             try:
                 async with asyncio.timeout(_timeout(self.executor.startup_timeout)):
-                    self._connection = await self.executor.open()
+                    self._opening = asyncio.create_task(self._open())
+                    connection = await asyncio.shield(self._opening)
+                    if self._state != "starting":
+                        raise SessionClosedError("Session was closed during startup")
+                    self._connection = connection
+                    self._opening = None
                     self._reader = asyncio.create_task(self._read_messages())
                     reply = await self._request(
                         {
@@ -98,6 +125,8 @@ class Session:
                     )
                     if reply.get("type") != "ready":
                         raise RuntimeError(f"Worker initialization failed: {reply!r}")
+                    if self._state != "starting":
+                        raise SessionClosedError("Session was closed during initialization")
                     self._state = "open"
                     if self._sync_deps and self.runtime._deps.list():
                         result = await self.run(
@@ -114,11 +143,25 @@ class Session:
                                 "Preinstall the configured packages or permit package downloads in the executor. "
                                 "Use sync_deps=False only if you manage dependencies yourself."
                             )
+                if not self.is_running:
+                    raise SessionClosedError("Session was closed during dependency preparation")
                 self.runtime._sessions.add(self)
             except BaseException:
                 await self._retire()
                 raise
         return self
+
+    def _enter_work(self) -> None:
+        # These operations run in dedicated tasks. Their context follows nested
+        # tasks, so forwarding close() through create_task cannot hide a self-wait.
+        # Copied contexts must not extend the lifetime of completed owners.
+        task = asyncio.current_task()
+        assert task is not None
+        _session_work.set((*_session_work.get(), (weakref.ref(self), weakref.ref(task))))
+
+    async def _open(self) -> WorkerConnection:
+        self._enter_work()
+        return await self.executor.open()
 
     async def __aexit__(self, *_exc: object) -> None:
         await self.close()
@@ -180,6 +223,8 @@ class Session:
                 self._stderr = []
 
     async def cancel(self) -> None:
+        """Cancel active execution. Session-owned work must request this from its owner."""
+        _check_shutdown_owner(self)
         task = self._active
         if task is None or task.done():
             return
@@ -188,6 +233,8 @@ class Session:
         await asyncio.gather(task, return_exceptions=True)
 
     async def close(self) -> None:
+        """Reclaim the worker. Session-owned work must request shutdown from its owner."""
+        _check_shutdown_owner(self)
         task = self._active
         if task is not None and not task.done():
             task.cancel()
@@ -201,8 +248,18 @@ class Session:
         await _finish_cleanup(self._dispose_task)
 
     async def _dispose(self) -> None:
+        self._enter_work()
         self._state = "closed"
         connection, self._connection = self._connection, None
+        opening, self._opening = self._opening, None
+        if opening is not None:
+            opening.cancel()
+            try:
+                # Acquisition may finish after cancellation was requested. The
+                # result is still owned here even if start() never received it.
+                connection = await opening
+            except (asyncio.CancelledError, Exception):
+                pass
         if self._reader is not None:
             self._reader.cancel()
         tasks = tuple(self._host_tasks)
@@ -225,6 +282,7 @@ class Session:
     async def _execute(
         self, code: str, timeout: float | None, queue: asyncio.Queue[RunEvent | None]
     ) -> None:
+        self._enter_work()
         executed = False
         finished = False
         request = BoundaryRequest(
@@ -356,6 +414,7 @@ class Session:
                 future.set_result(message)
 
     async def _host_call(self, message: dict[str, Any], connection: WorkerConnection) -> None:
+        self._enter_work()
         target, method = str(message["target"]), str(message["method"])
         arguments = dict(message.get("kwargs") or {})
         data = {

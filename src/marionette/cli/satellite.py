@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import json
 import os
 import sys
@@ -10,6 +11,7 @@ from typing import Any
 from uuid import uuid4
 
 from marionette import ContainerRunPlan
+from marionette.executors.deno import Pyodide
 from marionette.executors.local import LocalPython
 from marionette.redis_storage import RedisStorage
 from marionette.runtime import Runtime
@@ -57,6 +59,11 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8080)
     serve.add_argument(
+        "--executor",
+        choices=("local", "pyodide"),
+        help="Executor for satellite worker sessions: 'local' (native Python) or 'pyodide' (Deno sandbox). Required.",
+    )
+    serve.add_argument(
         "--storage-root",
         type=Path,
         help="Local tool, configuration, and worker root; may be combined with --redis-url.",
@@ -69,8 +76,15 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--workspace-id")
     serve.add_argument("--tools", action="append", type=Path, help="Additional YAML/JSON tool definition directory.")
     serve.add_argument("--work-root", type=Path)
-    serve.add_argument("--venv", choices=("managed", "existing", "ephemeral", "none"), default="managed")
+    serve.add_argument("--venv", choices=("managed", "existing", "ephemeral", "none"), help="Local executor venv mode; defaults to 'managed'.")
     serve.add_argument("--python", type=Path)
+    serve.add_argument(
+        "--startup-timeout",
+        type=float,
+        help="Executor startup deadline in seconds; defaults to 30 (local) or 120 (pyodide).",
+    )
+    serve.add_argument("--deno-executable", help="Pyodide executor Deno binary; defaults to 'deno'.")
+    serve.add_argument("--deno-dir", type=Path, help="Deno cache directory for the Pyodide executor.")
     serve.add_argument("--auth-token")
     serve.add_argument("--insecure-local-dev", action="store_true")
     serve.add_argument("--max-timeout", type=float)
@@ -99,6 +113,19 @@ def validate_serve_args(args: argparse.Namespace) -> None:
         raise ConfigError("--auth-token and --insecure-local-dev are mutually exclusive")
     if args.storage_root is None and args.redis_url is None:
         raise ConfigError("--storage-root or --redis-url is required")
+    if args.executor is None:
+        raise ConfigError(
+            "an explicit executor is required: pass --executor local (native Python) or --executor pyodide (Deno sandbox)"
+        )
+    if args.startup_timeout is not None and (not math.isfinite(args.startup_timeout) or args.startup_timeout <= 0):
+        raise ConfigError("--startup-timeout must be a finite positive number of seconds")
+    if args.executor == "pyodide":
+        if args.work_root is not None:
+            raise ConfigError("--work-root configures local worker files and cannot be combined with --executor pyodide")
+        if args.venv is not None or args.python is not None:
+            raise ConfigError("--venv and --python configure the local Python executor and cannot be combined with --executor pyodide")
+    elif args.deno_executable is not None or args.deno_dir is not None:
+        raise ConfigError("--deno-executable and --deno-dir configure the Pyodide executor and cannot be combined with --executor local")
 
 
 async def serve(args: argparse.Namespace) -> None:
@@ -117,11 +144,18 @@ async def serve(args: argparse.Namespace) -> None:
     health_providers = base_providers + extra_providers
     runtime = Runtime.from_base(base, storage=storage, tools=extra_providers)
 
-    def executor_factory() -> LocalPython:
+    def executor_factory() -> Any:
+        if args.executor == "pyodide":
+            return Pyodide(
+                deno_executable=args.deno_executable or "deno",
+                deno_dir=args.deno_dir,
+                startup_timeout=120.0 if args.startup_timeout is None else args.startup_timeout,
+            )
         return LocalPython(
             workdir=work_root / f"worker-{uuid4().hex}",
-            venv=args.venv,
+            venv=args.venv or "managed",
             python=args.python,
+            startup_timeout=30.0 if args.startup_timeout is None else args.startup_timeout,
         )
 
     server = SatelliteServer(
@@ -136,6 +170,7 @@ async def serve(args: argparse.Namespace) -> None:
             "auth": "disabled-local-dev" if args.insecure_local_dev else "bearer-token",
             "workspace_id": args.workspace_id,
             "storage": "redis" if args.redis_url else "file",
+            "executor": args.executor,
             "tools": {"count": len(health_providers), "namespaces": sorted({provider.namespace for provider in health_providers})},
         },
     )

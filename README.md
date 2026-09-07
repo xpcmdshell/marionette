@@ -39,36 +39,135 @@ Runtime+Session API:
 uv run python examples/quickstart.py --workspace .marionette
 ```
 
-A minimal embedding looks like this:
+The recipes below build one application up in three steps. Every session names
+its executor explicitly; there is no default execution location.
+
+### 1. Two executions in one session
 
 ```python
+import asyncio
+
 from marionette import LocalPython, Runtime
 
 
-async def run() -> dict:
-    runtime = Runtime.from_base(".marionette", allow_runtime_deps=False)
+async def main() -> None:
+    runtime = Runtime()  # in-memory tools, artifacts, workflows, and dependencies
+    async with runtime:
+        async with runtime.session(executor=LocalPython()) as session:
+            result = await session.run("value = 2 + 2")
+            result.raise_for_status()
+            result = await session.run("value * 3")  # globals persist between executions
+            result.raise_for_status()
+            print(result.value)  # 24
+
+
+asyncio.run(main())
+```
+
+A run's `value` is the value of its final expression; printed output arrives
+separately as `stdout`. `raise_for_status()` returns `None` on success and raises
+the public `marionette.RunError` otherwise; the exception carries the full
+`result` for inspection.
+
+### 2. A Python tool provider, dependencies, and an explicit executor
+
+```python
+import asyncio
+
+from marionette import LocalPython, PythonToolProvider, Runtime
+
+
+async def current_status(service: str) -> dict:
+    return {"service": service, "state": "healthy"}
+
+
+async def main() -> None:
+    runtime = Runtime(
+        tools=[
+            PythonToolProvider(
+                namespace="ops",
+                functions={"current_status": current_status},
+            )
+        ],
+        deps=["packaging"],  # installed into the interpreter when the session starts
+    )
+    async with runtime:
+        async with runtime.session(executor=LocalPython()) as session:
+            result = await session.run(
+                """
+import packaging.version
+status = await tools.ops.current_status(service="checkout")
+{"service": status["service"], "state": status["state"], "major": packaging.version.Version("24.0").major}
+"""
+            )
+            result.raise_for_status()
+            print(result.value)
+
+
+asyncio.run(main())
+```
+
+Opening a session provisions configured dependencies by running `deps.sync()`
+inside the interpreter, bounded by the executor's startup deadline. Pass
+`sync_deps=False` to `runtime.session()` when you manage packages yourself or
+the executor has no package egress. A `deps=[...]` list is immutable to guest
+code; pass a `DependencyManager(allow_runtime=True)` when guests may change
+dependencies at runtime.
+
+### 3. Persistence and an agent tool
+
+```python
+import asyncio
+
+from marionette import FileStorage, LocalPython, Runtime
+
+
+async def main() -> None:
+    runtime = Runtime(storage=FileStorage(".marionette", layout="flat"))
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=".marionette/work", venv="managed"),
-            timeout=30,
+            executor=LocalPython(workdir=".marionette/work")
         ) as session:
             result = await session.run(
                 """
-message = "Hello from Marionette"
-slug = await tools.text.slugify(text=message)
-await artifacts.save("hello.json", {"message": message, "slug": slug})
-{"slug": slug, "artifact": await artifacts.load("hello.json")}
+await artifacts.save("hello.json", {"message": "Hello from Marionette"})
+await artifacts.save_file("input/notes.txt", name="notes.txt")  # bytes are read at the interpreter
+"stored"
 """
             )
-            if result.status != "ok":
-                raise RuntimeError(result.error.message if result.error else "execution failed")
-            return result.value
+            result.raise_for_status()
+
+            # Borrow the open session as an agent tool: shared interpreter and
+            # capabilities, host-owned deadline, and it never closes the session.
+            python_tool = session.as_tool()
+            payload = await python_tool(code="await artifacts.load('hello.json')")
+            print(payload["status"], payload["value"])
+
+
+asyncio.run(main())
 ```
 
-`Runtime.from_base()` configures `FileStorage(layout="flat")` under the supplied
-base directory and loads declarative tools from `base/tools`. It does not select an
-executor. Choose the executor when creating a session so the same application code
-can move between trusted native execution, Pyodide, Modal, and a remote worker.
+`Runtime()` keeps everything in memory for the life of the process. Supply
+`storage=`, or use `Runtime.from_base(".marionette")` to configure
+`FileStorage(layout="flat")` and load declarative tools from `base/tools`, when
+artifacts, workflows, dependency configuration, and vector indexes must outlive
+the process. Storage a caller supplies is never closed by the runtime.
+
+### Manual session lifecycle
+
+The async context manager is the recommended form; it delegates to `start()`
+and `close()`. Drive them directly when a framework owns the surrounding
+lifetime:
+
+```python
+session = runtime.session(executor=LocalPython(), sync_deps=False)
+await session.start()  # idempotent; provisions configured deps unless sync_deps=False
+try:
+    result = await session.run("42")
+    result.raise_for_status()
+finally:
+    await session.close()  # retiring a session is final; a closed session cannot reopen
+```
 
 ## Explicit lifecycle and scoped streaming
 
@@ -83,14 +182,13 @@ from marionette.results import collect_events
 
 async def stream_once(runtime: Runtime) -> str:
     events = []
-    async with runtime.session(executor=LocalPython(venv="managed")) as session:
+    async with runtime.session(executor=LocalPython()) as session:
         async with session.stream("print('progress')\n42") as stream:
             async for event in stream:
                 events.append(event)
 
     result = collect_events(events)
-    if result.status != "ok":
-        raise RuntimeError(result.error.message if result.error else "execution failed")
+    result.raise_for_status()
     return result.stdout
 ```
 
@@ -99,6 +197,49 @@ async def stream_once(runtime: Runtime) -> str:
 intentionally a context manager: leaving it early or cancelling its caller cancels
 the execution. A timeout retires that session and its worker; create a new session
 instead of assuming an interpreter was silently reset.
+
+## Results, failures, and agent tools
+
+`result.raise_for_status()` is the concise success gate. It returns `None` when
+`status == "ok"` and raises `marionette.RunError` otherwise. The exception keeps
+the whole outcome reachable — `exc.result.value`, `exc.result.stdout`,
+`exc.result.events`, plus `exc.kind`, `exc.message`, and `exc.traceback` — so
+failure handling never has to re-run code to recover diagnostics:
+
+```python
+from marionette import RunError
+
+
+try:
+    (await session.run("1 / 0")).raise_for_status()
+except RunError as exc:
+    print(exc.kind, exc.message)      # execution: division by zero
+    print(len(exc.result.events))     # the full event stream is still available
+```
+
+To hand the session to an agent framework, borrow it with `session.as_tool()`
+(`RemoteSession.as_tool()` works the same for hosted runtimes). The borrowed
+`CodeExecutionTool`:
+
+- accepts only `code` in its input schema. The deadline is a host property —
+  one timeout for every call, `60.0` seconds by default, and it must be a
+  finite positive number. Agent input cannot extend it.
+- returns a compact serialized result: `status`, `value`, `stdout`, `stderr`,
+  and `error`. Pass `include_events=True` when a caller genuinely needs the
+  event log; host code can produce the same payload with
+  `marionette.agent_tool.serialize_run_result(result, include_events=True)`.
+- never owns the session. Closing the session invalidates every borrowed tool.
+  A call that exhausts the deadline retires the session like any other
+  timeout, so the host must open a new session before further tool calls.
+
+```python
+python_tool = session.as_tool(name="marionette_python", timeout=120.0)
+payload = await python_tool(code="await tools.ops.current_status(service='api')")
+```
+
+Inside guest code the same distinction holds: a final expression becomes
+`value`, while `print()` output is captured as `stdout` events. A run that only
+prints returns `value=None`.
 
 ### Async workflows and threads
 
@@ -145,7 +286,7 @@ Agent code receives these generated namespaces:
 | Namespace | Purpose |
 | --- | --- |
 | `tools.*` | Configured CLI, HTTP, MCP, and Python tool bindings. |
-| `artifacts.*` | Save, load, list, search, export, import, and delete durable state. |
+| `artifacts.*` | Save or save files, load, list, search, export, import, and delete durable state. |
 | `workflows.*` | Search, create, update, invoke, export, import, and delete workflows. |
 | `deps.*` | Inspect configured dependencies and request environment-specific sync. |
 
@@ -154,10 +295,13 @@ not expose raw stores or provider objects to the interpreter. Host applications 
 also use `runtime.tools`, `runtime.artifacts`, `runtime.workflows`, and `runtime.deps`
 for operations outside a code execution.
 
-Host-side dependency changes update package configuration; they do not install into
-an existing interpreter. Use `await deps.sync()` inside a session, or open it with
-`sync_deps=True`, to install approved packages. Guest `deps.add()` both updates the
-configuration and installs the package when runtime changes are permitted.
+Opening a session provisions configured dependencies automatically (`sync_deps=True`
+by default: Marionette runs `deps.sync()` in the interpreter, bounded by the
+executor's startup deadline). Pass `sync_deps=False` to skip provisioning when you
+preinstall packages yourself. Host-side dependency changes update configuration;
+they never install into an already-open interpreter without a sync. Guest
+`deps.add()` both updates the configuration and installs the package when runtime
+changes are permitted, and raises on runtimes given an immutable `deps=[...]` list.
 
 Example agent code:
 
@@ -170,38 +314,82 @@ for service in services:
 
 ## Tools and storage
 
-Tools are application capabilities, not ambient imports. Providers can be supplied
-as Python objects:
-
-```python
-from marionette import PythonToolProvider, Runtime
-
-
-async def current_status(service: str) -> dict:
-    return {"service": service, "state": "healthy"}
-
-
-runtime = Runtime(tools=[
-    PythonToolProvider(
-        namespace="ops",
-        functions={"current_status": current_status},
-    ),
-])
-```
-
-`Runtime.from_base()` additionally loads declarative CLI, HTTP, and MCP definitions
-from `base/tools`. Validate and inspect those definitions with:
+Tools are application capabilities, not ambient imports. Recipe 2 above wires a
+`PythonToolProvider`; the same `tools=[...]` list accepts `CLIToolProvider`,
+`HTTPToolProvider`, and MCP providers. `Runtime.from_base()` additionally loads
+declarative CLI, HTTP, and MCP definitions from `base/tools`. Validate and
+inspect those definitions with:
 
 ```bash
 marionette-tools validate .marionette/tools
 marionette-tools inspect .marionette/tools
 ```
 
-A file-backed runtime is convenient for local development:
+### MCP providers in Python
+
+`MCPToolProvider` has two factories that own their MCP connection (connecting on
+first use and closing when the runtime closes):
 
 ```python
-runtime = Runtime.from_base(".marionette")
+from marionette import MCPToolProvider, Runtime
+
+runtime = Runtime(
+    tools=[
+        MCPToolProvider.stdio(
+            "exa",
+            "npx",
+            ["-y", "exa-mcp-server"],
+            env={"EXA_API_KEY": api_key},
+        ),
+        MCPToolProvider.streamable_http(
+            "weather",
+            "https://mcp.example.com/mcp",
+            headers={"Authorization": f"Bearer {token}"},
+        ),
+    ]
+)
 ```
+
+`stdio(namespace, command, args=(), *, env=None, cwd=None, timeout=30.0,
+sse_read_timeout=300.0, description="", tags=("mcp",))` and
+`streamable_http(namespace, url, headers=None, *, timeout=30.0,
+sse_read_timeout=300.0, description="", tags=("mcp",))` — `timeout` is the
+per-request/read deadline and `sse_read_timeout` the stream-idle deadline. A tool
+requires parameters only when the MCP schema's `required` list says so. To manage
+the connection yourself, construct `MCPToolProvider(namespace=..., session=...)`
+around an already-connected MCP session.
+
+### Dependency mutability belongs to the host
+
+A `deps=[...]` list is a fixed, immutable-to-guest configuration. To let guest
+code request package changes at runtime, pass an explicit manager:
+
+```python
+from marionette import DependencyManager, MemoryDependencyStore, Runtime
+
+runtime = Runtime(
+    deps=DependencyManager(
+        store=MemoryDependencyStore(["packaging"]),
+        allow_runtime=True,  # guest deps.add()/remove() then install or edit the list
+    )
+)
+```
+
+### Artifact persistence
+
+Guest code saves values with `artifacts.save(name, data)` and files with
+`artifacts.save_file(path, name=..., description=..., metadata=...)`; the
+interpreter reads the file where it runs and only the bytes cross to the host.
+Host code calls the same operations on the facade:
+
+```python
+record = await runtime.artifacts.save_file("reports/summary.pdf")  # name defaults to the basename
+```
+
+There is no separate register step. `save` and `save_file` are the only ways to
+create an artifact, from guests, host facades, and MCP tools alike.
+
+### Shared storage for a deployment
 
 For a shared deployment, supply the caller-owned Redis storage explicitly. The
 runtime owns stores it creates by default, but it does not close storage supplied by
@@ -282,8 +470,7 @@ async def main() -> None:
     async with Runtime() as runtime:
         async with runtime.session(executor=ModalPython(), timeout=30) as session:
             result = await session.run("sum(range(10))")
-            if result.status != "ok":
-                raise RuntimeError(result.error)
+            result.raise_for_status()
             print(result.value)  # 45
 
 
@@ -305,9 +492,14 @@ from the per-execution `Session` timeout.
 Guest networking is blocked by default, but approved host tool calls still work.
 Set `block_network=False` to allow guest network access, including downloads from
 `deps.sync()`. This is general egress permission, not a package-only allowlist.
-Alternatively, pass an SDK `modal.Image` through `image=` with dependencies
-preinstalled; image builds are separate from guest network policy. Custom images
-must provide Python 3.12 or newer as `python` on `PATH`.
+
+Prefer baking dependencies into the sandbox image: pass an SDK `modal.Image`
+through `image=` and open the session with `sync_deps=False`. A sandbox without
+`block_network=False` has no implicit egress, so startup provisioning cannot
+download the configured `deps`; with `sync_deps=True` and no network the session
+fails at start and says to preinstall packages, permit downloads, or pass
+`sync_deps=False`. Custom images must provide Python 3.12 or newer as `python`
+on `PATH`.
 
 Authentication uses the host's standard Modal SDK configuration. You can pass a
 caller-owned `modal.Client` through `client=`; Marionette does not close that client
@@ -353,6 +545,7 @@ async with server_runtime:
     async with RuntimeClient.connect(server.url, token="change-me") as client:
         async with client.session(timeout=30) as session:
             result = await session.run("42")
+            result.raise_for_status()
     await server.close()
 ```
 
@@ -368,11 +561,16 @@ MARIONETTE_AUTH_TOKEN=change-me \
   marionette-satellite serve \
   --host 0.0.0.0 \
   --port 8080 \
+  --executor local \
   --redis-url redis://redis:6379/0 \
   --redis-prefix marionette \
   --workspace-id hosted-demo \
   --venv managed
 ```
+
+`--executor local` (or `--executor pyodide`) is required, with the same
+flag-compatibility rules as `marionette-mcp`; `/health` reports the selected
+executor.
 
 For an explicit Docker/Podman invocation plan rather than starting the service:
 
@@ -399,7 +597,7 @@ The MCP integration uses the official `mcp.server.fastmcp.FastMCP` server and it
 standard transports. It does not expose a private `/rpc`, `/tools`, or `/events`
 protocol.
 
-For a local Runtime over stdio:
+The CLI requires an explicit executor; there is no silent local default:
 
 ```bash
 marionette-mcp \
@@ -409,11 +607,26 @@ marionette-mcp \
   --transport stdio
 ```
 
+`--executor local` selects native Python and accepts `--venv`/`--python`.
+`--executor pyodide` selects the Deno-hosted sandbox and accepts
+`--deno-executable`/`--deno-dir`. Incompatible flags are rejected rather than
+ignored. Omitting `--executor` requires `--remote-url`.
+
+HTTP-only flags (`--host`, `--port`, `--http-auth-token`, and
+`--insecure-local-dev`) require `--transport http`. MCP storage flags
+`--redis-prefix` and `--workspace-id` require `--redis`. Satellite
+`--work-root` applies only to `--executor local`.
+
+An explicit `--startup-timeout` must be finite and positive and is honored
+without increasing it. When omitted, it defaults to 30 seconds for local
+Python or 120 seconds for Pyodide.
+
 For Streamable HTTP with an inbound bearer token:
 
 ```bash
 marionette-mcp \
   --base ~/.marionette \
+  --executor local \
   --transport http \
   --host 127.0.0.1 \
   --port 8765 \
@@ -421,7 +634,10 @@ marionette-mcp \
 ```
 
 To expose a hosted Runtime instead of constructing a local one, connect the entire
-MCP process to it:
+MCP process to it. `--remote-url` rejects the local workspace and executor flags
+(`--base`, `--redis*`, `--workspace-id`, `--tools`, `--executor`, `--venv`,
+`--python`, `--startup-timeout`, `--deno-*`) because the hosted satellite
+configures its own workspace and executor:
 
 ```bash
 marionette-mcp \
@@ -434,7 +650,11 @@ marionette-mcp \
 ```
 
 The `--remote-url` path uses `RuntimeClient`; it is not a local executor shortcut.
-MCP tools call the same typed facades and policy boundary as the Python SDK.
+MCP tools call the same typed facades and policy boundary as the Python SDK. The
+`run_code` MCP tool accepts only `code`, runs under the host's 60-second
+`CodeExecutionTool` deadline, and returns the compact result payload. The artifact
+tool is `save_artifact(name, data, description, metadata)`; there is no register
+tool and no tool that reads server-side file paths.
 
 ## Policy and audit
 
@@ -448,15 +668,21 @@ explicit session lifetime, and audit evidence.
 
 `examples/copilot_sdk_agent/` exposes one `marionette_python` tool to GitHub Copilot
 SDK. The example opens a scoped Session, borrows it with `session.as_tool()`, and
-returns serialized `RunResult` data to Copilot. Its deterministic smoke path consumes
-the same session's scoped stream. It supports:
+returns serialized `RunResult` data to Copilot (compact payload, `include_events=True`
+because the adapter reports event-count telemetry). Its deterministic smoke path
+consumes the same session's scoped stream. It supports:
 
-- local `Runtime` + `LocalPython`;
+- local `Runtime` + `LocalPython` (the executor is always explicit);
 - an authenticated `RemotePython` worker (`--worker-url`), while local host policy
   remains authoritative;
 - an authenticated hosted `RuntimeClient` (`--remote-url`);
 - file or Redis-backed state; and
 - the deterministic `--smoke` path without calling Copilot.
+
+Startup validates configuration before allocating the runbook server, storage, or
+Runtime, and tears down partial startup on failure. The Copilot turn ends on the
+SDK's terminal events (`SessionErrorData`, `SessionShutdownData`, aborted idle)
+with a meaningful error instead of waiting for idle forever.
 
 Run the local smoke path:
 

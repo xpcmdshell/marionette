@@ -185,9 +185,9 @@ class SatelliteServer:
             session = self.runtime.session(
                 executor=self.executor_factory(),
                 timeout=timeout,
-                sync_deps=bool(payload.get("sync_deps", False)),
+                sync_deps=bool(payload.get("sync_deps", True)),
             )
-            await session.__aenter__()
+            await session.start()
             async with self._session_lock:
                 self._sessions[session.id] = session
             return JSONResponse(encode_wire({"session_id": session.id}))

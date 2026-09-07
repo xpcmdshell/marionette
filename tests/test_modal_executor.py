@@ -194,7 +194,7 @@ async def test_modal_dependency_sync_obeys_explicit_network_policy(modal_app, bl
     )
     dependencies = DependencyManager(store=MemoryDependencyStore(["packaging==25.0"]))
     async with Runtime(deps=dependencies) as runtime:
-        async with runtime.session(executor=executor) as session:
+        async with runtime.session(executor=executor, sync_deps=False) as session:
             synced = await session.run("await deps.sync()", timeout=30)
             assert synced.status == "ok", synced.error
             if block_network:

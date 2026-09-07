@@ -21,7 +21,7 @@ from marionette.production import (
     policy_middleware,
 )
 from marionette.redis_storage import RedisStorage
-from marionette.results import ErrorInfo, RunEvent, RunResult
+from marionette.results import ErrorInfo, RunError, RunEvent, RunResult
 from marionette.runtime import Runtime
 from marionette.sandbox import Sandbox
 from marionette.satellite import SatelliteServer
@@ -62,7 +62,7 @@ __all__ = [
     "Runtime", "Session", "SessionBusyError", "SessionClosedError", "RuntimeClient",
     "Executor", "WorkerConnection", "LocalPython", "Pyodide", "RemotePython", "ModalPython", "Sandbox",
     "SatelliteServer", "ContainerRunPlan", "create_mcp_server", "CodeExecutionTool",
-    "RunEvent", "RunResult", "ErrorInfo",
+    "RunEvent", "RunResult", "RunError", "ErrorInfo",
     "ToolProvider", "ToolSpec", "ToolContext", "ToolRequest", "ToolResult", "ToolMiddleware",
     "PythonToolProvider", "CLIToolProvider", "CLICommand", "HTTPToolProvider", "HTTPEndpoint",
     "MCPToolProvider", "load_tool_providers",

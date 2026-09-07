@@ -23,14 +23,31 @@ from pathlib import Path
 path = Path(artifacts.path, "notes.txt")
 path.write_text("memory-backed")
 
-registered = await artifacts.register("notes.txt", description="Stored in memory")
-loaded = await artifacts.load("notes.txt")
+saved = await artifacts.save_file(path, description="Stored in memory")
+loaded = (await artifacts.load("notes.txt")).decode()
 
-{"registered": registered["name"], "loaded": loaded}
+{"saved": saved["name"], "loaded": loaded}
 """,
                 timeout=120.0,
             )
 
     assert result.status == "ok"
-    assert result.value == {"registered": "notes.txt", "loaded": "memory-backed"}
-    assert artifact_store.load("notes.txt") == "memory-backed"
+    assert result.value == {"saved": "notes.txt", "loaded": "memory-backed"}
+    assert artifact_store.load("notes.txt") == b"memory-backed"
+
+
+@pytest.mark.asyncio
+async def test_save_file_reads_caller_local_bytes(tmp_path: Path) -> None:
+    artifact_store = MemoryArtifactStore()
+    runtime = Runtime(artifacts=artifact_store)
+    source = tmp_path / "report.txt"
+    source.write_text("file-backed")
+
+    async with runtime:
+        saved = await runtime.artifacts.save_file(source, description="caller bytes")
+        loaded = await runtime.artifacts.load("report.txt")
+
+    assert saved["name"] == "report.txt"
+    assert saved["description"] == "caller bytes"
+    assert loaded == b"file-backed"
+    assert artifact_store.load("report.txt") == b"file-backed"

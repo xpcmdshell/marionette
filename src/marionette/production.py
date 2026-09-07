@@ -174,6 +174,11 @@ def boundary_policy_middleware(
 
 
 async def check_runtime_health(runtime: Any, *, executor: Any = None, probe_code: str = "1 + 1") -> dict[str, Any]:
+    """Probe a runtime using an explicit executor, or its hosted server's executor."""
+    from marionette.runtime import Runtime
+
+    if isinstance(runtime, Runtime) and executor is None:
+        raise TypeError("check_runtime_health requires an executor for a local Runtime")
     opened_here = not runtime.is_running
     try:
         if opened_here:

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from marionette import LocalPython, Runtime, load_tool_providers
+from marionette import LocalPython, MCPToolProvider, Runtime, load_tool_providers
 
 
 def _free_port() -> int:
@@ -69,6 +69,12 @@ def search(query: str, limit: int = 5) -> dict[str, object]:
     }
 
 
+@mcp.tool()
+def announce(text: str = "hello") -> str:
+    "Announce text."
+    return text
+
+
 if __name__ == "__main__":
     mcp.run()
 """.strip()
@@ -113,7 +119,14 @@ value = await tools.exa.search(query="agent tool orchestration", limit=3)
             "parameters": ["query", "limit"],
             "required": ["query"],
             "tags": ["mcp", "web", "search"],
-        }
+        },
+        {
+            "name": "announce",
+            "description": "Announce text.",
+            "parameters": ["text"],
+            "required": [],
+            "tags": ["mcp", "web", "search"],
+        },
     ]
     assert result.value["value"] == {
         "query": "agent tool orchestration",
@@ -224,3 +237,103 @@ env:
 
     with pytest.raises(ValueError, match="MARIONETTE_MCP_REALLY_MISSING_TOKEN"):
         load_tool_providers(tools_path)
+
+
+@pytest.mark.asyncio
+async def test_mcp_provider_stdio_factory_owns_connection(tmp_path: Path) -> None:
+    server = tmp_path / "math_mcp.py"
+    server.write_text(
+        """
+from __future__ import annotations
+
+from mcp.server.fastmcp import FastMCP
+
+mcp = FastMCP("math")
+
+
+@mcp.tool()
+def add(a: int, b: int) -> dict[str, int]:
+    "Add two integers."
+    return {"sum": a + b}
+
+
+if __name__ == "__main__":
+    mcp.run()
+""".strip()
+    )
+    provider = MCPToolProvider.stdio("math", sys.executable, [str(server)], timeout=15)
+    runtime = Runtime(tools=[provider])
+
+    async with runtime:
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            result = await session.run(
+                """
+callables = await tools.math.list()
+value = await tools.math.add(a=2, b=3)
+{"callables": callables, "value": value}
+""",
+                timeout=30.0,
+            )
+
+    assert result.status == "ok"
+    assert result.value["callables"] == [
+        {
+            "name": "add",
+            "description": "Add two integers.",
+            "parameters": ["a", "b"],
+            "required": ["a", "b"],
+            "tags": ["mcp"],
+        }
+    ]
+    assert result.value["value"] == {"sum": 5}
+
+
+@pytest.mark.asyncio
+async def test_mcp_provider_streamable_http_factory_owns_connection(tmp_path: Path) -> None:
+    port = _free_port()
+    server = tmp_path / "remote_mcp.py"
+    server.write_text(
+        f"""
+from __future__ import annotations
+
+from mcp.server.fastmcp import FastMCP
+
+mcp = FastMCP("remote", host="127.0.0.1", port={port}, log_level="ERROR")
+
+
+@mcp.tool()
+def ping(text: str) -> dict[str, str]:
+    "Echo text."
+    return {{"echo": text}}
+
+
+if __name__ == "__main__":
+    mcp.run(transport="streamable-http")
+""".strip()
+    )
+    process = subprocess.Popen(
+        [sys.executable, str(server)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        _wait_for_port(port, process)
+        provider = MCPToolProvider.streamable_http(
+            "remote",
+            f"http://127.0.0.1:{port}/mcp",
+            headers={"x-test": "marionette"},
+            timeout=15,
+        )
+        runtime = Runtime(tools=[provider])
+
+        async with runtime:
+            async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+                result = await session.run(
+                    'await tools.remote.ping(text="hello factory")',
+                    timeout=30.0,
+                )
+
+        assert result.status == "ok"
+        assert result.value == {"echo": "hello factory"}
+    finally:
+        _terminate_process(process)

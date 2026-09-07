@@ -83,6 +83,8 @@ async def test_satellite_cli_serves_health_and_remote_sessions_with_resource_lim
             "-m",
             "marionette.cli.satellite",
             "serve",
+            "--executor",
+            "local",
             "--host",
             "127.0.0.1",
             "--port",
@@ -157,6 +159,8 @@ recipes:
             "-m",
             "marionette.cli.satellite",
             "serve",
+            "--executor",
+            "local",
             "--host",
             "127.0.0.1",
             "--port",
@@ -213,6 +217,8 @@ recipes:
             "-m",
             "marionette.cli.satellite",
             "serve",
+            "--executor",
+            "local",
             "--host",
             "127.0.0.1",
             "--port",
@@ -256,6 +262,8 @@ def test_satellite_cli_requires_bearer_token_when_auth_enabled(tmp_path: Path) -
             "-m",
             "marionette.cli.satellite",
             "serve",
+            "--executor",
+            "local",
             "--host",
             "127.0.0.1",
             "--port",
@@ -293,6 +301,8 @@ def test_satellite_cli_reads_auth_token_from_container_environment(tmp_path: Pat
             "-m",
             "marionette.cli.satellite",
             "serve",
+            "--executor",
+            "local",
             "--host",
             "127.0.0.1",
             "--port",
@@ -336,6 +346,8 @@ def test_satellite_cli_explicit_redis_namespace_overrides_environment(tmp_path: 
                 "-m",
                 "marionette.cli.satellite",
                 "serve",
+                "--executor",
+                "local",
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -437,6 +449,8 @@ async def test_satellite_cli_can_use_redis_storage_for_remote_persistence(tmp_pa
                 "-m",
                 "marionette.cli.satellite",
                 "serve",
+                "--executor",
+                "local",
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -489,3 +503,49 @@ await workflows.redis_digest(prefix="container")
             if process.poll() is None:
                 process.terminate()
                 process.wait(timeout=5)
+
+
+def test_satellite_cli_requires_explicit_executor(tmp_path: Path) -> None:
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "marionette.cli.satellite",
+            "serve",
+            "--storage-root",
+            str(tmp_path / "storage"),
+            "--insecure-local-dev",
+        ],
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    assert completed.returncode != 0
+    assert "an explicit executor is required" in completed.stderr
+
+
+def test_satellite_cli_rejects_flags_from_the_other_executor(tmp_path: Path) -> None:
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "marionette.cli.satellite",
+            "serve",
+            "--storage-root",
+            str(tmp_path / "storage"),
+            "--insecure-local-dev",
+            "--executor",
+            "pyodide",
+            "--venv",
+            "none",
+        ],
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    assert completed.returncode != 0
+    assert "--venv and --python configure the local Python executor" in completed.stderr

@@ -105,7 +105,7 @@ class RuntimeClient:
             await http.aclose()
         self._state = "closed"
 
-    def session(self, *, timeout: float | None = None, sync_deps: bool = False) -> RemoteSession:
+    def session(self, *, timeout: float | None = None, sync_deps: bool = True) -> RemoteSession:
         return RemoteSession(self, timeout=timeout, sync_deps=sync_deps)
 
     async def call(
@@ -190,7 +190,7 @@ class RemoteSession:
 
     client: RuntimeClient
     timeout: float | None = None
-    sync_deps: bool = False
+    sync_deps: bool = True
     _session_id: str | None = field(default=None, init=False, repr=False)
     _state: str = field(default="new", init=False, repr=False)
     _active: bool = field(default=False, init=False, repr=False)
@@ -202,11 +202,16 @@ class RemoteSession:
     @property
     def is_running(self) -> bool:
         return self._state == "open"
+
     async def __aenter__(self) -> Self:
+        return await self.start()
+
+    async def start(self) -> Self:
+        """Open a server-owned interpreter and provision its configured dependencies."""
         if self.is_running:
             return self
         if self._state != "new":
-            raise RuntimeError("A closed RemoteSession cannot be reopened")
+            raise SessionClosedError("A closed session cannot be reopened; create a new session")
         await self.client._open_session(self)
         return self
 
@@ -311,11 +316,12 @@ class RemoteSession:
         *,
         name: str = "python_code",
         description: str | None = None,
-        timeout: float | None = None,
+        timeout: float = 60.0,
+        include_events: bool = False,
     ) -> Any:
         from marionette.agent_tool import CodeExecutionTool
 
-        return CodeExecutionTool(self, name=name, description=description, timeout=timeout)
+        return CodeExecutionTool(self, name=name, description=description, timeout=timeout, include_events=include_events)
 
 def _http_url(url: str) -> str:
     parsed = urlsplit(url)

@@ -10,6 +10,14 @@ import pytest
 from marionette import CLICommand, CLIToolProvider, LocalPython, Runtime, SessionBusyError, SessionClosedError
 
 
+def test_session_requires_explicit_execution_boundary() -> None:
+    runtime = Runtime()
+    with pytest.raises(TypeError):
+        runtime.session()
+    with pytest.raises(TypeError):
+        runtime.session(executor=None)
+
+
 @pytest.mark.asyncio
 async def test_runtime_and_session_lifecycle_are_explicit_and_idempotent(tmp_path: Path) -> None:
     runtime = Runtime()
@@ -17,7 +25,10 @@ async def test_runtime_and_session_lifecycle_are_explicit_and_idempotent(tmp_pat
     assert runtime.is_running is False
     await runtime.start()
     await runtime.start()
-    async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+    session = runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none"))
+    await session.start()
+    await session.start()
+    async with session:
         assert session.is_running is True
         first = await session.run("value = 42", timeout=10.0)
         second = await session.run("value", timeout=10.0)
@@ -29,6 +40,8 @@ async def test_runtime_and_session_lifecycle_are_explicit_and_idempotent(tmp_pat
     assert second.status == "ok"
     assert second.value == 42
     assert runtime.is_running is False
+    with pytest.raises(SessionClosedError):
+        await session.start()
 
 
 @pytest.mark.asyncio
@@ -102,7 +115,7 @@ async def test_runtime_context_closes_child_session_after_user_exception(tmp_pat
     with pytest.raises(RuntimeError, match="boom"):
         async with runtime:
             session = runtime.session(executor=LocalPython(workdir=tmp_path / "exception", venv="none"))
-            await session.__aenter__()
+            await session.start()
             result = await session.run("value = 10", timeout=10.0)
             assert result.status == "ok"
             raise RuntimeError("boom")

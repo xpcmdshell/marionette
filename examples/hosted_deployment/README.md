@@ -38,11 +38,17 @@ async def main() -> None:
     ) as client:
         async with client.session(timeout=30) as session:
             result = await session.run("42")
+            result.raise_for_status()
             print(result.value)
 
 
 asyncio.run(main())
 ```
+
+The client never chooses an executor: the server's `executor_factory` decides where
+interpreters run, and the server applies its own `sync_deps` policy when a session
+opens. Client sessions expose the same `start()`/`close()` lifecycle and
+`as_tool()` borrowing as local sessions.
 
 The service persists artifacts, workflows, dependency state, and vector indexes in
 Redis using `MARIONETTE_REDIS_URL`, `MARIONETTE_REDIS_PREFIX`, and

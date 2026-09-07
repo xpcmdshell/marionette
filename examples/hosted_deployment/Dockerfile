@@ -16,4 +16,4 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD python -c "import json, os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"MARIONETTE_PORT\", \"8080\")}/health', timeout=3).read()"
 
-CMD ["sh", "-c", "test -n \"$MARIONETTE_AUTH_TOKEN\" && exec marionette-satellite serve --host \"$MARIONETTE_HOST\" --port \"$MARIONETTE_PORT\" --storage-root /app/.marionette-satellite --auth-token \"$MARIONETTE_AUTH_TOKEN\" --redis-url \"$MARIONETTE_REDIS_URL\" --redis-prefix \"$MARIONETTE_REDIS_PREFIX\" --workspace-id \"$MARIONETTE_WORKSPACE_ID\" --venv managed"]
+CMD ["sh", "-c", "test -n \"$MARIONETTE_AUTH_TOKEN\" && exec marionette-satellite serve --host \"$MARIONETTE_HOST\" --port \"$MARIONETTE_PORT\" --executor local --storage-root /app/.marionette-satellite --auth-token \"$MARIONETTE_AUTH_TOKEN\" --redis-url \"$MARIONETTE_REDIS_URL\" --redis-prefix \"$MARIONETTE_REDIS_PREFIX\" --workspace-id \"$MARIONETTE_WORKSPACE_ID\" --venv managed"]

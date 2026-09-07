@@ -14,6 +14,7 @@ from marionette import (
     PolicyDecision,
     PythonToolProvider,
     Runtime,
+    RuntimeClient,
     boundary_policy_middleware,
     create_mcp_server,
 )
@@ -40,6 +41,12 @@ async def test_mcp_server_uses_official_client_for_runtime_and_service_operation
     server = create_mcp_server(runtime, executor=LocalPython(workdir=tmp_path / "work", venv="none"))
 
     async with runtime, create_connected_server_and_client_session(server) as client:
+        server_tools = await client.list_tools()
+        tool_names = {tool.name for tool in server_tools.tools}
+        run_schema = next(tool.inputSchema for tool in server_tools.tools if tool.name == "run_code")
+        assert set(run_schema["properties"]) == {"code"}
+        assert "register_artifact" not in tool_names
+        assert "save_artifact" in tool_names
 
         discovered = await client.call_tool("list_tools", {})
         assert not discovered.isError
@@ -70,6 +77,7 @@ async def test_mcp_server_uses_official_client_for_runtime_and_service_operation
     assert _value(workflow_run)["value"] == "mcp:ok"
     assert _value(artifacts)[0]["name"] == "hello.txt"
     assert _value(deps) == []
+    assert "events" not in _value(run)
     assert _value(deleted) is True
 
 
@@ -145,3 +153,17 @@ async def test_mcp_clients_isolate_python_state_and_roundtrip_binary_artifacts()
             retained = await first.call_tool("run_code", {"code": "private_value"})
             assert _value(retained)["value"] == 23
         assert await runtime.artifacts.load("copy") == b"\x00\xff"
+
+
+def test_mcp_server_requires_explicit_executor_for_runtime(tmp_path: Path) -> None:
+    runtime = Runtime(storage=FileStorage(tmp_path / "storage", workspace_id="mcp-executor"))
+
+    with pytest.raises(ValueError, match="requires an explicit executor"):
+        create_mcp_server(runtime)
+
+
+def test_mcp_server_rejects_executor_for_runtime_client() -> None:
+    client = RuntimeClient.connect("http://127.0.0.1:8080", token="secret")
+
+    with pytest.raises(ValueError, match="cannot be provided with a RuntimeClient"):
+        create_mcp_server(client, executor=LocalPython(venv="none"))

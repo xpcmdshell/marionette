@@ -32,6 +32,8 @@ async def test_mcp_http_server_can_front_a_remote_satellite_as_black_box_client(
             "-m",
             "marionette.cli.satellite",
             "serve",
+            "--executor",
+            "local",
             "--host",
             "127.0.0.1",
             "--port",

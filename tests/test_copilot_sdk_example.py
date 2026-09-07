@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import importlib.util
 import json
 import os
 import socket
@@ -8,9 +10,11 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.request import urlopen
 
 import fakeredis
+import pytest
 
 from marionette import FileStorage, RedisStorage
 
@@ -154,3 +158,85 @@ def test_copilot_sdk_example_smoke_can_attach_to_external_redis_satellite(tmp_pa
             if server.poll() is None:
                 server.terminate()
                 server.wait(timeout=5)
+ 
+
+def _load_agent_module():
+    spec = importlib.util.spec_from_file_location("copilot_sdk_agent", Path("examples/copilot_sdk_agent/agent.py"))
+    module = importlib.util.module_from_spec(spec)
+    # agent.py uses dataclass(slots=True), which resolves the class's module
+    # through sys.modules during class creation.
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_copilot_example_startup_validates_auth_before_allocations(tmp_path: Path) -> None:
+    agent = _load_agent_module()
+    workspace = tmp_path / "workspace"
+
+    with pytest.raises(ValueError, match="--worker-url"):
+        asyncio.run(
+            agent.build_resources(
+                workspace=workspace,
+                auth_token=None,
+                redis_url=None,
+                redis_prefix="marionette",
+                workspace_id="copilot-test",
+                worker_url="http://127.0.0.1:1",
+            )
+        )
+
+    # Validation runs before the runbook server, storage, or Runtime exist,
+    # so a rejected configuration allocates nothing.
+    assert not (workspace / "storage").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["error", "shutdown", "aborted"])
+async def test_copilot_terminal_failure_survives_idle_and_closes_resources(terminal, monkeypatch):
+    copilot = pytest.importorskip("copilot")
+    from copilot.generated.session_events import SessionErrorData, SessionIdleData, SessionShutdownData, ShutdownCodeChanges
+    from marionette import LocalPython, Runtime
+
+    agent = _load_agent_module()
+    closed = []
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            closed.append(True)
+
+        async def create_session(self, **kwargs):
+            return self
+
+        def on(self, callback):
+            self.callback = callback
+
+        async def send(self, prompt):
+            if terminal == "error":
+                data = SessionErrorData(error_type="provider_error", message="rate limited")
+            elif terminal == "shutdown":
+                data = SessionShutdownData(
+                    shutdown_type="error",
+                    error_reason="worker crashed",
+                    code_changes=ShutdownCodeChanges(files_modified=[], lines_added=0, lines_removed=0),
+                    model_metrics={},
+                    session_start_time=0,
+                    total_api_duration_ms=0,
+                    total_premium_requests=0,
+                )
+            else:
+                data = SessionIdleData(aborted=True)
+            self.callback(SimpleNamespace(data=data))
+            self.callback(SimpleNamespace(data=SessionIdleData()))
+
+    monkeypatch.setattr(copilot, "CopilotClient", Client)
+    async with Runtime() as runtime:
+        async with runtime.session(executor=LocalPython(venv="none")) as session:
+            async with asyncio.timeout(5):
+                with pytest.raises(RuntimeError):
+                    await agent.run_copilot(session, model="unused")
+
+    assert closed == [True, True]

@@ -24,7 +24,10 @@ async def test_remote_satellite_executor_runs_over_authenticated_http_with_persi
     await server.start()
     try:
         async with RuntimeClient.connect(server.url, token="secret") as client:
-            async with client.session(timeout=10.0) as session:
+            session = client.session(timeout=10.0)
+            await session.start()
+            await session.start()
+            async with session:
                 first = await session.run(
                     '''
 counter = globals().get("counter", 0) + 1

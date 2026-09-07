@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import pytest
 
-from marionette import FileStorage, LocalPython, PythonToolProvider, Runtime, SessionClosedError
+from marionette import FileStorage, LocalPython, PythonToolProvider, RunError, Runtime, SessionClosedError
 
 
 def multiply(a: int, b: int) -> int:
@@ -159,3 +159,25 @@ async def test_early_stream_context_exit_cancels_and_retires_session(tmp_path: P
                 await session.run("21 * 2", timeout=10.0)
 
     await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_raise_for_status_returns_none_on_success_and_preserves_full_result_on_failure(tmp_path: Path) -> None:
+    runtime = Runtime()
+
+    async with runtime:
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            ok = await session.run("6 * 7", timeout=10.0)
+            assert ok.raise_for_status() is None
+
+            failed = await session.run("1 / 0", timeout=10.0)
+            with pytest.raises(RunError) as excinfo:
+                failed.raise_for_status()
+
+    assert excinfo.value.result is failed
+    assert excinfo.value.result.status == "error"
+    assert excinfo.value.kind == "execution"
+    assert excinfo.value.message
+    assert "ZeroDivisionError" in (excinfo.value.traceback or "")
+    assert "ZeroDivisionError" in str(excinfo.value)
+    assert [event.kind for event in excinfo.value.result.events] == ["run.started", "run.completed"]

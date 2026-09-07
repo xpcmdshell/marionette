@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from marionette.artifacts import ArtifactStore, MemoryArtifactStore
 from marionette.boundary import BoundaryContext, BoundaryMiddleware, BoundaryRequest, BoundaryResult, call_boundary
-from marionette.dependencies import DependencyManager
+from marionette.dependencies import DependencyManager, MemoryDependencyStore
 from marionette.guest import search_tools, tool_groups
 from marionette.services import make_services
 from marionette.storage import FileStorage, Storage
@@ -30,14 +30,21 @@ class Runtime:
         storage: Storage | None = None,
         artifacts: ArtifactStore | None = None,
         workflows: WorkflowLibrary | None = None,
-        deps: DependencyManager | None = None,
+        deps: DependencyManager | Sequence[str] | None = None,
         middleware: Sequence[BoundaryMiddleware] = (),
         tool_middleware: Sequence[ToolMiddleware] = (),
     ) -> None:
         self.storage = storage
         self._artifacts = artifacts if artifacts is not None else storage.artifact_store() if storage is not None else MemoryArtifactStore()
         self._workflows = workflows if workflows is not None else storage.workflow_library() if storage is not None else WorkflowLibrary(store=MemoryWorkflowStore())
-        self._deps = deps if deps is not None else storage.dependency_manager() if storage is not None else DependencyManager()
+        if deps is None:
+            self._deps = storage.dependency_manager() if storage is not None else DependencyManager()
+        elif isinstance(deps, DependencyManager):
+            self._deps = deps
+        elif isinstance(deps, Sequence) and not isinstance(deps, (str, bytes)):
+            self._deps = DependencyManager(store=MemoryDependencyStore(tuple(deps)))
+        else:
+            raise TypeError("deps must be a sequence of package requirements or a DependencyManager")
         self._registry = ToolRegistry(tools, tool_middleware)
         self.middleware = tuple(middleware)
         self.tools, self.artifacts, self.workflows, self.deps = make_services(self.call)
@@ -113,11 +120,17 @@ class Runtime:
             if errors:
                 raise BaseExceptionGroup("Failed to close runtime sessions", errors)
 
-    def session(self, *, executor: Executor | None = None, timeout: float | None = None, sync_deps: bool = False) -> Session:
-        from marionette.executors.local import LocalPython
+    def session(self, *, executor: Executor, timeout: float | None = None, sync_deps: bool = True) -> Session:
+        """Configure an interpreter, provisioning approved dependencies when started.
+
+        Choose the executor explicitly because execution environments have different
+        security boundaries. Set sync_deps=False only when managing packages yourself.
+        """
         from marionette.session import Session
 
-        return Session(self, executor=executor if executor is not None else LocalPython(), timeout=timeout, sync_deps=sync_deps)
+        if executor is None:
+            raise TypeError("Choose an executor explicitly: LocalPython, Pyodide, ModalPython, or RemotePython")
+        return Session(self, executor=executor, timeout=timeout, sync_deps=sync_deps)
 
     def _require_open(self) -> None:
         if not self.is_running:
@@ -160,7 +173,7 @@ class Runtime:
 
     def _artifact_call(self, method: str, args: dict[str, Any]) -> Any:
         store = self._artifacts
-        if method in {"save", "register"}:
+        if method == "save":
             return store.save(str(args["name"]), args.get("data"), description=str(args.get("description") or ""), metadata=dict(args.get("metadata") or {}))
         if method == "load":
             return store.load(str(args["name"]))

@@ -67,9 +67,7 @@ async def run(workspace: Path) -> dict[str, object]:
         ) as session:
             result = await session.run(CODE.replace("WORKFLOW_SOURCE", repr(WORKFLOW_SOURCE)))
 
-    if result.status != "ok":
-        message = result.error.message if result.error else "quickstart failed"
-        raise RuntimeError(message)
+    result.raise_for_status()
     if not isinstance(result.value, dict):
         raise TypeError("quickstart result must be a mapping")
     return dict(result.value)

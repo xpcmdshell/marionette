@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 OperationCall = Callable[[str, str, dict[str, Any]], Awaitable[Any]]
@@ -27,8 +28,11 @@ class Artifacts:
     async def save(self, name: str, data: Any, *, description: str = "", metadata: dict[str, Any] | None = None) -> dict[str, Any]:
         return await self._call("artifacts", "save", {"name": name, "data": data, "description": description, "metadata": metadata or {}})
 
-    async def register(self, name: str, *, data: Any, description: str = "", metadata: dict[str, Any] | None = None) -> dict[str, Any]:
-        return await self._call("artifacts", "register", {"name": name, "data": data, "description": description, "metadata": metadata or {}})
+    async def save_file(self, path: str | Path, *, name: str | None = None, description: str = "", metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Read a caller-local file and save its bytes through the artifact boundary."""
+        source = Path(path)
+        data = source.read_bytes()
+        return await self.save(source.name if name is None else name, data, description=description, metadata=metadata)
 
     async def load(self, name: str) -> Any:
         return await self._call("artifacts", "load", {"name": name})

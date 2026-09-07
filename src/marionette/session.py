@@ -33,7 +33,7 @@ def _timeout(value: float | None) -> float | None:
 class Session:
     """One interpreter. Forced termination retires it rather than hiding lost Python state."""
 
-    def __init__(self, runtime: Runtime, *, executor: Executor, timeout: float | None = None, sync_deps: bool = False) -> None:
+    def __init__(self, runtime: Runtime, *, executor: Executor, timeout: float | None = None, sync_deps: bool = True) -> None:
         self.runtime = runtime
         self.executor = executor
         self.id = str(uuid4())
@@ -56,10 +56,20 @@ class Session:
         return self._state == "open"
 
     async def __aenter__(self) -> Self:
+        return await self.start()
+
+    async def start(self) -> Self:
+        """Start the interpreter and prepare its dependencies before returning.
+
+        Starting an open session is idempotent. A closed session cannot be reopened.
+        Use close() or an async context manager to release its worker.
+        """
         async with self.runtime._lock:
-            self.runtime._require_open()
+            if self.is_running:
+                return self
             if self._state != "new":
-                raise RuntimeError("A session may only be entered once")
+                raise SessionClosedError("A closed session cannot be reopened; create a new session")
+            self.runtime._require_open()
             self._state = "starting"
             try:
                 async with asyncio.timeout(_timeout(self.executor.startup_timeout)):
@@ -68,18 +78,19 @@ class Session:
                     reply = await self._request({"type": "init", "manifest": {"tools": self.runtime._tool_manifest, "workflows": self.runtime._workflows.list()}})
                     if reply.get("type") != "ready":
                         raise RuntimeError(f"Worker initialization failed: {reply!r}")
-                self._state = "open"
+                    self._state = "open"
+                    if self._sync_deps and self.runtime._deps.list():
+                        result = await self.run("await deps.sync()", timeout=self.executor.startup_timeout)
+                        if result.status != "ok" or (isinstance(result.value, dict) and result.value.get("failed")):
+                            details = result.error.message if result.error is not None else result.value
+                            raise RuntimeError(
+                                f"Failed to prepare session dependencies: {details}. "
+                                "Preinstall the configured packages or permit package downloads in the executor. "
+                                "Use sync_deps=False only if you manage dependencies yourself."
+                            )
                 self.runtime._sessions.add(self)
             except BaseException:
                 await self._retire()
-                raise
-        if self._sync_deps:
-            try:
-                result = await self.run("await deps.sync()")
-                if result.status != "ok" or (isinstance(result.value, dict) and result.value.get("failed")):
-                    raise RuntimeError(f"Dependency sync failed: {result.error or result.value}")
-            except BaseException:
-                await self.close()
                 raise
         return self
 
@@ -303,7 +314,8 @@ class Session:
         if self._events is not None:
             self._events.put_nowait(event)
 
-    def as_tool(self, *, name: str = "python_code", description: str | None = None, timeout: float | None = None) -> CodeExecutionTool:
+    def as_tool(self, *, name: str = "python_code", description: str | None = None, timeout: float = 60.0, include_events: bool = False) -> CodeExecutionTool:
+        """Borrow this session as an agent tool with a host-controlled time limit."""
         from marionette.agent_tool import CodeExecutionTool
 
-        return CodeExecutionTool(self, name=name, description=description, timeout=timeout)
+        return CodeExecutionTool(self, name=name, description=description, timeout=timeout, include_events=include_events)

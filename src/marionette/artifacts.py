@@ -37,16 +37,6 @@ class ArtifactStore(Protocol):
     ) -> dict[str, Any]:
         ...
 
-    def register(
-        self,
-        name: str,
-        *,
-        data: Any,
-        description: str = "",
-        metadata: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        ...
-
     def load(self, name: str) -> Any:
         ...
 
@@ -81,16 +71,6 @@ class FileArtifactStore:
         artifact_path.parent.mkdir(parents=True, exist_ok=True)
         data_type = self._write_data(artifact_path, data)
         return self._track(name, description=description, metadata={**(metadata or {}), "_data_type": data_type})
-
-    def register(
-        self,
-        name: str,
-        *,
-        data: Any,
-        description: str = "",
-        metadata: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self.save(name, data, description=description, metadata=metadata)
 
     def load(self, name: str) -> Any:
         artifact_path = self._safe_path(name)
@@ -183,16 +163,6 @@ class MemoryArtifactStore:
         self._validate_name(name)
         self._values[name] = data
         return self._track(name, description=description, metadata=metadata or {})
-
-    def register(
-        self,
-        name: str,
-        *,
-        data: Any,
-        description: str = "",
-        metadata: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self.save(name, data, description=description, metadata=metadata)
 
     def load(self, name: str) -> Any:
         self._validate_name(name)

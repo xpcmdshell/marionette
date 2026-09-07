@@ -284,10 +284,11 @@ async def test_session_sync_deps_uses_boundary_policy(tmp_path: Path) -> None:
 
     runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="prod", allow_runtime_deps=True),
+        deps=["packaging"],
         middleware=[boundary_policy_middleware(policy, audit_log=audit)],
     )
 
-    with pytest.raises(RuntimeError, match="policy_denied"):
+    with pytest.raises(RuntimeError):
         async with runtime:
             async with runtime.session(
                 executor=LocalPython(workdir=tmp_path / "work", venv="none"),

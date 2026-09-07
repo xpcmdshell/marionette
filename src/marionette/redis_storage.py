@@ -87,16 +87,6 @@ class RedisArtifactStore:
             metadata={key: value for key, value in tracked_metadata.items() if not key.startswith("_")},
         ).to_dict()
 
-    def register(
-        self,
-        name: str,
-        *,
-        data: Any,
-        description: str = "",
-        metadata: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self.save(name, data, description=description, metadata=metadata)
-
     def load(self, name: str) -> Any:
         self._validate_name(name)
         metadata = self._metadata(name)

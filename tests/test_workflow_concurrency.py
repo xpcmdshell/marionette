@@ -229,7 +229,7 @@ async def run() -> dict:
         result = await asyncio.wrap_future(
             pool.submit(write_and_compute, str(target), asyncio.get_running_loop())
         )
-    registered = await artifacts.register("threaded-output.txt", description="Native thread output")
+    registered = await artifacts.save_file(target, description="Native thread output")
     return {"worker": result, "artifact": registered["name"]}
 """
     expected_checksum = sum(index * index for index in range(20_000))
@@ -266,9 +266,9 @@ async def run() -> dict:
             "artifact": "threaded-output.txt",
         }
         assert recovered.status == "ok"
-        assert recovered.value == f"checksum:{expected_checksum}\n"
+        assert recovered.value == f"checksum:{expected_checksum}\n".encode()
         assert (
-            artifacts.load("threaded-output.txt") == f"checksum:{expected_checksum}\n"
+            artifacts.load("threaded-output.txt") == f"checksum:{expected_checksum}\n".encode()
         )
         return
 
@@ -300,7 +300,7 @@ def write_report(path: Path, caller_thread: int) -> bool:
 async def run() -> dict:
     path = Path(artifacts.path) / "to-thread.txt"
     off_thread = await asyncio.to_thread(write_report, path, threading.get_ident())
-    await artifacts.register("to-thread.txt")
+    await artifacts.save_file(path)
     return {"off_thread": off_thread, "content": await artifacts.load("to-thread.txt")}
 """
     async with Runtime() as runtime:
@@ -312,5 +312,5 @@ async def run() -> dict:
             assert result.status == "ok", result.error
             assert result.value == {
                 "off_thread": isinstance(interpreter_executor, (LocalPython, ModalPython)),
-                "content": "completed synchronous work",
+                "content": b"completed synchronous work",
             }

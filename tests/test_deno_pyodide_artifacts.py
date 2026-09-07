@@ -22,8 +22,8 @@ report = Path(artifacts.path, "reports", "summary.txt")
 report.parent.mkdir(parents=True, exist_ok=True)
 report.write_text("artifact hello")
 
-metadata = await artifacts.register("reports/summary.txt", description="Summary report")
-loaded = await artifacts.load("reports/summary.txt")
+metadata = await artifacts.save_file(report, name="reports/summary.txt", description="Summary report")
+loaded = (await artifacts.load("reports/summary.txt")).decode()
 
 {"loaded": loaded, "path": metadata["path"], "name": metadata["name"]}
 """,
@@ -36,4 +36,4 @@ loaded = await artifacts.load("reports/summary.txt")
         "path": "reports/summary.txt",
         "name": "reports/summary.txt",
     }
-    assert artifact_store.load("reports/summary.txt") == "artifact hello"
+    assert artifact_store.load("reports/summary.txt") == b"artifact hello"

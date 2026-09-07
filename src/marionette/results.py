@@ -44,6 +44,47 @@ class RunResult:
             },
         )
 
+    def raise_for_status(self) -> None:
+        """Return None when the run succeeded; raise RunError carrying this result otherwise."""
+        if self.status != "ok":
+            raise RunError(self)
+
+
+class RunError(RuntimeError):
+    """A run ended with a non-ok status (error, timeout, interrupted).
+
+    Keeps the full RunResult reachable so callers can still inspect the value,
+    output streams, and events after a failure; str(exc) renders the structured
+    error kind, message, and traceback for logs.
+    """
+
+    def __init__(self, result: RunResult) -> None:
+        self.result = result
+        super().__init__(_failure_message(result))
+
+    @property
+    def kind(self) -> str | None:
+        return None if self.result.error is None else self.result.error.kind
+
+    @property
+    def message(self) -> str | None:
+        return None if self.result.error is None else self.result.error.message
+
+    @property
+    def traceback(self) -> str | None:
+        return None if self.result.error is None else self.result.error.traceback
+
+
+def _failure_message(result: RunResult) -> str:
+    lines = [f"Run finished with status {result.status!r}"]
+    if result.error is not None:
+        lines.append(f"{result.error.kind}: {result.error.message}")
+        if result.error.traceback:
+            lines.append(result.error.traceback.rstrip())
+    elif result.stderr:
+        lines.append(f"stderr: {result.stderr.rstrip()}")
+    return "\n".join(lines)
+
 
 def collect_events(events: Sequence[RunEvent]) -> RunResult:
     stdout = "".join(str(event.data.get("text", "")) for event in events if event.kind == "stdout")

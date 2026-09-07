@@ -170,7 +170,7 @@ from packaging.requirements import Requirement
 @pytest.mark.asyncio
 async def test_denied_package_download_never_reports_installation_success(tmp_path: Path) -> None:
     async with Runtime(deps=DependencyManager(store=MemoryDependencyStore(["packaging"]), allow_runtime=False)) as runtime:
-        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "cache")) as session:
+        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "cache"), sync_deps=False) as session:
             synced = await session.run("await deps.sync()", timeout=120)
             assert synced.status == "ok"
             assert synced.value["installed"] == []

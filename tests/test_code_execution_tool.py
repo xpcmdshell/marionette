@@ -5,7 +5,8 @@ from typing import Any
 
 import pytest
 
-from marionette import LocalPython, PythonToolProvider, Runtime
+from marionette import CodeExecutionTool, LocalPython, PythonToolProvider, Runtime, SessionClosedError
+from marionette.agent_tool import serialize_run_result
 
 
 def double(value: int) -> int:
@@ -31,7 +32,7 @@ async def test_runtime_as_tool_exposes_framework_neutral_callable_with_persisten
             assert tool.name == "python_code"
 
             first = await tool(code='counter = globals().get("counter", 0) + 1\nawait tools.math.double(value=21)')
-            second = await tool(code='counter = globals().get("counter", 0) + 1\n{"counter": counter}', timeout=10.0)
+            second = await tool(code='counter = globals().get("counter", 0) + 1\n{"counter": counter}')
             failed = await tool(code="1 / 0")
 
     assert first["status"] == "ok"
@@ -42,8 +43,8 @@ async def test_runtime_as_tool_exposes_framework_neutral_callable_with_persisten
     assert failed["value"] is None
     assert failed["error"]["kind"] == "execution"
     assert "ZeroDivisionError" in failed["error"]["traceback"]
+    assert set(first) == {"status", "value", "stdout", "stderr", "error"}
     assert observed == [("math.double", {"value": 21}, "interpreter")]
-
 
 
 @pytest.mark.asyncio
@@ -59,3 +60,73 @@ async def test_session_code_execution_tool_does_not_close_caller_owned_session(t
 
     assert result["status"] == "ok"
     assert result["value"] == 7
+
+
+@pytest.mark.parametrize("bad", [0, -5.0, float("inf"), float("nan"), None, "30", True])
+def test_tool_timeout_must_be_finite_positive_host_config(bad: Any) -> None:
+    with pytest.raises(ValueError):
+        CodeExecutionTool(None, timeout=bad)
+
+
+@pytest.mark.asyncio
+async def test_agent_timeout_argument_is_rejected_and_tool_still_runs(tmp_path: Path) -> None:
+    runtime = Runtime()
+
+    async with runtime:
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            tool = session.as_tool()
+
+            assert "timeout" not in tool.input_schema["properties"]
+            with pytest.raises(TypeError):
+                await tool(code="value = 1", timeout=999.0)
+            with pytest.raises(TypeError):
+                await tool.call(code="value = 2", timeout=999.0)
+
+            result = await tool(code="6 * 7")
+
+    assert result["status"] == "ok"
+    assert result["value"] == 42
+
+
+@pytest.mark.asyncio
+async def test_host_configured_deadline_times_out_and_retires_session(tmp_path: Path) -> None:
+    runtime = Runtime()
+
+    async with runtime:
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            tool = session.as_tool(timeout=0.05)
+
+            timed_out = await tool(code="import time; time.sleep(5)")
+            assert timed_out["status"] == "timeout"
+            assert timed_out["error"]["kind"] == "timeout"
+            assert session.is_running is False
+
+            with pytest.raises(SessionClosedError):
+                await tool(code="6 * 7")
+
+
+@pytest.mark.asyncio
+async def test_serialized_payload_is_compact_by_default_and_events_are_opt_in(tmp_path: Path) -> None:
+    runtime = Runtime()
+
+    async with runtime:
+        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            result = await session.run('print("side effect")\n{"n": 6 * 7}', timeout=10.0)
+            compact = await session.as_tool()(code='print("side effect")\n{"n": 6 * 7}')
+            diagnostic = await session.as_tool(include_events=True)(code='print("side effect")\n{"n": 6 * 7}')
+
+    assert result.status == "ok"
+    assert result.value == {"n": 42}
+    assert result.stdout == "side effect\n"
+    assert serialize_run_result(result) == {
+        "status": "ok",
+        "value": {"n": 42},
+        "stdout": "side effect\n",
+        "stderr": "",
+        "error": None,
+    }
+    assert compact == serialize_run_result(result)
+    assert set(diagnostic) == set(compact) | {"events"}
+    assert [event["kind"] for event in diagnostic["events"]] == ["run.started", "stdout", "run.completed"]
+
+

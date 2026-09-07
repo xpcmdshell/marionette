@@ -286,21 +286,10 @@ class _Artifacts:
         else:
             candidate.write_text(str(data), encoding="utf-8")
 
-    def _read_staged(self, candidate: pathlib.Path) -> Any:
-        try:
-            return candidate.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            return candidate.read_bytes()
-
-    async def register(self, name: str, description: str = "", metadata: dict[str, Any] | None = None) -> Any:
-        candidate = self._path_for(name)
-        if not candidate.exists():
-            raise FileNotFoundError(name)
-        return await self._guest.call_host(
-            "artifacts",
-            "register",
-            {"name": name, "data": self._read_staged(candidate), "description": description, "metadata": dict(metadata or {})},
-        )
+    async def save_file(self, path: str | pathlib.Path, *, name: str | None = None, description: str = "", metadata: dict[str, Any] | None = None) -> Any:
+        """Read a guest-local file and save its bytes through the artifact boundary."""
+        source = pathlib.Path(path)
+        return await self.save(source.name if name is None else name, source.read_bytes(), description=description, metadata=metadata)
 
     async def save(self, name: str, data: Any, description: str = "", metadata: dict[str, Any] | None = None) -> Any:
         self._write_staged(self._path_for(name), data)

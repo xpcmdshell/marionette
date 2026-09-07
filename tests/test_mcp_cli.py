@@ -14,6 +14,7 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
+from marionette.cli.mcp import ConfigError, build_parser, executor_from_args, validate_args
 
 
 def write_workspace(base: Path) -> None:
@@ -235,3 +236,50 @@ def test_mcp_remote_mode_rejects_local_workspace_configuration(tmp_path: Path) -
 
     assert completed.returncode != 0
     assert "remote" in completed.stderr.lower()
+
+
+def _parsed(*argv: str) -> Any:
+    return build_parser().parse_args(list(argv))
+
+
+def test_mcp_cli_requires_explicit_executor_selection() -> None:
+    with pytest.raises(ConfigError, match="an explicit executor is required"):
+        validate_args(_parsed("--base", "somewhere"))
+
+
+def test_mcp_cli_rejects_inapplicable_flags_for_remote_mode(tmp_path: Path) -> None:
+    url = "http://127.0.0.1:8080"
+    with pytest.raises(ConfigError, match="--executor cannot be combined with --remote-url"):
+        validate_args(_parsed("--remote-url", url, "--executor", "local"))
+    with pytest.raises(ConfigError, match="--startup-timeout cannot be combined with --remote-url"):
+        validate_args(_parsed("--remote-url", url, "--startup-timeout", "45"))
+    with pytest.raises(ConfigError, match="--tools cannot be combined with --remote-url"):
+        validate_args(_parsed("--remote-url", url, "--tools", str(tmp_path)))
+
+
+def test_mcp_cli_rejects_flags_from_the_other_executor() -> None:
+    with pytest.raises(ConfigError, match="--venv and --python configure the local Python executor"):
+        validate_args(_parsed("--executor", "pyodide", "--venv", "none"))
+    with pytest.raises(ConfigError, match="--deno-executable and --deno-dir configure the Pyodide executor"):
+        validate_args(_parsed("--executor", "local", "--deno-executable", "deno"))
+
+
+def test_mcp_cli_rejects_local_auth_token() -> None:
+    with pytest.raises(ConfigError, match="--auth-token requires --remote-url"):
+        validate_args(_parsed("--executor", "local", "--auth-token", "secret"))
+
+
+def test_mcp_cli_honors_explicit_startup_timeout() -> None:
+    local = executor_from_args(_parsed("--executor", "local", "--startup-timeout", "5"))
+    assert local.startup_timeout == 5.0
+    pyodide = executor_from_args(_parsed("--executor", "pyodide", "--startup-timeout", "45"))
+    assert pyodide.startup_timeout == 45.0
+
+
+def test_mcp_cli_applies_executor_defaults_only_when_omitted() -> None:
+    local = executor_from_args(_parsed("--executor", "local"))
+    assert local.venv == "managed"
+    assert local.startup_timeout == 30.0
+    pyodide = executor_from_args(_parsed("--executor", "pyodide"))
+    assert pyodide.deno_executable == "deno"
+    assert pyodide.startup_timeout == 120.0

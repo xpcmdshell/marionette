@@ -7,7 +7,8 @@ from typing import Any
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import CallToolResult, TextContent
 
-from marionette.agent_tool import serialize_run_result
+from marionette.agent_tool import CodeExecutionTool
+from marionette.client import RuntimeClient
 from marionette.guest import decode_wire, encode_wire
 
 class BearerAuthMiddleware:
@@ -41,21 +42,38 @@ class BearerAuthMiddleware:
             return
         await self.app(scope, receive, send)
 
-
 def create_mcp_server(
     runtime_or_client: Any,
     *,
     executor: Any | None = None,
 ) -> FastMCP:
-    """Create an SDK-backed MCP server over an already-open Runtime facade."""
+    """Create an SDK-backed MCP server over an already-open Runtime facade.
+
+    A local Runtime requires an explicit executor; the server never falls back
+    to a silent default. A RuntimeClient omits it entirely because the hosted
+    satellite selects its own executor.
+    """
+    if isinstance(runtime_or_client, RuntimeClient):
+        if executor is not None:
+            raise ValueError(
+                "executor cannot be provided with a RuntimeClient; the hosted satellite selects its own executor"
+            )
+    elif executor is None:
+        raise ValueError(
+            "create_mcp_server requires an explicit executor for a Runtime "
+            "(for example executor=LocalPython(venv='managed')); "
+            "connect to a hosted satellite with RuntimeClient.connect(...) instead of defaulting to one"
+        )
 
     @asynccontextmanager
     async def lifespan(_server: FastMCP):
         if not runtime_or_client.is_running:
             raise RuntimeError("Runtime must be opened before creating an MCP transport")
-        session = runtime_or_client.session() if executor is None else runtime_or_client.session(executor=executor)
+        session = runtime_or_client.session() if isinstance(runtime_or_client, RuntimeClient) else runtime_or_client.session(executor=executor)
         async with session as opened_session:
-            yield {"session": opened_session}
+            # One host-bound adapter per session: the 60s CodeExecutionTool
+            # default is the deadline, and the agent-facing schema stays code-only.
+            yield {"session": opened_session, "run_code": CodeExecutionTool(opened_session)}
 
     server = FastMCP(
         "marionette",
@@ -63,17 +81,14 @@ def create_mcp_server(
         lifespan=lifespan,
     )
 
-    def current_session(context: Context) -> Any:
-        return context.request_context.lifespan_context["session"]
-
     @server.tool(name="run_code", description="Execute Python code in the Marionette runtime.")
-    async def run_code(context: Context, code: str, timeout: float | None = None) -> CallToolResult:
-        result = await current_session(context).run(code, timeout=timeout)
-        payload = encode_wire(serialize_run_result(result))
+    async def run_code(context: Context, code: str) -> CallToolResult:
+        tool: CodeExecutionTool = context.request_context.lifespan_context["run_code"]
+        payload = encode_wire(await tool(code=code))
         return CallToolResult(
             content=[TextContent(type="text", text=json.dumps(payload, separators=(",", ":")))],
             structuredContent=payload,
-            isError=result.status != "ok",
+            isError=payload["status"] != "ok",
         )
 
     @server.tool(name="list_tools", description="List runtime tool namespaces and callables.")
@@ -170,15 +185,6 @@ def create_mcp_server(
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return encode_wire(await runtime_or_client.artifacts.save(name, decode_wire(data), description=description, metadata=metadata))
-
-    @server.tool(name="register_artifact", description="Register artifact data.")
-    async def register_artifact(
-        name: str,
-        data: Any,
-        description: str = "",
-        metadata: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return encode_wire(await runtime_or_client.artifacts.register(name, data=decode_wire(data), description=description, metadata=metadata))
 
     @server.tool(name="export_artifact", description="Export an artifact record.")
     async def export_artifact(name: str) -> dict[str, Any]:

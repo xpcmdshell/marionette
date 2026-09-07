@@ -8,6 +8,7 @@ from typing import Any
 
 from marionette import (
     AuditLog,
+    LocalPython,
     PolicyDecision,
     PythonToolProvider,
     Runtime,
@@ -55,7 +56,10 @@ async def run(workspace: Path) -> dict[str, object]:
     )
 
     async with runtime:
-        async with runtime.session(timeout=10) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=workspace / "work", venv="none"),
+            timeout=10,
+        ) as session:
             allowed = await session.run('await tools.ops.status(scope="public")')
             denied = await session.run('await tools.ops.secret(scope="private")')
 
@@ -68,8 +72,8 @@ async def run(workspace: Path) -> dict[str, object]:
         ),
         None,
     )
+    allowed.raise_for_status()
     return {
-        "allowed": allowed.value,
         "denied_status": denied.status,
         "denied_error_kind": None if denied.error is None else denied.error.kind,
         "audit_kinds": [entry["kind"] for entry in entries],

@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import argparse
 import asyncio
 import json
@@ -49,7 +47,7 @@ class ExampleResources:
     runtime: Runtime
     storage: Any
     audit_log: list[dict[str, Any]]
-    runbook_server: RunbookServer
+    runbook_server: "RunbookServer"
     executor_factory: Callable[[], Any]
 
     async def close(self) -> None:
@@ -183,32 +181,41 @@ async def build_resources(
     workspace_id: str,
     worker_url: str | None = None,
 ) -> ExampleResources:
+    # Validate configuration before allocating any server or storage so an
+    # invalid combination cannot leave partial startup behind.
+    if worker_url is not None and auth_token is None:
+        raise ValueError("--auth-token or MARIONETTE_AUTH_TOKEN is required with --worker-url")
+
     audit_log: list[dict[str, Any]] = []
     runbooks = RunbookServer()
-    await runbooks.start()
+    storage: Any = None
+    try:
+        await runbooks.start()
+        if redis_url is not None:
+            storage = RedisStorage(
+                url=redis_url,
+                prefix=redis_prefix,
+                workspace_id=workspace_id,
+                allow_runtime_deps=True,
+            )
+        else:
+            storage = FileStorage(workspace / "storage", allow_runtime_deps=True)
 
-    if redis_url is not None:
-        storage = RedisStorage(
-            url=redis_url,
-            prefix=redis_prefix,
-            workspace_id=workspace_id,
-            allow_runtime_deps=True,
+        runtime = Runtime(
+            storage=storage,
+            tools=make_tool_providers(runbooks.url),
+            tool_middleware=[make_audit_middleware(audit_log)],
         )
-    else:
-        storage = FileStorage(workspace / "storage", allow_runtime_deps=True)
-
-    providers = make_tool_providers(runbooks.url)
-    runtime = Runtime(
-        storage=storage,
-        tools=providers,
-        tool_middleware=[make_audit_middleware(audit_log)],
-    )
+    except BaseException:
+        await runbooks.close()
+        close = getattr(storage, "close", None)
+        if close is not None:
+            close()
+        raise
 
     if worker_url is None:
         executor_factory = lambda: LocalPython(workdir=workspace / "work", venv="none")
     else:
-        if auth_token is None:
-            raise ValueError("--auth-token or MARIONETTE_AUTH_TOKEN is required with --worker-url")
         executor_factory = lambda: RemotePython(worker_url, token=auth_token)
 
     return ExampleResources(
@@ -338,10 +345,37 @@ async def run_smoke(session: Any, audit_log: list[dict[str, Any]]) -> dict[str, 
     return report
 
 
+def copilot_turn_failure(data: Any) -> str | None:
+    """Return a failure message for terminal errors, or None when no error is reported.
+
+    Uses only the public SDK event fields (SessionErrorData, SessionShutdownData,
+    SessionIdleData), so a shutdown that would otherwise wait for idle forever
+    becomes a meaningful, reported failure.
+    """
+    error_type = getattr(data, "error_type", None)
+    if error_type is not None:
+        return f"Copilot session error ({error_type}): {data.message}"
+    shutdown_type = getattr(data, "shutdown_type", None)
+    if shutdown_type is not None:
+        reason = getattr(data, "error_reason", None) or "no reason reported"
+        if getattr(shutdown_type, "value", shutdown_type) == "error":
+            return f"Copilot session shut down with an error: {reason}"
+        return f"Copilot session shut down before the turn completed: {reason}"
+    if getattr(data, "aborted", None):
+        return "Copilot turn was aborted before the agent finished"
+    return None
+
+
 async def run_copilot(session: Any, *, model: str) -> None:
     try:
         from copilot import CopilotClient, define_tool
-        from copilot.generated.session_events import AssistantMessageDeltaData, SessionIdleData, ToolExecutionStartData
+        from copilot.generated.session_events import (
+            AssistantMessageDeltaData,
+            SessionErrorData,
+            SessionIdleData,
+            SessionShutdownData,
+            ToolExecutionStartData,
+        )
         from copilot.session import PermissionHandler
         from copilot.tools import ToolResult
         from pydantic import BaseModel
@@ -353,15 +387,17 @@ async def run_copilot(session: Any, *, model: str) -> None:
 
     class MarionettePythonParams(BaseModel):
         code: str
-        timeout: float | None = None
 
+    # The host owns the execution deadline: as_tool applies its 60-second default
+    # and the tool input accepts only code. include_events is the deliberate
+    # opt-in; this adapter reports the event count as tool telemetry.
     tool = session.as_tool(
         name="marionette_python",
         description=(
             "Execute Python in Marionette. Use this for all data fetching, host tools, "
             "artifacts, workflows, dependencies, and report generation."
         ),
-        timeout=60.0,
+        include_events=True,
     )
 
     @define_tool(
@@ -370,7 +406,7 @@ async def run_copilot(session: Any, *, model: str) -> None:
         skip_permission=True,
     )
     async def marionette_python(params: MarionettePythonParams) -> ToolResult:
-        result = await tool(code=params.code, timeout=params.timeout)
+        result = await tool(code=params.code)
         return ToolResult(
             text_result_for_llm=json.dumps(result, indent=2, sort_keys=True),
             result_type="success" if result["status"] == "ok" else "failure",
@@ -387,20 +423,34 @@ async def run_copilot(session: Any, *, model: str) -> None:
             tools=[marionette_python],
         ) as copilot_session:
             done = asyncio.Event()
+            failure: str | None = None
 
             def on_event(event: Any) -> None:
+                nonlocal failure
+                if done.is_set():
+                    return
                 match event.data:
                     case AssistantMessageDeltaData() as data:
                         sys.stdout.write(data.delta_content or "")
                         sys.stdout.flush()
                     case ToolExecutionStartData() as data:
                         print(f"\n[copilot tool call: {data.tool_name}]\n", flush=True)
-                    case SessionIdleData():
+                    case SessionErrorData() as data:
+                        failure = copilot_turn_failure(data)
+                        done.set()
+                    case SessionShutdownData() as data:
+                        failure = copilot_turn_failure(data)
+                        done.set()
+                    case SessionIdleData() as data:
+                        failure = copilot_turn_failure(data)
                         done.set()
 
             copilot_session.on(on_event)
             await copilot_session.send(INCIDENT_TASK)
             await done.wait()
+
+            if failure is not None:
+                raise RuntimeError(failure)
 
 
 async def run_runtime(

@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from marionette import FileStorage, LocalPython, PythonToolProvider, Runtime
+from marionette import FileStorage, LocalPython, PythonToolProvider, Runtime, SessionClosedError
 
 
 def uppercase(text: str) -> str:
@@ -95,22 +95,18 @@ await asyncio.sleep(0)
 async def test_local_python_manages_venv_dependencies(tmp_path: Path) -> None:
     executor = LocalPython(workdir=tmp_path / "work", venv="managed")
 
-    runtime = Runtime(
-        storage=FileStorage(tmp_path / "storage", workspace_id="deps", allow_runtime_deps=True),
-    )
+    runtime = Runtime(deps=["packaging"])
 
     async with runtime:
         async with runtime.session(executor=executor) as session:
             result = await session.run(
                 '''
 import sys
-sync = await deps.add("packaging")
 from packaging.version import parse
 {
     "prefix_is_venv": ".venv" in sys.prefix,
     "parsed": str(parse("2.1.0")),
     "deps": await deps.list(),
-    "failed": sync["failed"],
 }
 ''',
                 timeout=120.0,
@@ -121,7 +117,6 @@ from packaging.version import parse
         "prefix_is_venv": True,
         "parsed": "2.1.0",
         "deps": ["packaging"],
-        "failed": [],
     }
 
 @pytest.mark.asyncio
@@ -143,6 +138,24 @@ async def test_local_dependency_sync_reports_install_failure_diagnostics(tmp_pat
     assert added.value["diagnostics"][0]["returncode"] != 0
     assert "marionette-missing-package" in " ".join(added.value["diagnostics"][0]["command"])
     assert added.value["diagnostics"][0]["stderr_tail"] or added.value["diagnostics"][0]["stdout_tail"]
+
+
+@pytest.mark.asyncio
+async def test_failed_dependency_provisioning_closes_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("UV_NO_INDEX", "1")
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+    async with Runtime(deps=["marionette-missing-package"]) as runtime:
+        session = runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none"))
+        with pytest.raises(RuntimeError, match="marionette-missing-package"):
+            await session.start()
+        with pytest.raises(SessionClosedError):
+            await session.run("42")
+        with pytest.raises(SessionClosedError):
+            await session.start()
+        async with runtime.session(executor=LocalPython(venv="none"), sync_deps=False) as manual:
+            result = await manual.run("6 * 7", timeout=10)
+            assert result.status == "ok"
+            assert result.value == 42
 
 
 @pytest.mark.asyncio

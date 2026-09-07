@@ -350,6 +350,70 @@ class MCPToolProvider:
         self.tags = tuple(tags)
         self._spec_cache: list[ToolSpec] | None = None
 
+    @classmethod
+    def stdio(
+        cls,
+        namespace: str,
+        command: str,
+        args: Sequence[str] = (),
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        timeout: float = 30.0,
+        sse_read_timeout: float = 300.0,
+        description: str = "",
+        tags: Sequence[str] = ("mcp",),
+    ) -> ToolProvider:
+        """Own an MCP connection launched as a local subprocess.
+
+        The provider starts ``command`` over the MCP stdio transport on first
+        use and closes it when the runtime closes its tool registry, unlike
+        the borrowed-session constructor that wraps a caller-managed session.
+        ``timeout`` bounds each request; ``sse_read_timeout`` bounds stream
+        idleness.
+        """
+        return _MCPTransportToolProvider(
+            namespace=namespace,
+            transport="stdio",
+            description=description,
+            tags=tags,
+            command=command,
+            args=args,
+            env=env,
+            cwd=cwd,
+            timeout=timeout,
+            sse_read_timeout=sse_read_timeout,
+        )
+
+    @classmethod
+    def streamable_http(
+        cls,
+        namespace: str,
+        url: str,
+        headers: Mapping[str, str] | None = None,
+        *,
+        timeout: float = 30.0,
+        sse_read_timeout: float = 300.0,
+        description: str = "",
+        tags: Sequence[str] = ("mcp",),
+    ) -> ToolProvider:
+        """Own an MCP connection to a Streamable HTTP server at ``url``.
+
+        The provider opens and closes the HTTP transport itself; ``headers``
+        carry auth or routing metadata, ``timeout`` bounds each request, and
+        ``sse_read_timeout`` bounds stream idleness.
+        """
+        return _MCPTransportToolProvider(
+            namespace=namespace,
+            transport="streamable_http",
+            description=description,
+            tags=tags,
+            url=url,
+            headers=headers,
+            timeout=timeout,
+            sse_read_timeout=sse_read_timeout,
+        )
+
     async def specs(self) -> list[ToolSpec]:
         if self._spec_cache is not None:
             return self._spec_cache
@@ -362,7 +426,7 @@ class MCPToolProvider:
             name = str(tool["name"])
             input_schema = dict(tool.get("input_schema") or tool.get("inputSchema") or {})
             properties = dict(input_schema.get("properties") or {})
-            required = tuple(input_schema.get("required") or properties.keys())
+            required = tuple(input_schema.get("required") or ())
             specs.append(
                 ToolSpec(
                     name=f"{self.namespace}.{name}",

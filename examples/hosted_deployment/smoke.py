@@ -24,6 +24,8 @@ def main(argv: list[str] | None = None) -> None:
         "0.0.0.0",
         "--port",
         str(args.port),
+        "--executor",
+        "local",
         "--auth-token",
         "$MARIONETTE_AUTH_TOKEN",
         "--redis-url",

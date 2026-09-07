@@ -184,6 +184,8 @@ def _satellite_with_real_redis(root: Path, redis_url: str) -> Iterator[str]:
             "-m",
             "marionette.cli.satellite",
             "serve",
+            "--executor",
+            "local",
             "--host",
             "127.0.0.1",
             "--port",

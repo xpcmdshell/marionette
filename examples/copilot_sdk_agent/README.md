@@ -6,6 +6,17 @@ Marionette `Session`. The session owns one interpreter for the entire Copilot tu
 the adapter returned by `session.as_tool()` borrows that already-open session and
 never owns its lifetime.
 
+The borrowed tool follows the platform contract:
+
+- the agent-facing input accepts only `code`; the execution deadline is a host
+  property (the 60-second `as_tool` default, finite and positive) that Copilot
+  cannot extend from its tool call;
+- the adapter opts into `include_events=True` because it reports event-count
+  telemetry; the payload it returns to Copilot is otherwise the compact
+  `status`/`value`/`stdout`/`stderr`/`error` serialization; and
+- closing the session invalidates the borrowed tool, and a call that exhausts the
+  deadline retires the session like any other timeout.
+
 The task exercises real capabilities:
 
 - host-mediated Python, CLI, and HTTP providers;
@@ -14,6 +25,12 @@ The task exercises real capabilities:
 - dependency inspection;
 - scoped streaming and serialized `RunResult` events; and
 - explicit runtime, session, worker, and provider cleanup.
+
+Startup order is validate-first: arguments are checked before the runbook server,
+storage, or Runtime are allocated, and any failure tears down what was already
+started. When Copilot reports a terminal session event — `SessionErrorData`,
+`SessionShutdownData`, or an aborted idle — the example stops waiting for idle and
+fails with the SDK's message after cleaning up the session and runtime.
 
 ## Deterministic local smoke path
 

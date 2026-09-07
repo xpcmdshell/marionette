@@ -178,9 +178,18 @@ async def test_cancellation_terminates_the_active_host_cli_tool(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shutdown", ["close", "cancel-start"])
+@pytest.mark.parametrize(
+    ("shutdown", "settles_late"),
+    [
+        ("close", False),
+        ("close", True),
+        ("cancel-start", False),
+        ("cancel-start", True),
+        ("cancel-executor", False),
+    ],
+)
 async def test_startup_shutdown_reclaims_a_late_acquired_interpreter(
-    tmp_path: Path, shutdown: str
+    tmp_path: Path, shutdown: str, settles_late: bool
 ) -> None:
     acquired, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     environment = tmp_path / "interpreter"
@@ -191,11 +200,16 @@ async def test_startup_shutdown_reclaims_a_late_acquired_interpreter(
             acquired.set()
             try:
                 await release.wait()
+                if shutdown == "cancel-executor":
+                    raise asyncio.CancelledError
             except asyncio.CancelledError:
-                # Model an accepted provider operation that finishes after its
-                # caller cancels. The returned resource still needs an owner.
+                # Provider cancellation may reclaim an accepted resource or
+                # settle with a result that still needs an owner.
                 cancelled.set()
                 await release.wait()
+                if not settles_late:
+                    await connection.close()
+                    raise
             return connection
 
     async with Runtime() as runtime:
@@ -206,17 +220,23 @@ async def test_startup_shutdown_reclaims_a_late_acquired_interpreter(
                 await acquired.wait()
                 if shutdown == "close":
                     closing = asyncio.create_task(session.close())
-                else:
+                elif shutdown == "cancel-start":
                     starting.cancel()
                     closing = starting
-                await cancelled.wait()
-                assert not closing.done()
-                release.set()
+                else:
+                    release.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await starting
+                    closing = None
+                if closing is not None:
+                    await cancelled.wait()
+                    assert not closing.done()
+                    release.set()
                 if shutdown == "close":
                     await closing
                     with pytest.raises(SessionClosedError):
                         await starting
-                else:
+                elif shutdown == "cancel-start":
                     with pytest.raises(asyncio.CancelledError):
                         await starting
         finally:

@@ -105,6 +105,9 @@ class Session:
                 )
             self.runtime._require_open()
             self._state = "starting"
+            caller = asyncio.current_task()
+            assert caller is not None
+            cancellations = caller.cancelling()
             try:
                 async with asyncio.timeout(_timeout(self.executor.startup_timeout)):
                     self._opening = asyncio.create_task(self._open())
@@ -146,8 +149,18 @@ class Session:
                 if not self.is_running:
                     raise SessionClosedError("Session was closed during dependency preparation")
                 self.runtime._sessions.add(self)
-            except BaseException:
+            except BaseException as exc:
+                # Disposal must already have been requested to classify this as
+                # owner-driven closure. Retiring below also handles cancellation
+                # originating inside the executor.
+                closing = self._dispose_task is not None
                 await self._retire()
+                if (
+                    closing
+                    and isinstance(exc, asyncio.CancelledError)
+                    and caller.cancelling() <= cancellations
+                ):
+                    raise SessionClosedError("Session was closed during startup") from None
                 raise
         return self
 

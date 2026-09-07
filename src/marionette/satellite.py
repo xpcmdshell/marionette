@@ -17,6 +17,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from marionette.guest import decode_wire, encode_wire
 from marionette.runtime import Runtime
 from marionette.session import SessionBusyError
+from marionette.wire import CHUNK_BYTES, FrameDecoder, frame_header
 
 
 @dataclass(slots=True)
@@ -253,26 +254,31 @@ class SatelliteServer:
 
     async def _relay_worker(self, websocket: WebSocket, connection: Any) -> None:
         async def to_worker() -> None:
+            decoder = FrameDecoder()
             while True:
+                packet = decoder.pop()
+                if packet is not None:
+                    await connection.send(packet)
+                    del packet
+                    continue
                 message = await websocket.receive()
                 if message.get("type") == "websocket.disconnect":
-                    raise EOFError("worker client disconnected")
-                payload = message.get("text")
-                if payload is None:
-                    payload = message.get("bytes")
-                if payload is None:
+                    decoder.eof()
+                chunk = message.get("bytes")
+                if chunk is None:
+                    if message.get("text") is not None:
+                        raise ValueError("raw worker endpoint requires binary messages")
                     continue
-                if isinstance(payload, bytes):
-                    payload = payload.decode()
-                decoded = decode_wire(json.loads(payload) if isinstance(payload, str) else payload)
-                if not isinstance(decoded, dict):
-                    raise ValueError("worker message must be an object")
-                await connection.send(dict(decoded))
+                decoder.feed(chunk)
+                del chunk, message
 
         async def from_worker() -> None:
             while True:
-                message = await connection.receive()
-                await websocket.send_text(_wire_text(message))
+                packet = await connection.receive()
+                await websocket.send_bytes(frame_header(len(packet)))
+                for offset in range(0, len(packet), CHUNK_BYTES):
+                    await websocket.send_bytes(packet[offset : offset + CHUNK_BYTES])
+                del packet
 
         tasks = {asyncio.create_task(to_worker()), asyncio.create_task(from_worker())}
         try:

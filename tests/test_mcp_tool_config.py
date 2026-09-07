@@ -104,7 +104,7 @@ tags: [web, search]
 
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
         ) as session:
             result = await session.run(
                 """
@@ -197,7 +197,7 @@ tags: [remote]
 
         async with runtime:
             async with runtime.session(
-                executor=LocalPython(workdir=tmp_path / f"work-{transport}", venv="none")
+                executor=LocalPython(workdir=tmp_path / f"work-{transport}", python=sys.executable)
             ) as session:
                 result = await session.run(
                     f"""
@@ -272,7 +272,7 @@ if __name__ == "__main__":
 
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
         ) as session:
             result = await session.run(
                 """
@@ -336,7 +336,7 @@ if __name__ == "__main__":
 
         async with runtime:
             async with runtime.session(
-                executor=LocalPython(workdir=tmp_path / "work", venv="none")
+                executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
             ) as session:
                 result = await session.run(
                     'await tools.remote.ping(text="hello factory")',

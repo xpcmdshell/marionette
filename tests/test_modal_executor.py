@@ -144,8 +144,15 @@ async def test_modal_failed_execution_retires_session_and_terminates_sandbox(mod
             )
             try:
                 if mode == "worker-exit":
-                    result = await session.run("import os; os._exit(7)", timeout=20)
+                    result = await session.run(
+                        'import os; os.write(2, b"modal-crash-marker\\n"); os._exit(7)',
+                        timeout=20,
+                    )
                     assert result.status == "error"
+                    assert result.error is not None
+                    assert "modal-crash-marker" in result.error.message
+                    assert "Native worker exited with status 7" in result.error.message
+                    assert sandbox.object_id in result.error.message
                 else:
                     running = asyncio.create_task(
                         session.run(
@@ -166,7 +173,7 @@ async def test_modal_failed_execution_retires_session_and_terminates_sandbox(mod
 
 
 @pytest.mark.asyncio
-async def test_modal_custom_image_and_client_work_with_guest_network_blocked(modal_app):
+async def test_modal_custom_image_and_client_work_with_guest_network_access(modal_app):
     client = await modal.Client.from_env.aio()
     image = modal.Image.debian_slim(python_version="3.12").pip_install("packaging==25.0")
 
@@ -179,64 +186,50 @@ async def test_modal_custom_image_and_client_work_with_guest_network_blocked(mod
         async with runtime.session(executor=executor) as session:
             result = await session.run(
                 """
-import socket
+import urllib.request
 from packaging.version import Version
-with socket.socket() as connection:
-    connection.settimeout(1)
-    try:
-        connection.connect(("1.1.1.1", 443))
-        blocked = False
-    except OSError:
-        blocked = True
-{"blocked": blocked, "version": str(Version("v2.0")), "tool": await tools.host.value()}
+with urllib.request.urlopen("https://pypi.org/simple/packaging/", timeout=10) as response:
+    network_status = response.status
+{"network_status": network_status, "version": str(Version("v2.0")), "tool": await tools.host.value()}
 """,
                 timeout=30,
             )
             assert result.status == "ok", result.error
-            assert result.value == {"blocked": True, "version": "2.0", "tool": "host capability"}
+            assert result.value == {
+                "network_status": 200,
+                "version": "2.0",
+                "tool": "host capability",
+            }
     await client.hello.aio()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("block_network", [True, False], ids=["blocked", "allowed"])
-async def test_modal_dependency_sync_obeys_explicit_network_policy(modal_app, block_network):
+async def test_modal_provisions_dependencies_before_session_starts(modal_app):
     from marionette import DependencyManager, MemoryDependencyStore
 
-    image = modal.Image.debian_slim(python_version="3.12").env(
-        {"PIP_RETRIES": "0", "PIP_TIMEOUT": "2"}
-    )
     executor = ModalPython(
         app_name=modal_app.name,
-        image=image,
-        block_network=block_network,
         sandbox_timeout=180,
     )
     dependencies = DependencyManager(store=MemoryDependencyStore(["packaging==25.0"]))
     async with Runtime(deps=dependencies) as runtime:
-        async with runtime.session(executor=executor, sync_deps=False) as session:
-            synced = await session.run("await deps.sync()", timeout=30)
-            assert synced.status == "ok", synced.error
-            if block_network:
-                assert synced.value["failed"] == ["packaging==25.0"]
-                assert synced.value["installed"] == []
-            else:
-                assert synced.value["failed"] == []
-                used = await session.run(
-                    'from packaging.version import Version\n[str(v) for v in sorted(map(Version, ["10.0", "2.0", "1.9"]))]',
-                    timeout=15,
-                )
-                assert used.status == "ok", used.error
-                assert used.value == ["1.9", "2.0", "10.0"]
+        async with runtime.session(executor=executor) as session:
+            used = await session.run(
+                'from packaging.version import Version\n[str(v) for v in sorted(map(Version, ["10.0", "2.0", "1.9"]))]',
+                timeout=15,
+            )
+            assert used.status == "ok", used.error
+            assert used.value == ["1.9", "2.0", "10.0"]
 
 
 @pytest.mark.asyncio
-async def test_modal_worker_startup_failure_stops_the_sandbox(modal_app):
+async def test_modal_image_preparation_failure_creates_no_sandbox(modal_app):
     image = modal.Image.debian_slim(python_version="3.12").run_commands("rm /usr/local/bin/python")
     existing = {sb.object_id async for sb in modal.Sandbox.list.aio(app_id=modal_app.app_id)}
     async with Runtime() as runtime:
         executor = ModalPython(app_name=modal_app.name, image=image, sandbox_timeout=180)
-        with pytest.raises((EOFError, modal.exception.ConflictError)):
+        with pytest.raises(modal.exception.ImageBuildError):
             async with runtime.session(executor=executor):
-                pytest.fail("worker without Python started")
+                pytest.fail("invalid image created a session")
     running = {sb.object_id async for sb in modal.Sandbox.list.aio(app_id=modal_app.app_id)}
     assert running == existing

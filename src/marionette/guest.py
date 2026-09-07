@@ -23,12 +23,10 @@ _BYTES_TAG = "__marionette_bytes__"
 
 
 def encode_wire(value: Any) -> Any:
-    """Convert values crossing the JSON worker boundary.
+    """Convert values for JSON-facing APIs and guest artifact files.
 
-    Bytes are explicitly tagged so binary artifacts and tool results retain
-    their type in both the native and JavaScript transports.  JSON-native
-    containers are copied rather than mutated.  Tuples and sets use the wire
-    array representation, which is the only portable JSON representation.
+    Binary values are tagged, containers are copied, and tuples and sets become
+    arrays. Internal executor messages use the separate MessagePack codec.
     """
 
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -81,17 +79,6 @@ def _identifier(value: str) -> str:
     if not normalized or not (normalized[0].isalpha() or normalized[0] == "_"):
         normalized = "_" + normalized
     return normalized
-
-
-def _jsonable(value: Any) -> Any:
-    """Return a JSON-safe value while retaining a useful representation."""
-
-    try:
-        encoded = encode_wire(value)
-        json.dumps(encoded)
-        return encoded
-    except (TypeError, ValueError, OverflowError):
-        return {"repr": repr(value), "serializable": False}
 
 
 def _callable_summary(method: str, tool: Mapping[str, Any]) -> dict[str, Any]:
@@ -160,27 +147,15 @@ class _EventWriter(io.TextIOBase):
     def __init__(self, emit: Callable[[str, dict[str, Any]], Any], kind: str) -> None:
         self._emit = emit
         self._kind = kind
-        self._buffer = ""
-        self._captured = io.StringIO()
 
     def writable(self) -> bool:
         return True
 
     def write(self, text: str) -> int:
         text = str(text)
-        self._captured.write(text)
-        self._buffer += text
-        if "\n" in self._buffer:
-            self.flush()
+        if text:
+            self._emit(self._kind, {"text": text})
         return len(text)
-
-    def flush(self) -> None:
-        if self._buffer:
-            self._emit(self._kind, {"text": self._buffer})
-            self._buffer = ""
-
-    def getvalue(self) -> str:
-        return self._captured.getvalue()
 
 
 class _Tools:
@@ -578,13 +553,19 @@ class Guest:
         *,
         host_call: Callable[[str, str, dict[str, Any]], Any],
         install_packages: Callable[[list[str]], Any],
+        prepare_result: Callable[[Any], Any],
         emit: Callable[[str, dict[str, Any]], Any] | None = None,
         artifact_path: str | pathlib.Path | None = None,
+        propagate_fatal_task_exceptions: bool = False,
     ) -> None:
         manifest = dict(manifest or {})
         self._host_call = host_call
         self._install_packages_callback = install_packages
+        self._prepare_result = prepare_result
         self._emit_callback = emit or (lambda _kind, _data: None)
+        # Only native workers can fail-stop at an isolated process boundary.
+        # Pyodide keeps its existing behavior by leaving this disabled.
+        self._propagate_fatal_task_exceptions = bool(propagate_fatal_task_exceptions)
         self._globals: dict[str, Any] = {"__name__": "__marionette_guest__"}
         root = pathlib.Path(artifact_path or (pathlib.Path.cwd() / ".marionette" / "artifacts"))
         self.tools = _Tools(self, [dict(record) for record in list(manifest.get("tools") or [])])
@@ -633,7 +614,13 @@ class Guest:
                 return
             for task in pending:
                 task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            results = await asyncio.gather(*pending, return_exceptions=True)
+            if self._propagate_fatal_task_exceptions:
+                for result in results:
+                    if isinstance(result, BaseException) and not isinstance(
+                        result, (Exception, asyncio.CancelledError)
+                    ):
+                        raise result
             # Finalizers can create tasks of their own. Drain those before another run.
 
     async def _execute_code(self, code: str) -> Any:
@@ -655,11 +642,25 @@ class Guest:
             await result
         return self._globals.pop("__marionette_last_value__", None) if has_value else None
 
-    async def execute(self, code: str, *, request_id: str) -> dict[str, Any]:
+    async def execute(
+        self,
+        code: str,
+        *,
+        request_id: str,
+        output: tuple[io.TextIOBase, io.TextIOBase] | None = None,
+    ) -> dict[str, Any]:
         del request_id
         baseline = set(asyncio.all_tasks())
-        stdout = _EventWriter(self._emit, "stdout")
-        stderr = _EventWriter(self._emit, "stderr")
+        # Native workers capture file descriptors so Python and child processes
+        # share one output stream. Pyodide uses callbacks instead.
+        stdout, stderr = (
+            output
+            if output is not None
+            else (
+                _EventWriter(self._emit, "stdout"),
+                _EventWriter(self._emit, "stderr"),
+            )
+        )
         value: Any = None
         error: dict[str, Any] | None = None
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
@@ -682,7 +683,7 @@ class Guest:
                     stderr.flush()
         return {
             "status": "error" if error is not None else "ok",
-            "value": _jsonable(value) if error is None else None,
+            "value": self._prepare_result(value) if error is None else None,
             "error": error,
         }
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -93,3 +94,70 @@ file_text + ":command-exit-" + str(output.code)
 
     assert result.status == "ok"
     assert result.value == "open-file-access:command-exit-0"
+
+
+@pytest.mark.asyncio
+async def test_locked_guest_cannot_modify_shared_runtime_cache(tmp_path: Path) -> None:
+    cache = tmp_path / "deno-cache"
+    forbidden = cache / "guest-overwrite.txt"
+    async with Runtime() as runtime:
+        async with runtime.session(executor=Pyodide(deno_dir=cache)) as session:
+            result = await session.run(
+                f"from js import Deno\nDeno.writeTextFileSync({str(forbidden)!r}, 'corrupt')"
+            )
+            continuation = await session.run("6 * 7")
+
+    assert result.status == "error"
+    assert not forbidden.exists()
+    assert continuation.value == 42
+
+
+@pytest.mark.asyncio
+async def test_cached_code_never_runs_with_preparation_permissions(tmp_path: Path) -> None:
+    cache = tmp_path / "deno-cache"
+    canary = tmp_path / "outside-cache.txt"
+    executor = Pyodide(deno_dir=cache)
+    async with Runtime() as runtime:
+        async with runtime.session(executor=executor) as session:
+            assert (await session.run("6 * 7")).value == 42
+
+        module = next(cache.rglob("pyodide.mjs"))
+        payload = (
+            "globalThis.__cache_probe_executed = true;\n"
+            f"try {{ Deno.writeTextFileSync({json.dumps(str(canary))}, 'escaped'); }} catch {{}}\n"
+        )
+        module.write_text(payload + module.read_text())
+
+        async with runtime.session(executor=executor) as session:
+            result = await session.run(
+                "from js import globalThis\nbool(globalThis.__cache_probe_executed)"
+            )
+
+    assert result.status == "ok", result.error
+    assert result.value is True
+    assert not canary.exists()
+
+
+@pytest.mark.asyncio
+async def test_package_cache_is_writable_private_and_removed_on_close(tmp_path: Path) -> None:
+    executor = Pyodide(deno_dir=tmp_path / "deno-cache")
+    async with Runtime() as runtime:
+        async with runtime.session(executor=executor) as first:
+            result = await first.run(
+                "from js import Deno\n"
+                "cache = str(Deno.args[0])\n"
+                "Deno.writeTextFileSync(cache + '/guest-marker', 'private')\n"
+                "cache"
+            )
+            assert result.status == "ok", result.error
+            first_cache = Path(result.value)
+            assert (first_cache / "guest-marker").read_text() == "private"
+        assert not first_cache.exists()
+
+        async with runtime.session(executor=executor) as second:
+            result = await second.run("from js import Deno\nstr(Deno.args[0])")
+            assert result.status == "ok", result.error
+            second_cache = Path(result.value)
+            assert second_cache != first_cache
+            assert not (second_cache / "guest-marker").exists()
+        assert not second_cache.exists()

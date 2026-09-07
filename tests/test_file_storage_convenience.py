@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,7 @@ async def test_file_storage_wires_artifacts_workflows_and_dependencies(tmp_path:
     writer = Runtime(storage=storage)
     async with writer:
         async with writer.session(
-            executor=LocalPython(workdir=tmp_path / "writer-work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "writer-work", python=sys.executable)
         ) as session:
             written = await session.run(
                 '''
@@ -43,7 +44,7 @@ await deps.add("packaging")
     )
     async with reader:
         async with reader.session(
-            executor=LocalPython(workdir=tmp_path / "reader-work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "reader-work", python=sys.executable)
         ) as session:
             read = await session.run(
                 """
@@ -87,7 +88,7 @@ async def test_file_storage_isolates_different_workspaces(tmp_path: Path) -> Non
     writer = Runtime(storage=FileStorage(tmp_path / "storage", workspace_id="tenant-a"))
     async with writer:
         async with writer.session(
-            executor=LocalPython(workdir=tmp_path / "writer-work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "writer-work", python=sys.executable)
         ) as session:
             created = await session.run(
                 '''
@@ -105,7 +106,7 @@ await workflows.create(
     reader = Runtime(storage=FileStorage(tmp_path / "storage", workspace_id="tenant-b"))
     async with reader:
         async with reader.session(
-            executor=LocalPython(workdir=tmp_path / "reader-work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "reader-work", python=sys.executable)
         ) as session:
             isolated = await session.run(
                 """
@@ -130,7 +131,7 @@ async def test_explicit_runtime_stores_override_storage_defaults(tmp_path: Path)
 
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
         ) as session:
             result = await session.run(
                 """

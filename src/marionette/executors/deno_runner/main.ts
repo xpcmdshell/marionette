@@ -1,154 +1,218 @@
-type ToolRecord = {
-  name: string;
-  parameters?: string[];
-  required?: string[];
-  description?: string;
-  tags?: string[];
-  namespace_description?: string;
-};
+import { decode } from "npm:@msgpack/msgpack@3.1.3";
 
-type Manifest = {
-  tools: ToolRecord[];
-  workflows?: Array<Record<string, unknown>>;
-};
+type RoutedEnvelope = { id: string; type: string };
+type Ack = Int32Array;
 
-type RequestMessage =
-  | { id: string; type: "init"; manifest: Manifest }
-  | { id: string; type: "exec"; code: string }
-  | { id: string; type: "host.result"; ok: boolean; value?: unknown; error?: Record<string, unknown> }
-  | { id: string; type: "close" };
+const MAGIC = new Uint8Array([0x4d, 0x52, 0x4e, 0x01]);
+const HEADER_BYTES = 12;
 
-type ResponseMessage =
-  | { id: string; type: "ready" }
-  | { id: string; type: "event"; kind: "stdout" | "stderr"; data: Record<string, unknown> }
-  | { id: string; type: "exec.result"; status: "ok" | "error"; value?: unknown; error?: Record<string, unknown> | null }
-  | { id: string; type: "host.call"; target: string; method: string; kwargs: Record<string, unknown> }
-  | { id: string; type: "error"; message: string };
-
-const encoder = new TextEncoder();
 let worker: Worker | null = null;
-let nextId = 0;
-const pending = new Map<string, { resolve: (value: any) => void; reject: (reason: Error) => void }>();
 
-function write(message: ResponseMessage) {
-  Deno.stdout.writeSync(encoder.encode(JSON.stringify(message) + "\n"));
+function route(packet: Uint8Array): RoutedEnvelope {
+  const value = decode(packet);
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("worker packet must be a mapping");
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (
+    keys.length !== 3 ||
+    !keys.includes("type") ||
+    !keys.includes("id") ||
+    !keys.includes("payload")
+  ) {
+    throw new Error("worker packet must contain exactly type, id, and payload");
+  }
+  if (typeof record.type !== "string" || typeof record.id !== "string") {
+    throw new Error("worker packet type and id must be strings");
+  }
+  if (!(record.payload instanceof Uint8Array)) {
+    throw new Error("worker packet payload must be binary");
+  }
+  return { id: record.id, type: record.type };
 }
 
-async function* lines() {
-  const decoder = new TextDecoder();
-  let buffer = "";
+async function writeAll(data: Uint8Array): Promise<void> {
+  let offset = 0;
+  while (offset < data.length) {
+    const written = await Deno.stdout.write(data.subarray(offset));
+    if (written <= 0) throw new Error("stdout closed during worker record");
+    offset += written;
+  }
+}
+
+let writes = Promise.resolve();
+
+function writePacket(packet: Uint8Array): Promise<void> {
+  const header = new Uint8Array(HEADER_BYTES);
+  header.set(MAGIC);
+  new DataView(header.buffer).setBigUint64(4, BigInt(packet.byteLength), false);
+  const operation = writes.then(async () => {
+    await writeAll(header);
+    await writeAll(packet);
+  });
+  writes = operation.catch(() => {});
+  return operation;
+}
+
+class ByteQueue {
+  private chunks: Uint8Array[] = [];
+  private chunkIndex = 0;
+  private firstOffset = 0;
+  available = 0;
+
+  push(chunk: Uint8Array): void {
+    if (chunk.byteLength === 0) return;
+    this.chunks.push(chunk);
+    this.available += chunk.byteLength;
+  }
+
+  take(size: number): Uint8Array<ArrayBuffer> {
+    if (size > this.available) throw new Error("insufficient buffered input");
+    const result = new Uint8Array(size);
+    let outputOffset = 0;
+    while (outputOffset < size) {
+      const chunk = this.chunks[this.chunkIndex];
+      const count = Math.min(
+        size - outputOffset,
+        chunk.byteLength - this.firstOffset,
+      );
+      result.set(
+        chunk.subarray(this.firstOffset, this.firstOffset + count),
+        outputOffset,
+      );
+      outputOffset += count;
+      this.firstOffset += count;
+      this.available -= count;
+      if (this.firstOffset === chunk.byteLength) {
+        this.chunkIndex += 1;
+        this.firstOffset = 0;
+      }
+    }
+    if (this.chunkIndex > 0) {
+      this.chunks = this.chunks.slice(this.chunkIndex);
+      this.chunkIndex = 0;
+    }
+    return result;
+  }
+}
+
+async function* packets(): AsyncGenerator<Uint8Array<ArrayBuffer>> {
+  const input = new ByteQueue();
+  let bodySize: number | null = null;
   for await (const chunk of Deno.stdin.readable) {
-    buffer += decoder.decode(chunk, { stream: true });
-    while (buffer.includes("\n")) {
-      const index = buffer.indexOf("\n");
-      yield buffer.slice(0, index);
-      buffer = buffer.slice(index + 1);
+    input.push(chunk);
+    while (true) {
+      if (bodySize === null) {
+        if (input.available < HEADER_BYTES) break;
+        const header = input.take(HEADER_BYTES);
+        if (!MAGIC.every((byte, index) => header[index] === byte)) {
+          throw new Error("invalid worker frame magic");
+        }
+        const declaredSize = new DataView(header.buffer).getBigUint64(4, false);
+        if (declaredSize > BigInt(Number.MAX_SAFE_INTEGER)) {
+          throw new Error(
+            "worker frame length cannot be represented by this runtime",
+          );
+        }
+        bodySize = Number(declaredSize);
+      }
+      if (input.available < bodySize) break;
+      const packet = input.take(bodySize);
+      bodySize = null;
+      yield packet;
     }
   }
-  buffer += decoder.decode();
-  if (buffer) yield buffer;
+  if (bodySize !== null || input.available !== 0) {
+    throw new Error("truncated worker record");
+  }
 }
 
-function startWorker() {
+function acknowledge(ack: Ack, ok: boolean): void {
+  Atomics.store(ack, 0, ok ? 1 : -1);
+  Atomics.notify(ack, 0);
+}
+
+function stopWorker(): void {
   worker?.terminate();
-  worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
-  worker.onmessage = (event: MessageEvent) => {
-    const message = event.data;
-    if (message?.type === "rpc.request") {
-      write({
-        id: String(message.id),
-        type: "host.call",
-        target: String(message.target),
-        method: String(message.method),
-        kwargs: (message.kwargs ?? {}) as Record<string, unknown>,
-      });
-      return;
+  worker = null;
+}
+
+function terminateTransport(error: unknown): never {
+  try {
+    console.error("Marionette Deno transport failed:", error);
+  } finally {
+    stopWorker();
+    Deno.exit(1);
+  }
+}
+
+function sendToWorker(
+  packet: Uint8Array<ArrayBuffer>,
+  routed: RoutedEnvelope,
+): void {
+  if (!worker) throw new Error("worker is not initialized");
+  worker.postMessage({ packet, type: routed.type, id: routed.id }, [
+    packet.buffer,
+  ]);
+}
+
+function startWorker(): void {
+  stopWorker();
+  worker = new Worker(new URL("./worker.ts", import.meta.url), {
+    type: "module",
+  });
+  worker.onmessage = async (event: MessageEvent) => {
+    if (typeof event.data?.fatal === "string") {
+      terminateTransport(new Error(event.data.fatal));
     }
-    if (message?.type === "event") {
-      write({
-        id: String(message.id),
-        type: "event",
-        kind: message.kind === "stderr" ? "stderr" : "stdout",
-        data: (message.data ?? {}) as Record<string, unknown>,
-      });
-      return;
+    const packet = event.data?.packet;
+    const ackBuffer = event.data?.ack;
+    if (
+      !(packet instanceof Uint8Array) ||
+      !(ackBuffer instanceof SharedArrayBuffer)
+    ) {
+      terminateTransport(new Error("worker returned an invalid packet"));
     }
-    const entry = pending.get(String(message?.id));
-    if (!entry) return;
-    pending.delete(String(message.id));
-    if (message.type === "error") entry.reject(new Error(String(message.message ?? "worker error")));
-    else entry.resolve(message);
+    const ack = new Int32Array(ackBuffer);
+    try {
+      await writePacket(packet);
+      acknowledge(ack, true);
+    } catch (error) {
+      acknowledge(ack, false);
+      terminateTransport(error);
+    }
   };
   worker.onerror = (event) => {
-    const error = new Error(String(event.message ?? "Deno worker failed"));
-    for (const [id, entry] of pending) {
-      pending.delete(id);
-      entry.reject(error);
-    }
+    event.preventDefault();
+    terminateTransport(
+      new Error(String(event.message || "Deno worker failed")),
+    );
+  };
+  worker.onmessageerror = () => {
+    terminateTransport(new Error("failed to deserialize worker output"));
   };
 }
 
-async function workerRequest(message: Record<string, unknown>) {
-  if (!worker) startWorker();
-  const id = String(message.id ?? `runner-${++nextId}`);
-  return await new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
-    worker!.postMessage({ id, ...message });
-  });
-}
-
-for await (const line of lines()) {
-  if (!line.trim()) continue;
-  let request: RequestMessage;
-  try {
-    request = JSON.parse(line) as RequestMessage;
-  } catch (error) {
-    write({ id: "parse", type: "error", message: String(error) });
-    continue;
-  }
-  try {
+try {
+  for await (const packet of packets()) {
+    const request = route(packet);
     if (request.type === "init") {
       startWorker();
-      await workerRequest({ type: "boot", manifest: request.manifest });
-      write({ id: request.id, type: "ready" });
-      continue;
-    }
-    if (request.type === "exec") {
-      workerRequest({ id: request.id, type: "exec", code: request.code })
-        .then((result: any) => {
-          write({
-            id: request.id,
-            type: "exec.result",
-            status: result.status === "error" ? "error" : "ok",
-            value: result.value,
-            error: result.error ?? null,
-          });
-        })
-        .catch((error) => {
-          write({
-            id: request.id,
-            type: "exec.result",
-            status: "error",
-            value: null,
-            error: { kind: "worker", message: String(error), traceback: null },
-          });
-        });
-      continue;
-    }
-    if (request.type === "host.result") {
-      worker?.postMessage(request);
-      continue;
-    }
-    if (request.type === "close") {
-      for (const [id, entry] of pending) {
-        pending.delete(id);
-        entry.reject(new Error("worker closed"));
-      }
-      worker?.terminate();
-      worker = null;
+      sendToWorker(packet, request);
+    } else if (
+      request.type === "exec" || request.type === "host.result"
+    ) {
+      sendToWorker(packet, request);
+    } else if (request.type === "close") {
+      stopWorker();
       break;
+    } else {
+      throw new Error(`unsupported worker packet type: ${request.type}`);
     }
-  } catch (error) {
-    write({ id: request.id, type: "error", message: String((error as Error)?.stack ?? error) });
   }
+} catch (error) {
+  terminateTransport(error);
+} finally {
+  stopWorker();
 }

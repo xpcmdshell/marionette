@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -14,7 +13,7 @@ def add(a: int, b: int) -> int:
 
 
 @pytest.mark.asyncio
-async def test_pyodide_python_calls_host_tool_through_runtime_boundary(tmp_path: Path) -> None:
+async def test_pyodide_python_calls_host_tool_through_runtime_boundary() -> None:
     observed_calls: list[tuple[str, dict[str, Any], str]] = []
 
     async def audit_middleware(request: Any, context: Any, call_next: Any) -> Any:
@@ -30,7 +29,6 @@ async def test_pyodide_python_calls_host_tool_through_runtime_boundary(tmp_path:
         async with runtime.session(
             executor=Pyodide(
                 deno_executable=os.environ.get("MARIONETTE_DENO", "deno"),
-                deno_dir=tmp_path / "deno-cache",
             )
         ) as session:
             result = await session.run(

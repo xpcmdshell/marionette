@@ -17,6 +17,7 @@ from marionette.boundary import (
     call_boundary,
 )
 from marionette.dependencies import DependencyManager, MemoryDependencyStore
+from marionette.executors._process import _finish_cleanup
 from marionette.guest import search_tools, tool_groups
 from marionette.services import make_services
 from marionette.storage import FileStorage, Storage
@@ -133,13 +134,13 @@ class Runtime:
         return self
 
     async def close(self) -> None:
+        """Reclaim sessions and providers, including under repeated caller cancellation."""
+        from marionette.session import _check_shutdown_owner
+
+        _check_shutdown_owner(self)
         if self._close_task is None:
             self._close_task = asyncio.create_task(self._close())
-        try:
-            await asyncio.shield(self._close_task)
-        except asyncio.CancelledError:
-            await self._close_task
-            raise
+        await _finish_cleanup(self._close_task)
 
     async def _close(self) -> None:
         async with self._lock:
@@ -167,7 +168,7 @@ class Runtime:
 
         if executor is None:
             raise TypeError(
-                "Choose an executor explicitly: LocalPython, Pyodide, ModalPython, or RemotePython"
+                "Choose an executor explicitly: LocalPython, Pyodide, ModalPython, SpritePython, or RemotePython"
             )
         return Session(self, executor=executor, timeout=timeout, sync_deps=sync_deps)
 

@@ -1,15 +1,24 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import math
 from dataclasses import dataclass, field
+from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
-from marionette.executors.remote import RemoteError
-from marionette.guest import decode_wire, encode_wire
+from websockets.asyncio.client import ClientConnection, connect
+
+from marionette.executors._process import _finish_cleanup
+from marionette.executors.python_env import WORKER_PACKAGES
+from marionette.executors.remote import RemoteError, RemoteWorkerConnection
+
+_WORKER_PORT = 8765
+
+_DIAGNOSTIC_BYTES = 64 * 1024
+_DIAGNOSTIC_TIMEOUT = 2.0
 
 if TYPE_CHECKING:
     import modal
@@ -23,18 +32,6 @@ def _sdk():
             'ModalPython requires the optional SDK: pip install "marionette[modal]"'
         ) from exc
     return modal
-
-
-async def _finish_cleanup(task: asyncio.Task[None]) -> None:
-    cancelled = False
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            cancelled = True
-    task.result()
-    if cancelled:
-        raise asyncio.CancelledError
 
 
 async def _terminate(sandbox: Any) -> None:
@@ -51,51 +48,55 @@ async def _terminate(sandbox: Any) -> None:
         ) from exc
 
 
-class _ModalConnection:
-    def __init__(self, sandbox: Any, process: Any) -> None:
+async def _entrypoint_stderr(sandbox: Any, tail: bytearray) -> None:
+    async for chunk in sandbox.stderr:
+        encoded = chunk.encode(errors="replace")
+        tail.extend(encoded[-_DIAGNOSTIC_BYTES:])
+        if len(tail) > _DIAGNOSTIC_BYTES:
+            del tail[: len(tail) - _DIAGNOSTIC_BYTES]
+
+
+async def _transport_failure(sandbox: Any, error: EOFError | RemoteError) -> BaseException:
+    sandbox_id = sandbox.object_id
+    tail = bytearray()
+    diagnostic_error_text = ""
+    try:
+        async with asyncio.timeout(_DIAGNOSTIC_TIMEOUT):
+            await _entrypoint_stderr(sandbox, tail)
+    except TimeoutError:
+        diagnostic_error_text = "<entrypoint stderr retrieval timed out>"
+    except Exception as diagnostic_error:
+        details = f"{type(diagnostic_error).__name__}: {diagnostic_error}"
+        diagnostic_error_text = f"<entrypoint stderr unavailable: {details[:512]}>"
+    stderr = tail.decode(errors="replace").strip()
+    if diagnostic_error_text:
+        stderr = f"{stderr}\n{diagnostic_error_text}".strip()
+    if not stderr:
+        stderr = "<entrypoint stderr was empty>"
+
+    message = (
+        f"{error}\n"
+        f"[Modal worker diagnostics; sandbox={sandbox_id}; "
+        f"entrypoint stderr tail (at most {_DIAGNOSTIC_BYTES} bytes)]\n{stderr}"
+    )
+    if isinstance(error, EOFError):
+        return EOFError(message)
+    return RemoteError(message)
+
+
+class _ModalConnection(RemoteWorkerConnection):
+    """Use the shared WebSocket transport while owning the Modal sandbox."""
+
+    def __init__(self, sandbox: Any, websocket: ClientConnection) -> None:
+        super().__init__(websocket=websocket, _send_lock=asyncio.Lock())
         self._sandbox = sandbox
-        self._process = process
-        self._stdout = aiter(process.stdout)
-        self._buffer = ""
-        self._diagnostics = ""
-        self._send_lock = asyncio.Lock()
         self._close_task: asyncio.Task[None] | None = None
-        self._stderr_task = asyncio.create_task(self._read_stderr())
 
-    async def _read_stderr(self) -> None:
+    async def receive(self) -> bytes:
         try:
-            async for chunk in self._process.stderr:
-                self._diagnostics = (self._diagnostics + chunk)[-65536:]
-        except Exception as exc:
-            self._diagnostics = (self._diagnostics + str(exc))[-65536:]
-
-    async def send(self, message: dict[str, Any]) -> None:
-        async with self._send_lock:
-            if self._close_task is not None:
-                raise EOFError("Modal worker connection is closed")
-            payload = (json.dumps(encode_wire(message), separators=(",", ":")) + "\n").encode()
-            self._process.stdin.write(payload)
-            await self._process.stdin.drain.aio()
-
-    async def receive(self) -> dict[str, Any]:
-        while "\n" not in self._buffer:
-            if self._close_task is not None:
-                raise EOFError("Modal worker connection is closed")
-            try:
-                chunk = await anext(self._stdout)
-            except StopAsyncIteration:
-                raise EOFError(
-                    f"Modal worker {self._sandbox.object_id} exited: {self._diagnostics}"
-                ) from None
-            self._buffer += chunk
-        line, _, self._buffer = self._buffer.partition("\n")
-        try:
-            message = decode_wire(json.loads(line))
-        except (ValueError, TypeError) as exc:
-            raise RemoteError(f"Invalid Modal worker message: {exc}") from exc
-        if not isinstance(message, dict):
-            raise RemoteError("Modal worker message must be an object")
-        return message
+            return await super().receive()
+        except (EOFError, RemoteError) as error:
+            raise await _transport_failure(self._sandbox, error) from error
 
     async def close(self) -> None:
         if self._close_task is None:
@@ -103,14 +104,15 @@ class _ModalConnection:
         await _finish_cleanup(self._close_task)
 
     async def _close(self) -> None:
-        self._stderr_task.cancel()
-        await asyncio.gather(self._stderr_task, return_exceptions=True)
-        await _terminate(self._sandbox)
+        try:
+            await super().close()
+        finally:
+            await _terminate(self._sandbox)
 
 
 @dataclass(frozen=True, slots=True)
 class ModalPython:
-    """One native Python worker per owned Modal CPU sandbox."""
+    """A persistent Python interpreter in an owned, network-enabled Modal container."""
 
     app_name: str = "marionette"
     image: modal.Image | None = None
@@ -119,7 +121,6 @@ class ModalPython:
     memory: int | tuple[int, int] = (1024, 1024)
     sandbox_timeout: int = 900
     startup_timeout: float = 300.0
-    block_network: bool = True
 
     def __post_init__(self) -> None:
         if not self.app_name.strip():
@@ -136,25 +137,61 @@ class ModalPython:
         image = (
             self.image if self.image is not None else sdk.Image.debian_slim(python_version="3.12")
         )
+        worker_packages = (*WORKER_PACKAGES, f"websockets=={version('websockets')}")
+        package_args = " ".join(worker_packages)
         image = (
-            image.add_local_file(source.parent / "guest.py", "/opt/marionette/guest.py", copy=True)
+            image.uv_pip_install(*worker_packages)
+            .run_commands(
+                "uv venv --no-config --no-python-downloads --system-site-packages --python python /opt/marionette/venv",
+                f"uv pip install --no-config --no-python-downloads --python /opt/marionette/venv/bin/python {package_args}",
+            )
+            .add_local_file(source.parent / "guest.py", "/opt/marionette/guest.py", copy=True)
+            .add_local_file(source.parent / "wire.py", "/opt/marionette/wire.py", copy=True)
             .add_local_file(
                 source / "local_worker.py", "/opt/marionette/executors/local_worker.py", copy=True
             )
+            .add_local_file(
+                source / "native_stdio.py", "/opt/marionette/executors/native_stdio.py", copy=True
+            )
+            .add_local_file(
+                source / "websocket_worker.py",
+                "/opt/marionette/executors/websocket_worker.py",
+                copy=True,
+            )
+            .add_local_file(
+                source / "_process.py", "/opt/marionette/executors/_process.py", copy=True
+            )
             .workdir("/work")
+        )
+        worker_python = "/opt/marionette/venv/bin/python"
+        health_check = (
+            "import http.client\n"
+            f"connection = http.client.HTTPConnection('127.0.0.1', {_WORKER_PORT}, timeout=1)\n"
+            "connection.request('GET', '/health')\n"
+            "assert connection.getresponse().status == 200\n"
+            "connection.close()\n"
         )
         name = f"marionette-{uuid4().hex}"
         try:
             sandbox = await sdk.Sandbox.create.aio(
+                worker_python,
+                "-u",
+                "/opt/marionette/executors/websocket_worker.py",
+                "--port",
+                str(_WORKER_PORT),
                 app=app,
                 name=name,
                 image=image,
                 cpu=self.cpu,
                 memory=self.memory,
                 timeout=self.sandbox_timeout,
-                block_network=self.block_network,
+                block_network=False,
+                readiness_probe=sdk.Probe.with_exec(worker_python, "-c", health_check),
                 client=self.client,
             )
+        except sdk.exception.ImageBuildError:
+            # Modal finishes image preparation before requesting a sandbox.
+            raise
         except BaseException as opening_error:
 
             async def reclaim() -> None:
@@ -174,15 +211,22 @@ class ModalPython:
                 ) from opening_error
             raise
         try:
-            # Entrypoint stdout is a truncated log stream, not a lossless transport.
-            process = await sandbox.exec.aio(
-                "python",
-                "-u",
-                "/opt/marionette/executors/local_worker.py",
-                timeout=self.sandbox_timeout,
-                text=True,
+            await sandbox.wait_until_ready.aio(timeout=math.ceil(self.startup_timeout))
+            credentials = await sandbox.create_connect_token.aio(port=_WORKER_PORT)
+            endpoint = urlsplit(credentials.url)
+            if endpoint.scheme != "https" or not endpoint.netloc:
+                raise RemoteError("Modal returned an invalid secure worker endpoint")
+            url = urlunsplit(("wss", endpoint.netloc, endpoint.path or "/", endpoint.query, ""))
+            websocket = await connect(
+                url,
+                additional_headers={"Authorization": f"Bearer {credentials.token}"},
+                open_timeout=self.startup_timeout,
+                close_timeout=2.0,
+                max_size=None,
+                max_queue=4,
+                compression=None,
             )
-            return _ModalConnection(sandbox, process)
+            return _ModalConnection(sandbox, websocket)
         except BaseException:
             await _finish_cleanup(asyncio.create_task(_terminate(sandbox)))
             raise
@@ -190,11 +234,11 @@ class ModalPython:
     def capabilities(self) -> dict[str, Any]:
         return {
             "executor": "modal-python",
-            "transport": "modal-stdio-json-lines",
+            "transport": "modal-websocket-messagepack",
             "enforced": {
                 "files": "container",
                 "commands": "container",
-                "network": "blocked" if self.block_network else "allowed",
-                "dependencies": "container-python",
+                "network": "allowed",
+                "dependencies": "owned-managed-venv",
             },
         }

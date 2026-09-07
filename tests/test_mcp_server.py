@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +42,7 @@ async def test_mcp_server_uses_official_client_for_runtime_and_service_operation
         ],
     )
     server = create_mcp_server(
-        runtime, executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        runtime, executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
     )
 
     async with runtime, create_connected_server_and_client_session(server) as client:
@@ -95,7 +96,7 @@ async def test_mcp_server_uses_official_client_for_runtime_and_service_operation
 async def test_mcp_client_reports_structured_run_errors_via_official_sdk(tmp_path: Path) -> None:
     runtime = Runtime(storage=FileStorage(tmp_path / "storage", workspace_id="mcp-errors"))
     server = create_mcp_server(
-        runtime, executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        runtime, executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
     )
 
     async with runtime, create_connected_server_and_client_session(server) as client:
@@ -131,7 +132,7 @@ async def test_mcp_client_cannot_bypass_runtime_tool_policy(tmp_path: Path) -> N
         middleware=[boundary_policy_middleware(policy, audit_log=audit)],
     )
     server = create_mcp_server(
-        runtime, executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        runtime, executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
     )
 
     async with runtime, create_connected_server_and_client_session(server) as client:
@@ -152,7 +153,7 @@ async def test_mcp_clients_isolate_python_state_and_roundtrip_binary_artifacts()
     from marionette.guest import encode_wire
 
     async with Runtime() as runtime:
-        server = create_mcp_server(runtime, executor=LocalPython(venv="none"))
+        server = create_mcp_server(runtime, executor=LocalPython(python=sys.executable))
         async with create_connected_server_and_client_session(server) as first:
             initialized = await first.call_tool(
                 "run_code", {"code": "private_value = 23; private_value"}
@@ -188,13 +189,13 @@ def test_mcp_server_rejects_executor_for_runtime_client() -> None:
     client = RuntimeClient.connect("http://127.0.0.1:8080", token="secret")
 
     with pytest.raises(ValueError, match="cannot be provided with a RuntimeClient"):
-        create_mcp_server(client, executor=LocalPython(venv="none"))
+        create_mcp_server(client, executor=LocalPython(python=sys.executable))
 
 
 @pytest.mark.asyncio
 async def test_mcp_reset_discards_interpreter_state_but_preserves_workspace(tmp_path: Path) -> None:
     async with Runtime(storage=FileStorage(tmp_path / "store")) as runtime:
-        server = create_mcp_server(runtime, executor=LocalPython(venv="none"))
+        server = create_mcp_server(runtime, executor=LocalPython(python=sys.executable))
         async with create_connected_server_and_client_session(server) as client:
             initialized = await client.call_tool(
                 "run_code",
@@ -235,7 +236,7 @@ await workflows.create("kept_flow", "async def run():\\n    return 42")
 async def test_mcp_deadline_requires_explicit_reset_and_survives_reset() -> None:
     async with Runtime() as runtime:
         server = create_mcp_server(
-            runtime, executor=LocalPython(venv="none"), execution_timeout=0.2
+            runtime, executor=LocalPython(python=sys.executable), execution_timeout=0.2
         )
         async with create_connected_server_and_client_session(server) as client:
             timed_out = await client.call_tool("run_code", {"code": "import time; time.sleep(10)"})
@@ -256,4 +257,6 @@ async def test_mcp_deadline_requires_explicit_reset_and_survives_reset() -> None
 @pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), True])
 def test_mcp_factory_rejects_invalid_execution_timeout(timeout: float) -> None:
     with pytest.raises(ValueError, match="finite positive"):
-        create_mcp_server(Runtime(), executor=LocalPython(venv="none"), execution_timeout=timeout)
+        create_mcp_server(
+            Runtime(), executor=LocalPython(python=sys.executable), execution_timeout=timeout
+        )

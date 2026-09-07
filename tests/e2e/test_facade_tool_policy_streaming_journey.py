@@ -42,7 +42,7 @@ async def test_public_runtime_facade_drives_real_cli_http_mcp_tools_policy_and_s
 
         async with runtime:
             async with runtime.session(
-                executor=LocalPython(workdir=tmp_path / "work", venv="none")
+                executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
             ) as session:
                 async with session.stream(
                     """
@@ -111,7 +111,7 @@ async def test_managed_venv_syncs_preconfigured_dependency_across_reopened_runti
     first = Runtime.from_base(base)
     async with first:
         async with first.session(
-            executor=LocalPython(workdir=tmp_path / "first-work", venv="managed"),
+            executor=LocalPython(workdir=tmp_path / "first-work"),
             sync_deps=True,
         ) as session:
             installed = await session.run(
@@ -125,7 +125,7 @@ from packaging.version import Version
     second = Runtime.from_base(base)
     async with second:
         async with second.session(
-            executor=LocalPython(workdir=tmp_path / "second-work", venv="managed"),
+            executor=LocalPython(workdir=tmp_path / "second-work"),
             sync_deps=True,
         ) as session:
             reopened = await session.run(

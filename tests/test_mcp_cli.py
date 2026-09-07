@@ -94,8 +94,8 @@ async def test_mcp_stdio_command_uses_official_client_and_persists_base_workspac
             str(base),
             "--executor",
             "local",
-            "--venv",
-            "none",
+            "--python",
+            sys.executable,
         ],
     )
 
@@ -146,8 +146,8 @@ async def test_mcp_http_command_uses_official_streamable_http_client(tmp_path: P
             str(base),
             "--executor",
             "local",
-            "--venv",
-            "none",
+            "--python",
+            sys.executable,
             "--transport",
             "http",
             "--host",
@@ -198,8 +198,8 @@ async def test_mcp_http_auth_protects_streamable_http_transport(tmp_path: Path) 
             str(base),
             "--executor",
             "local",
-            "--venv",
-            "none",
+            "--python",
+            sys.executable,
             "--transport",
             "http",
             "--host",
@@ -342,13 +342,30 @@ def test_mcp_cli_applies_runtime_dependency_policy_to_redis_storage(
 
 def test_mcp_cli_rejects_flags_from_the_other_executor() -> None:
     with pytest.raises(
-        ConfigError, match="--venv and --python configure the local Python executor"
+        ConfigError, match="--venv-path and --python configure the local Python executor"
     ):
-        validate_args(_parsed("--executor", "pyodide", "--venv", "none"))
+        validate_args(_parsed("--executor", "pyodide", "--venv-path", "worker-venv"))
     with pytest.raises(
         ConfigError, match="--deno-executable and --deno-dir configure the Pyodide executor"
     ):
         validate_args(_parsed("--executor", "local", "--deno-executable", "deno"))
+
+
+def test_mcp_cli_rejects_fixed_venv_path_for_http_transport() -> None:
+    with pytest.raises(
+        ConfigError,
+        match="--venv-path cannot be combined with --transport http",
+    ):
+        validate_args(
+            _parsed(
+                "--executor",
+                "local",
+                "--transport",
+                "http",
+                "--venv-path",
+                "worker-venv",
+            )
+        )
 
 
 def test_mcp_cli_rejects_local_auth_token() -> None:
@@ -365,7 +382,8 @@ def test_mcp_cli_honors_explicit_startup_timeout() -> None:
 
 def test_mcp_cli_applies_executor_defaults_only_when_omitted() -> None:
     local = executor_from_args(_parsed("--executor", "local"))
-    assert local.venv == "managed"
+    assert local.python is None
+    assert local.venv_path is None
     assert local.startup_timeout == 30.0
     pyodide = executor_from_args(_parsed("--executor", "pyodide"))
     assert pyodide.deno_executable == "deno"

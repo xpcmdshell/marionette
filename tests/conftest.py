@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,7 @@ from marionette import Executor, LocalPython, ModalPython, Pyodide
 )
 def interpreter_executor(request: pytest.FixtureRequest, tmp_path: Path) -> Executor:
     if request.param == "local":
-        return LocalPython(workdir=tmp_path / "work", venv="none")
+        return LocalPython(workdir=tmp_path / "work", python=sys.executable)
     if request.param == "modal":
         return ModalPython(app_name="marionette-tests", sandbox_timeout=180)
     return Pyodide(

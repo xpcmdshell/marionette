@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -51,7 +52,7 @@ async def test_policy_middleware_records_approval_denial_and_policy_evidence(
 
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
         ) as session:
             allowed = await session.run('await tools.text.echo(text="safe")', timeout=10.0)
             denied = await session.run('await tools.secrets.read(name="token")', timeout=10.0)
@@ -117,7 +118,7 @@ async def test_boundary_policy_middleware_guards_code_artifacts_workflows_and_de
 
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
         ) as session:
             allowed = await session.run(
                 '''
@@ -246,7 +247,7 @@ async def test_boundary_policy_middleware_guards_tools_before_tool_middleware(
 
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
         ) as session:
             denied = await session.run("await tools.secrets.read()", timeout=10.0)
     assert denied.status == "error"
@@ -277,7 +278,7 @@ async def test_code_run_boundary_applies_once_on_cold_runtime_and_allows_rewrite
     runtime = Runtime(middleware=[rewrite_middleware])
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
         ) as session:
             result = await session.run('"original"', timeout=10.0)
 
@@ -300,7 +301,7 @@ async def test_boundary_middleware_preserves_incremental_output() -> None:
         tools=[PythonToolProvider(namespace="control", functions={"wait": wait_for_release})],
         middleware=[pass_through],
     ) as runtime:
-        async with runtime.session(executor=LocalPython(venv="none")) as session:
+        async with runtime.session(executor=LocalPython(python=sys.executable)) as session:
             async with session.stream(
                 "print('ready'); await tools.control.wait(); 42", timeout=5
             ) as events:
@@ -335,7 +336,7 @@ async def test_session_sync_deps_uses_boundary_policy(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError):
         async with runtime:
             async with runtime.session(
-                executor=LocalPython(workdir=tmp_path / "work", venv="none"),
+                executor=LocalPython(workdir=tmp_path / "work", python=sys.executable),
                 sync_deps=True,
             ):
                 pass
@@ -359,7 +360,7 @@ async def test_boundary_denied_stream_preserves_run_lifecycle_events(tmp_path: P
 
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
         ) as session:
             async with session.stream('"blocked"', timeout=10.0) as stream:
                 events = [event async for event in stream]
@@ -373,7 +374,7 @@ async def test_boundary_denied_stream_preserves_run_lifecycle_events(tmp_path: P
 @pytest.mark.asyncio
 async def test_runtime_health_probe_exercises_worker_without_closing_runtime() -> None:
     async with Runtime() as runtime:
-        executor = LocalPython(venv="none")
+        executor = LocalPython(python=sys.executable)
         healthy = await check_runtime_health(runtime, executor=executor)
         unhealthy = await check_runtime_health(runtime, executor=executor, probe_code="1 / 0")
         await runtime.artifacts.save("after-probe", "still open")

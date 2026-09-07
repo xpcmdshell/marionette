@@ -34,8 +34,6 @@ def main(argv: list[str] | None = None) -> None:
         "$MARIONETTE_REDIS_PREFIX",
         "--workspace-id",
         "$MARIONETTE_WORKSPACE_ID",
-        "--venv",
-        "managed",
     ]
     payload = {
         "image": args.image,

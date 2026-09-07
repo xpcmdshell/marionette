@@ -7,7 +7,7 @@ Marionette exposes host tools, storage, and workflows to persistent Python sessi
 Use Python 3.13 or newer and `uv`. From the repository root:
 
 ```sh
-uv sync --locked --extra testing --extra redis --extra modal --extra copilot
+uv sync --locked --extra testing --extra redis --extra modal --extra sprites --extra copilot
 uv run --no-sync pre-commit install --install-hooks
 ```
 
@@ -17,13 +17,17 @@ Linked worktrees share the installed hook, but each needs its own `uv sync` setu
 
 Installing optional SDKs does not require credentials or authorize live service calls.
 
+`SpritePython` requires the `sprites` extra and authenticates with `SPRITE_TOKEN`. A Sprite CLI
+login does not populate that environment variable or otherwise configure the SDK. Live Sprite tests
+remain explicitly opt-in.
+
 The regular integration suite also needs Deno and `ripgrep` (`rg`) on `PATH`. Docker tests need a running Docker daemon. CI pins its tool versions in `.github/workflows/ci.yml`.
 
 ## Repository map
 
 - `src/marionette/runtime.py` and `session.py`: host runtime, session lifecycle, and execution orchestration.
 - `src/marionette/guest.py`: shared Python-side guest bridge.
-- `src/marionette/executors/`: local Python, Deno/Pyodide, Modal, and remote execution backends.
+- `src/marionette/executors/`: local Python, Deno/Pyodide, Modal, Sprite, and remote execution backends.
 - `src/marionette/tools.py`, `services.py`, `workflows.py`, `artifacts.py`, and storage modules: host capabilities and persistence.
 - `src/marionette/cli/`: command-line entry points.
 - `tests/`: unit and integration tests, including Docker and explicitly enabled live-service coverage.
@@ -35,6 +39,15 @@ The regular integration suite also needs Deno and `ripgrep` (`rg`) on `PATH`. Do
 - **Use practical type hints.** Annotate parameters, return values, and variables where types are known or can be expressed simply. Aim for complete, useful annotations on external developer- and consumer-facing APIs. Avoid redundant local annotations when inference is clear. Type hints describe contracts; they do not enforce values at runtime. Do not introduce casts, suppression comments, unnecessary coercions, or elaborate abstractions just to satisfy a checker or annotate everything. Keep annotation work scoped to the change.
 - **Test real use cases and behavior.** Prioritize core features and end-to-end workflows across meaningful combinations of frontends, backends, and configurations, rather than aiming for one unit test per function. Each test should fail on a plausible bug in observable behavior. Avoid tautologies, member-existence checks, and assertions about source spelling or internal wiring. Focused unit tests are useful for genuine edge cases and failure paths. Exercise real functionality and services when practical instead of mocking them away. Use mocks only where a real dependency or failure condition is impractical to exercise, and do not treat mocked coverage as proof of the real integration. Live paid or authenticated tests still require explicit permission.
 - **Follow existing codebase conventions.** Reuse established interfaces, naming, structure, and code style rather than introducing a competing pattern. Let Ruff handle formatting. Keep guest execution responsibilities separate from host capability policy, and update affected callers and documentation when changing a public contract.
+
+## Documentation audience
+
+`README.md` and `docs/` are user-facing. Include information that helps users configure, use,
+integrate, or troubleshoot Marionette, including observable API behavior and limitations they
+can act on. Do not add internal implementation explanations, debugging narratives, or records
+of completed work merely because code changed. Ask what a user can do with the information.
+Keep maintainer-facing design reasoning beside the relevant code, and contributor instructions
+in this file. An internal-only change usually needs no user-documentation update.
 
 ## Commit checks
 
@@ -65,10 +78,10 @@ uv run --no-sync pytest tests/test_runtime_convenience_constructors.py
 Use the actual relevant test path; inspect `tests/` rather than assuming every module has a matching test file. Run the broader regular suite when changes cross backend or runtime boundaries:
 
 ```sh
-MARIONETTE_RUN_MODAL_E2E=0 MARIONETTE_RUN_NETWORK_E2E=1 uv run --no-sync pytest -m "not docker"
+MARIONETTE_RUN_MODAL_E2E=0 MARIONETTE_RUN_SPRITE_E2E=0 MARIONETTE_RUN_NETWORK_E2E=1 uv run --no-sync pytest -m "not docker"
 ```
 
-Network-enabled tests may download packages and public resources. They are not permission to make paid or authenticated service calls. Do not enable live Modal or LLM tests unless explicitly requested.
+Network-enabled tests may download packages and public resources. They are not permission to make paid or authenticated service calls. Do not enable live Modal, Sprite, or LLM tests unless explicitly requested. Sprite coverage is opt-in with `MARIONETTE_RUN_SPRITE_E2E=1`; setting the flag and making the live call still require explicit permission because the test creates billable account resources.
 
 For container-related changes, with Docker running:
 

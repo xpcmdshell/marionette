@@ -16,6 +16,7 @@ concurrency:
 env:
   MARIONETTE_RUN_MODAL_E2E: "0"
   MARIONETTE_RUN_NETWORK_E2E: "1"
+  MARIONETTE_RUN_SPRITE_E2E: "0"
 
 jobs:
   quality:
@@ -59,9 +60,38 @@ jobs:
       - name: Install ripgrep
         run: sudo apt-get update && sudo apt-get install --yes ripgrep
       - name: Install dependencies
-        run: uv sync --locked --python 3.13 --extra testing --extra redis --extra modal --extra copilot
+        run: uv sync --locked --python 3.13 --extra testing --extra redis --extra modal --extra sprites --extra copilot
       - name: Run tests
         run: uv run --no-sync pytest -m "not docker"
+
+  windows-native:
+    name: Windows native lifecycle
+    needs: quality
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install dependencies
+        run: uv sync --locked --python 3.13 --extra testing
+      - name: Run native lifecycle tests
+        run: >-
+          uv run --no-sync pytest
+          tests/test_local_subprocess_executor.py
+          tests/test_guest_task_lifecycle.py::test_uncaught_fatal_exit_retires_native_session_and_runtime_recovers
+          tests/test_guest_task_lifecycle.py::test_fatal_exit_from_task_cleanup_retires_native_session
+          tests/test_session_lifecycle.py::test_startup_shutdown_reclaims_a_late_acquired_interpreter
+          tests/test_session_lifecycle.py::test_host_cannot_await_its_own_shutdown_but_external_owner_can
+          tests/test_session_lifecycle.py::test_repeated_runtime_close_cancellation_finishes_host_and_provider_cleanup
 
   container-integration:
     name: Container integration
@@ -81,7 +111,7 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - name: Install dependencies
-        run: uv sync --locked --python 3.13 --extra testing --extra redis --extra modal --extra copilot
+        run: uv sync --locked --python 3.13 --extra testing --extra redis --extra modal --extra sprites --extra copilot
       - name: Require Docker and Redis image
         run: |
           docker info

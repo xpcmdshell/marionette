@@ -82,7 +82,7 @@ recipes:
 
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
         ) as session:
             valid = await session.run(
                 """

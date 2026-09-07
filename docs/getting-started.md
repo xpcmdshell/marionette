@@ -8,7 +8,7 @@ The main boundaries are:
 
 - **Runtime** owns configured tools, artifacts, workflows, dependencies, middleware, and provider lifetimes.
 - **Session** owns one interpreter and one active execution at a time.
-- **Executor** decides where that interpreter runs: `LocalPython`, `Pyodide`, `ModalPython`, or a remote worker through `RemotePython`.
+- **Executor** decides where that interpreter runs: `LocalPython`, `Pyodide`, `ModalPython`, `SpritePython`, or a remote worker through `RemotePython`.
 - **RuntimeClient** connects to an already hosted Runtime. It is different from a remote worker transport.
 
 Inside a session, agent code can call configured CLI, HTTP, MCP, or Python tools through generated `tools.*` bindings; save and load durable state through `artifacts.*`; create, search, and invoke reusable `workflows.*`; inspect or request dependency changes through `deps.*`; and use normal Python control flow, async I/O, and approved packages.
@@ -24,6 +24,11 @@ uv run python examples/quickstart.py --workspace .marionette
 ```
 
 Every session names its executor explicitly.
+
+For an ephemeral native VM without deploying a remote worker, install `marionette[sprites]`, set
+`SPRITE_TOKEN`, then choose `SpritePython()` for the session. Sprite CLI login does not configure
+the SDK environment automatically. See [execution environments](execution.md#run-python-in-an-owned-sprite)
+for setup, client injection, lifecycle, and network boundaries.
 
 ## Reuse one interpreter across executions
 

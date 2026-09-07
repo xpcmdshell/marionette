@@ -4,66 +4,90 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
-import json
 import os
-import shutil
+import socket
 import sys
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
 
-_GUEST_SPEC = importlib.util.spec_from_file_location(
-    "_marionette_portable_guest",
-    Path(__file__).resolve().parents[1] / "guest.py",
-)
-if _GUEST_SPEC is None or _GUEST_SPEC.loader is None:
-    raise RuntimeError("shared guest source is unavailable")
-_GUEST_MODULE = importlib.util.module_from_spec(_GUEST_SPEC)
-sys.modules[_GUEST_SPEC.name] = _GUEST_MODULE
-_GUEST_SPEC.loader.exec_module(_GUEST_MODULE)
+_SOURCE_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_portable(name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(name, _SOURCE_ROOT / filename)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"shared {filename} source is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_GUEST_MODULE = _load_portable("_marionette_portable_guest", "guest.py")
+_WIRE_MODULE = _load_portable("_marionette_portable_wire", "wire.py")
 Guest = _GUEST_MODULE.Guest
 HostCallError = _GUEST_MODULE.HostCallError
-decode_wire = _GUEST_MODULE.decode_wire
-encode_wire = _GUEST_MODULE.encode_wire
-_CONTROL_STDOUT = sys.stdout
+CHUNK_BYTES = _WIRE_MODULE.CHUNK_BYTES
+EncodeError = _WIRE_MODULE.EncodeError
+FrameDecoder = _WIRE_MODULE.FrameDecoder
+decode_message = _WIRE_MODULE.decode_message
+encode_message = _WIRE_MODULE.encode_message
+frame_header = _WIRE_MODULE.frame_header
+prepare_result = _WIRE_MODULE.prepare_result
+_CONTROL_STDIN = sys.stdin.buffer
+_CONTROL_STDOUT = sys.stdout.buffer
+_WRITE_LOCK = threading.Lock()
 _PENDING_HOST_CALLS: dict[str, asyncio.Future[dict[str, Any]]] = {}
-_COMMANDS: asyncio.Queue[dict[str, Any] | BaseException] = asyncio.Queue()
+_COMMANDS: asyncio.Queue[dict[str, Any] | BaseException] = asyncio.Queue(maxsize=1)
 _ATTEMPTED_INSTALLS: set[str] = set()
 
 
 def _write(message: dict[str, Any]) -> None:
-    _CONTROL_STDOUT.write(json.dumps(encode_wire(message), separators=(",", ":")) + "\n")
-    _CONTROL_STDOUT.flush()
+    with _WRITE_LOCK:
+        payload = encode_message(message)
+        for part in (frame_header(len(payload)), payload):
+            with memoryview(part) as view:
+                offset = 0
+                while offset < len(view):
+                    written = _CONTROL_STDOUT.write(view[offset : offset + CHUNK_BYTES])
+                    if written is None or written <= 0:
+                        raise EOFError("worker stdout stopped accepting bytes")
+                    offset += written
+        _CONTROL_STDOUT.flush()
 
 
-async def _read_stdin_line() -> str:
-    line = await asyncio.to_thread(sys.stdin.readline)
-    if not line:
-        raise EOFError("host stdin closed")
-    return line
+def _read_chunk() -> bytes:
+    read1 = getattr(_CONTROL_STDIN, "read1", None)
+    if read1 is not None:
+        return read1(CHUNK_BYTES)
+    return _CONTROL_STDIN.read(CHUNK_BYTES)
 
 
 async def _input_reader() -> None:
     """Read stdin exactly once and route host replies by RPC id."""
-
+    decoder = FrameDecoder()
     try:
         while True:
-            line = await _read_stdin_line()
-            try:
-                message = decode_wire(json.loads(line))
-            except Exception as exc:
-                await _COMMANDS.put(RuntimeError(f"invalid host message: {exc}"))
+            packet = decoder.pop()
+            if packet is None:
+                chunk = await asyncio.to_thread(_read_chunk)
+                if not chunk:
+                    decoder.eof()
+                decoder.feed(chunk)
                 continue
-            if not isinstance(message, dict):
-                await _COMMANDS.put(RuntimeError("host message must be an object"))
-                continue
+            message = decode_message(packet)
+            del packet
             if message.get("type") == "host.result":
                 request_id = str(message.get("id") or "")
                 pending = _PENDING_HOST_CALLS.get(request_id)
                 if pending is not None and not pending.done():
                     pending.set_result(message)
+                del pending, message
                 continue
             await _COMMANDS.put(message)
+            del message
     except asyncio.CancelledError:
         raise
     except BaseException as exc:
@@ -75,8 +99,7 @@ async def _input_reader() -> None:
 
 async def _host_call(target: str, method: str, kwargs: dict[str, Any]) -> Any:
     request_id = f"rpc-{uuid.uuid4().hex}"
-    loop = asyncio.get_running_loop()
-    result: asyncio.Future[dict[str, Any]] = loop.create_future()
+    result: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
     _PENDING_HOST_CALLS[request_id] = result
     try:
         _write(
@@ -101,6 +124,10 @@ async def _host_call(target: str, method: str, kwargs: dict[str, Any]) -> Any:
     )
 
 
+def _is_virtual_environment() -> bool:
+    return sys.prefix != sys.base_prefix or hasattr(sys, "real_prefix")
+
+
 async def _install_package(spec: str) -> dict[str, Any]:
     package = str(spec).strip()
     if not package:
@@ -112,12 +139,30 @@ async def _install_package(spec: str) -> dict[str, Any]:
         }
     if package in _ATTEMPTED_INSTALLS:
         return {"installed": [], "already_present": [package], "failed": [], "diagnostics": []}
-    uv = shutil.which("uv")
-    command = (
-        [uv, "pip", "install", "--python", sys.executable, package]
-        if uv
-        else [sys.executable, "-m", "pip", "install", package]
-    )
+    if not _is_virtual_environment():
+        return {
+            "installed": [],
+            "already_present": [],
+            "failed": [package],
+            "diagnostics": [
+                {
+                    "package": package,
+                    "error": "package installation requires a virtual environment",
+                }
+            ],
+        }
+    import uv
+
+    command = [
+        uv.find_uv_bin(),
+        "pip",
+        "install",
+        "--no-config",
+        "--no-python-downloads",
+        "--python",
+        sys.executable,
+        package,
+    ]
     process = await asyncio.create_subprocess_exec(
         *command,
         stdout=asyncio.subprocess.PIPE,
@@ -169,6 +214,16 @@ def _emit_for(request_id: str):
     return emit
 
 
+def _execution_error(request_id: str, kind: str, message: str) -> dict[str, Any]:
+    return {
+        "type": "exec.result",
+        "id": request_id,
+        "status": "error",
+        "value": None,
+        "error": {"kind": kind, "message": message, "traceback": None},
+    }
+
+
 async def _serve() -> None:
     reader = asyncio.create_task(_input_reader())
     guest: Guest | None = None
@@ -179,6 +234,7 @@ async def _serve() -> None:
                 if isinstance(command, EOFError):
                     return
                 _write({"type": "error", "id": "worker", "message": str(command)})
+                command = None
                 continue
             message = command
             request_id = str(message.get("id") or "unknown")
@@ -189,33 +245,25 @@ async def _serve() -> None:
                     manifest,
                     host_call=_host_call,
                     install_packages=_install_packages,
+                    prepare_result=prepare_result,
                     emit=lambda _kind, _data: None,
                     artifact_path=os.path.join(os.getcwd(), ".marionette", "artifacts"),
+                    propagate_fatal_task_exceptions=True,
                 )
                 _write({"type": "ready", "id": request_id})
+                command = message = manifest = None
                 continue
             if message_type == "exec":
                 if guest is None:
-                    _write(
-                        {
-                            "type": "exec.result",
-                            "id": request_id,
-                            "status": "error",
-                            "value": None,
-                            "error": {
-                                "kind": "protocol",
-                                "message": "worker is not initialized",
-                                "traceback": None,
-                            },
-                        }
-                    )
+                    _write(_execution_error(request_id, "protocol", "worker is not initialized"))
+                    command = message = None
                     continue
-                # Bind the per-execution emitter without changing the shared
-                # Guest implementation.  The host owns the execution task.
                 guest._emit_callback = _emit_for(request_id)  # type: ignore[attr-defined]
                 try:
                     result = await guest.execute(
-                        str(message.get("code") or ""), request_id=request_id
+                        str(message.get("code") or ""),
+                        request_id=request_id,
+                        output=(sys.stdout, sys.stderr),
                     )
                 except asyncio.CancelledError:
                     raise
@@ -229,7 +277,11 @@ async def _serve() -> None:
                             "traceback": None,
                         },
                     }
-                _write({"type": "exec.result", "id": request_id, **result})
+                try:
+                    _write({"type": "exec.result", "id": request_id, **result})
+                except EncodeError as exc:
+                    _write(_execution_error(request_id, "EncodeError", str(exc)))
+                command = message = result = None
                 continue
             if message_type == "close":
                 return
@@ -240,6 +292,7 @@ async def _serve() -> None:
                     "message": f"unknown message type: {message_type}",
                 }
             )
+            command = message = None
     finally:
         reader.cancel()
         await asyncio.gather(reader, return_exceptions=True)
@@ -248,5 +301,34 @@ async def _serve() -> None:
                 pending.cancel()
 
 
+def main() -> None:
+    global _CONTROL_STDIN, _CONTROL_STDOUT
+    if len(sys.argv) == 4 and sys.argv[1] == "--guest":
+        # Keep Python strings lossless, including lone surrogates. The supervisor
+        # decodes this stream before encoding output events into worker packets.
+        sys.stdout.reconfigure(encoding="utf-8", errors="surrogatepass")
+        sys.stderr.reconfigure(encoding="utf-8", errors="surrogatepass")
+        with socket.create_connection(("127.0.0.1", int(sys.argv[2]))) as connection:
+            connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            connection.sendall((sys.argv[3] + "\n").encode("ascii"))
+            with (
+                connection.makefile("rb") as _CONTROL_STDIN,
+                connection.makefile("wb") as _CONTROL_STDOUT,
+            ):
+                runner = asyncio.Runner()
+                try:
+                    runner.run(_serve())
+                except BaseException:
+                    # Once the command loop escapes, the interpreter cannot be
+                    # reused. Closing the runner here can wait indefinitely for
+                    # the control reader blocked in the default executor.
+                    os._exit(1)
+                finally:
+                    runner.close()
+    else:
+        supervisor = _load_portable("_marionette_native_stdio", "executors/native_stdio.py")
+        raise SystemExit(supervisor.run(Path(__file__).resolve(), _WIRE_MODULE))
+
+
 if __name__ == "__main__":
-    asyncio.run(_serve())
+    main()

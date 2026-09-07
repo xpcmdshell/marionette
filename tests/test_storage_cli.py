@@ -122,7 +122,7 @@ def test_store_cli_bootstrap_list_diff_pull_and_runtime_reuse(tmp_path: Path) ->
         nonlocal result
         async with runtime:
             async with runtime.session(
-                executor=LocalPython(workdir=pulled / "work", venv="none")
+                executor=LocalPython(workdir=pulled / "work", python=sys.executable)
             ) as session:
                 result = await session.run(
                     """
@@ -206,7 +206,7 @@ def test_store_cli_bootstraps_file_workspace_to_redis_and_pulls_reusable_copy(
         nonlocal result
         async with runtime:
             async with runtime.session(
-                executor=LocalPython(workdir=pulled / "work", venv="none")
+                executor=LocalPython(workdir=pulled / "work", python=sys.executable)
             ) as session:
                 result = await session.run(
                     """

@@ -243,7 +243,7 @@ async def build_resources(
     if worker_url is None:
 
         def executor_factory():
-            return LocalPython(workdir=workspace / "work", venv="none")
+            return LocalPython(workdir=workspace / "work", python=sys.executable)
     else:
 
         def executor_factory():
@@ -283,7 +283,7 @@ async def serve_example_satellite(
         async with resources.runtime:
             server = SatelliteServer(
                 resources.runtime,
-                executor_factory=lambda: LocalPython(venv="none"),
+                executor_factory=lambda: LocalPython(python=sys.executable),
                 auth_token=auth_token,
                 host=host,
                 port=port,

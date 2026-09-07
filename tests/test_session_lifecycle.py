@@ -4,6 +4,7 @@ import asyncio
 import os
 import sys
 from pathlib import Path
+from tempfile import TemporaryFile
 
 import pytest
 
@@ -11,10 +12,12 @@ from marionette import (
     CLICommand,
     CLIToolProvider,
     LocalPython,
+    PythonToolProvider,
     Runtime,
     SessionBusyError,
     SessionClosedError,
 )
+from marionette.executors.base import WorkerConnection
 
 
 def test_session_requires_explicit_execution_boundary() -> None:
@@ -32,7 +35,9 @@ async def test_runtime_and_session_lifecycle_are_explicit_and_idempotent(tmp_pat
     assert runtime.is_running is False
     await runtime.start()
     await runtime.start()
-    session = runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none"))
+    session = runtime.session(
+        executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
+    )
     await session.start()
     await session.start()
     async with session:
@@ -58,7 +63,7 @@ async def test_session_cancel_stops_running_code_and_allows_replacement_session(
     runtime = Runtime()
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "cancelled", venv="none")
+            executor=LocalPython(workdir=tmp_path / "cancelled", python=sys.executable)
         ) as session:
             running = asyncio.create_task(
                 session.run(
@@ -75,7 +80,7 @@ time.sleep(30)
             interrupted = await running
 
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "replacement", venv="none")
+            executor=LocalPython(workdir=tmp_path / "replacement", python=sys.executable)
         ) as replacement:
             recovered = await replacement.run("6 * 7", timeout=10.0)
 
@@ -92,7 +97,7 @@ async def test_session_rejects_overlapping_executions_without_hidden_queue(tmp_p
     runtime = Runtime()
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "overlap", venv="none")
+            executor=LocalPython(workdir=tmp_path / "overlap", python=sys.executable)
         ) as session:
             running = asyncio.create_task(
                 session.run("import time; time.sleep(1); 42", timeout=10.0)
@@ -111,7 +116,7 @@ async def test_session_timeout_retires_session_and_requires_new_session(tmp_path
     runtime = Runtime()
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "timed-out", venv="none")
+            executor=LocalPython(workdir=tmp_path / "timed-out", python=sys.executable)
         ) as session:
             timed_out = await session.run("import time; time.sleep(10)", timeout=0.2)
             assert session.is_running is False
@@ -119,7 +124,7 @@ async def test_session_timeout_retires_session_and_requires_new_session(tmp_path
                 await session.run("21 * 2", timeout=10.0)
 
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "fresh", venv="none")
+            executor=LocalPython(workdir=tmp_path / "fresh", python=sys.executable)
         ) as replacement:
             fresh = await replacement.run("21 * 2", timeout=10.0)
 
@@ -136,7 +141,7 @@ async def test_runtime_context_closes_child_session_after_user_exception(tmp_pat
     with pytest.raises(RuntimeError, match="boom"):
         async with runtime:
             session = runtime.session(
-                executor=LocalPython(workdir=tmp_path / "exception", venv="none")
+                executor=LocalPython(workdir=tmp_path / "exception", python=sys.executable)
             )
             await session.start()
             result = await session.run("value = 10", timeout=10.0)
@@ -159,7 +164,7 @@ async def test_cancellation_terminates_the_active_host_cli_tool(tmp_path: Path) 
         },
     )
     async with Runtime(tools=[provider]) as runtime:
-        async with runtime.session(executor=LocalPython(venv="none")) as session:
+        async with runtime.session(executor=LocalPython(python=sys.executable)) as session:
             running = asyncio.create_task(session.run("await tools.process.wait()"))
             async with asyncio.timeout(10):
                 while not pid_file.exists():
@@ -170,3 +175,155 @@ async def test_cancellation_terminates_the_active_host_cli_tool(tmp_path: Path) 
             assert interrupted.status == "interrupted"
             with pytest.raises(ProcessLookupError):
                 os.kill(pid, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("shutdown", "settles_late"),
+    [
+        ("close", False),
+        ("close", True),
+        ("cancel-start", False),
+        ("cancel-start", True),
+        ("cancel-executor", False),
+    ],
+)
+async def test_startup_shutdown_reclaims_a_late_acquired_interpreter(
+    tmp_path: Path, shutdown: str, settles_late: bool
+) -> None:
+    acquired, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    environment = tmp_path / "interpreter"
+
+    class DelayedLocalPython(LocalPython):
+        async def open(self) -> WorkerConnection:
+            connection = await super().open()
+            acquired.set()
+            try:
+                await release.wait()
+                if shutdown == "cancel-executor":
+                    raise asyncio.CancelledError
+            except asyncio.CancelledError:
+                # Provider cancellation may reclaim an accepted resource or
+                # settle with a result that still needs an owner.
+                cancelled.set()
+                await release.wait()
+                if not settles_late:
+                    await connection.close()
+                    raise
+            return connection
+
+    async with Runtime() as runtime:
+        session = runtime.session(executor=DelayedLocalPython(venv_path=environment))
+        starting = asyncio.create_task(session.start())
+        try:
+            async with asyncio.timeout(30):
+                await acquired.wait()
+                if shutdown == "close":
+                    closing = asyncio.create_task(session.close())
+                elif shutdown == "cancel-start":
+                    starting.cancel()
+                    closing = starting
+                else:
+                    release.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await starting
+                    closing = None
+                if closing is not None:
+                    await cancelled.wait()
+                    assert not closing.done()
+                    release.set()
+                if shutdown == "close":
+                    await closing
+                    with pytest.raises(SessionClosedError):
+                        await starting
+                elif shutdown == "cancel-start":
+                    with pytest.raises(asyncio.CancelledError):
+                        await starting
+        finally:
+            release.set()
+            await asyncio.gather(starting, return_exceptions=True)
+            await session.close()
+
+        assert not environment.exists()
+        assert not session.is_running
+        with pytest.raises(SessionClosedError):
+            await session.start()
+        with pytest.raises(SessionClosedError):
+            await session.run("42")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "operation"), [("session", "close"), ("session", "cancel"), ("runtime", "close")]
+)
+async def test_host_cannot_await_its_own_shutdown_but_external_owner_can(
+    tmp_path: Path, scope: str, operation: str
+) -> None:
+    async def stop() -> None:
+        owner = runtime if scope == "runtime" else session
+        # Host integrations often forward calls through their own tasks.
+        await asyncio.create_task(getattr(owner, operation)())
+
+    provider = PythonToolProvider(namespace="control", functions={"stop": stop})
+    async with Runtime(tools=[provider]) as runtime:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path, python=sys.executable)
+        ) as session:
+            failed = await session.run("saved = 41\nawait tools.control.stop()", timeout=5)
+            assert failed.status == "error"
+            continued = await session.run("saved + 1", timeout=5)
+            assert continued.status == "ok"
+            assert continued.value == 42
+    assert not runtime.is_running
+    assert not session.is_running
+
+
+@pytest.mark.asyncio
+async def test_repeated_runtime_close_cancellation_finishes_host_and_provider_cleanup(
+    tmp_path: Path,
+) -> None:
+    entered, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def wait() -> None:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+
+    with TemporaryFile() as resource:
+
+        class ResourceProvider(PythonToolProvider):
+            async def close(self) -> None:
+                resource.close()
+
+        provider = ResourceProvider(namespace="control", functions={"wait": wait})
+        async with Runtime(tools=[provider]) as runtime:
+            session = runtime.session(executor=LocalPython(workdir=tmp_path, python=sys.executable))
+            await session.start()
+            running = asyncio.create_task(session.run("await tools.control.wait()", timeout=30))
+            try:
+                async with asyncio.timeout(10):
+                    await entered.wait()
+                    closing = asyncio.create_task(runtime.close())
+                    await cleaning.wait()
+                    closing.cancel()
+                    await asyncio.sleep(0)
+                    closing.cancel()
+                    await asyncio.sleep(0)
+                    assert not closing.done()
+                    release.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await closing
+                    interrupted = await running
+            finally:
+                release.set()
+                await session.close()
+                await asyncio.gather(running, return_exceptions=True)
+
+            assert interrupted.status == "interrupted"
+            assert resource.closed
+            assert not session.is_running
+            assert not runtime.is_running
+            await runtime.close()

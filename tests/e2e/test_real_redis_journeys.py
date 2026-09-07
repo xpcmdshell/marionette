@@ -52,7 +52,7 @@ async def test_real_redis_storage_shares_state_and_enforces_workflow_versions(
 
     async with first:
         async with first.session(
-            executor=LocalPython(workdir=tmp_path / "first-work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "first-work", python=sys.executable)
         ) as session:
             seeded = await session.run(
                 '''
@@ -71,7 +71,7 @@ await deps.add("packaging")
             )
     async with second:
         async with second.session(
-            executor=LocalPython(workdir=tmp_path / "second-work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "second-work", python=sys.executable)
         ) as session:
             shared = await session.run(
                 """
@@ -85,7 +85,7 @@ await deps.add("packaging")
             )
     async with isolated:
         async with isolated.session(
-            executor=LocalPython(workdir=tmp_path / "isolated-work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "isolated-work", python=sys.executable)
         ) as session:
             isolated_result = await session.run(
                 """
@@ -206,7 +206,7 @@ async def test_operator_promotes_file_workspace_to_real_redis_and_satellite_reus
     pulled_runtime = Runtime.from_base(pulled)
     async with pulled_runtime:
         async with pulled_runtime.session(
-            executor=LocalPython(workdir=pulled / "work", venv="none")
+            executor=LocalPython(workdir=pulled / "work", python=sys.executable)
         ) as session:
             pulled_result_runtime = await session.run('await workflows.summarize(prefix="pulled")')
 
@@ -242,8 +242,8 @@ def _satellite_with_real_redis(root: Path, redis_url: str) -> Iterator[str]:
             "team-a",
             "--work-root",
             str(root / "sessions"),
-            "--venv",
-            "none",
+            "--python",
+            sys.executable,
         ],
         cwd=root,
         env={**os.environ, "MARIONETTE_AUTH_TOKEN": "operator-secret"},

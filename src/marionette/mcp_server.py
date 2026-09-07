@@ -113,7 +113,7 @@ def create_mcp_server(
     elif executor is None:
         raise ValueError(
             "create_mcp_server requires an explicit executor for a Runtime "
-            "(for example executor=LocalPython(venv='managed')); "
+            "(for example executor=LocalPython()); "
             "connect to a hosted satellite with RuntimeClient.connect(...) instead of defaulting to one"
         )
 

@@ -61,7 +61,7 @@ async def run(workspace: Path) -> dict[str, object]:
     runtime = Runtime.from_base(workspace, allow_runtime_deps=False)
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=workspace / "work", venv="none"),
+            executor=LocalPython(workdir=workspace / "work", python=sys.executable),
             timeout=10,
         ) as session:
             result = await session.run(CODE.replace("WORKFLOW_SOURCE", repr(WORKFLOW_SOURCE)))

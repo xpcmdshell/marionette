@@ -25,7 +25,7 @@ async def stream_once(runtime: Runtime) -> str:
 
 `session.run()` collects the same event stream and returns a `RunResult` with `status`, `value`, `stdout`, `stderr`, `error`, and `events`. `session.stream()` is a context manager so that leaving it early or cancelling its caller cancels the execution.
 
-A timeout retires the session and its worker. Create a new session rather than assuming the interpreter was reset.
+A timeout retires the session and its worker. Create a new session rather than assuming the interpreter was reset. Closing a `SpritePython` session also destroys its owned Sprite and guest filesystem, so neither Python state nor guest-local files survive that session. Host artifacts and workflows remain separate and follow the Runtime's storage lifetime. An injected Sprite SDK client is borrowed and remains the caller's responsibility; Marionette closes only clients it creates.
 
 ## Handle results and failures
 
@@ -71,7 +71,7 @@ By contrast, `session.cancel()` and host-enforced execution deadlines terminate 
 
 ## Thread behavior by executor
 
-- **LocalPython and ModalPython:** `asyncio.to_thread` and `ThreadPoolExecutor` use real threads. A thread can call back into the interpreter's loop with `asyncio.run_coroutine_threadsafe`. Await or join thread work before returning; cancelling its asyncio awaiter does not stop a running thread.
+- **LocalPython, ModalPython, and SpritePython:** `asyncio.to_thread` and `ThreadPoolExecutor` use real threads. A thread can call back into the interpreter's loop with `asyncio.run_coroutine_threadsafe`. Await or join thread work before returning; cancelling its asyncio awaiter does not stop a running thread.
 - **Pyodide 0.29.3:** OS threads are unavailable. Submitting work directly to a `ThreadPoolExecutor` raises `RuntimeError`. Pyodide's `run_in_executor` runs the function inline, so `asyncio.to_thread` can complete synchronous work but does not offload it or keep the event loop responsive. Blocking on a callback to that same loop can deadlock.
 
 Choose native Python, locally or in a remote native worker, for workflows or libraries that require real threading. Marionette does not emulate threads in Pyodide. See [Pyodide's platform limitations](https://pyodide.org/en/0.29.3/usage/wasm-constraints.html).

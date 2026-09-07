@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -10,7 +9,8 @@ from urllib.parse import urlsplit, urlunsplit
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
-from marionette.guest import decode_wire, encode_wire
+from marionette.executors._process import _finish_cleanup
+from marionette.wire import CHUNK_BYTES, FrameDecoder, frame_header
 
 
 class RemoteError(RuntimeError):
@@ -70,43 +70,50 @@ class RemoteWorkerConnection:
     websocket: ClientConnection
     _send_lock: asyncio.Lock
     _closed: bool = False
+    _decoder: FrameDecoder = field(default_factory=FrameDecoder)
 
-    async def send(self, message: dict[str, Any]) -> None:
+    async def send(self, packet: bytes) -> None:
         if self._closed:
             raise EOFError("Remote worker connection is closed")
-        payload = encode_wire(message)
-        if isinstance(payload, (str, bytes, bytearray)):
-            wire: str | bytes | bytearray = payload
-        else:
-            wire = json.dumps(payload, separators=(",", ":"))
         async with self._send_lock:
+            if self._closed:
+                raise EOFError("Remote worker connection is closed")
             try:
-                await self.websocket.send(wire)
+                await self.websocket.send(frame_header(len(packet)))
+                for offset in range(0, len(packet), CHUNK_BYTES):
+                    await self.websocket.send(packet[offset : offset + CHUNK_BYTES])
+            except BaseException as exc:
+                await _finish_cleanup(asyncio.create_task(self.close()))
+                if isinstance(exc, ConnectionClosed):
+                    raise EOFError("Remote worker connection closed") from exc
+                raise
+
+    async def receive(self) -> bytes:
+        if self._closed:
+            raise EOFError("Remote worker connection is closed")
+        while True:
+            try:
+                packet = self._decoder.pop()
+            except ValueError as exc:
+                raise RemoteError(f"Invalid worker frame: {exc}") from exc
+            if packet is not None:
+                return packet
+            try:
+                chunk = await self.websocket.recv()
             except ConnectionClosed as exc:
                 self._closed = True
+                try:
+                    self._decoder.eof()
+                except EOFError as record_error:
+                    raise EOFError(f"Remote worker connection closed: {record_error}") from exc
                 raise EOFError("Remote worker connection closed") from exc
-
-    async def receive(self) -> dict[str, Any]:
-        if self._closed:
-            raise EOFError("Remote worker connection is closed")
-        try:
-            payload = await self.websocket.recv()
-        except ConnectionClosed as exc:
-            self._closed = True
-            raise EOFError("Remote worker connection closed") from exc
-        try:
-            if isinstance(payload, bytes):
-                payload = payload.decode()
-            if isinstance(payload, str):
-                payload = json.loads(payload)
-            decoded = decode_wire(payload)
-        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
-            raise RemoteError(f"Invalid worker message: {exc}") from exc
-        if not isinstance(decoded, dict):
-            raise RemoteError(f"Worker message must be an object, got {type(decoded).__name__}")
-        return dict(decoded)
+            if not isinstance(chunk, bytes):
+                raise RemoteError("Raw worker WebSocket requires binary messages")
+            self._decoder.feed(chunk)
+            del chunk
 
     async def close(self) -> None:
+        self._decoder.clear()
         if self._closed:
             return
         self._closed = True
@@ -137,7 +144,15 @@ class RemotePython:
         headers = {"Authorization": f"Bearer {self.token}"}
         try:
             websocket = await asyncio.wait_for(
-                connect(endpoint, additional_headers=headers, open_timeout=self.startup_timeout),
+                connect(
+                    endpoint,
+                    additional_headers=headers,
+                    open_timeout=self.startup_timeout,
+                    max_size=None,
+                    max_queue=4,
+                    write_limit=CHUNK_BYTES,
+                    compression=None,
+                ),
                 timeout=self.startup_timeout,
             )
         except asyncio.CancelledError:

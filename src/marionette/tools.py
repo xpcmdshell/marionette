@@ -17,7 +17,7 @@ from urllib.parse import quote, urlencode
 
 import httpx
 
-from marionette.executors.base import _terminate_process
+from marionette.executors._process import _terminate_process
 
 TOOL_DEFINITION_SUFFIXES = (".yaml", ".yml", ".json")
 

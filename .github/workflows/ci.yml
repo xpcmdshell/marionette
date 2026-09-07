@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MARIONETTE_RUN_MODAL_E2E: "0"
+  MARIONETTE_RUN_NETWORK_E2E: "1"
+
+jobs:
+  tests:
+    name: Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Set up Deno
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.9.6
+      - name: Install ripgrep
+        run: sudo apt-get update && sudo apt-get install --yes ripgrep
+      - name: Install dependencies
+        run: uv sync --locked --python 3.13 --extra testing --extra redis --extra modal --extra copilot
+      - name: Run tests
+        run: uv run --no-sync pytest -m "not docker"
+
+  container-integration:
+    name: Container integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install dependencies
+        run: uv sync --locked --python 3.13 --extra testing --extra redis --extra modal --extra copilot
+      - name: Require Docker and Redis image
+        run: |
+          docker info
+          docker pull redis:7-alpine
+      - name: Run container tests
+        run: uv run --no-sync pytest -m docker
+
+  package-smoke:
+    name: Package smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Build distributions
+        run: uv build
+      - name: Install wheel in isolated environment
+        run: |
+          uv venv --python 3.13 .package-smoke
+          uv pip install --python .package-smoke/bin/python dist/*.whl
+      - name: Exercise installed package
+        run: |
+          cd "$(mktemp -d)"
+          "$GITHUB_WORKSPACE/.package-smoke/bin/marionette-mcp" --help
+          "$GITHUB_WORKSPACE/.package-smoke/bin/marionette-satellite" --help
+          "$GITHUB_WORKSPACE/.package-smoke/bin/marionette-store" --help
+          "$GITHUB_WORKSPACE/.package-smoke/bin/marionette-tools" --help
+          "$GITHUB_WORKSPACE/.package-smoke/bin/python" - <<'PY'
+          from importlib.resources import files
+
+          package = files("marionette")
+          required = (
+              package.joinpath("getting_started.md"),
+              package.joinpath("guest.py"),
+              package.joinpath("executors", "deno_runner", "main.ts"),
+              package.joinpath("executors", "deno_runner", "worker.ts"),
+          )
+          missing = [str(resource) for resource in required if not resource.is_file()]
+          if missing:
+              raise SystemExit(f"wheel is missing package resources: {missing}")
+          PY

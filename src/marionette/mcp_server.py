@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
+from importlib.resources import files
 from typing import Any
 
 from mcp.server.fastmcp import Context, FastMCP
@@ -77,11 +78,32 @@ def create_mcp_server(
 
     server = FastMCP(
         "marionette",
-        instructions="Portable Python code execution and runtime service operations.",
+        instructions=(
+            "Marionette provides persistent Python execution with top-level await, "
+            "host tools, artifacts, and reusable workflows. Start with run_code. "
+            "For namespaces and usage examples, read the marionette_getting_started "
+            "MCP resource (marionette://docs/getting-started)."
+        ),
         lifespan=lifespan,
     )
 
-    @server.tool(name="run_code", description="Execute Python code in the Marionette runtime.")
+    @server.resource(
+        "marionette://docs/getting-started",
+        name="marionette_getting_started",
+        description="Python execution, available namespaces, and short examples for tools, artifacts, workflows, and dependencies.",
+        mime_type="text/markdown",
+    )
+    def getting_started() -> str:
+        return files("marionette").joinpath("getting_started.md").read_text(encoding="utf-8")
+
+    @server.tool(
+        name="run_code",
+        description=(
+            "Execute Python in a persistent session with top-level await. "
+            "For namespaces and usage examples, read the marionette_getting_started "
+            "MCP resource (marionette://docs/getting-started)."
+        ),
+    )
     async def run_code(context: Context, code: str) -> CallToolResult:
         tool: CodeExecutionTool = context.request_context.lifespan_context["run_code"]
         payload = encode_wire(await tool(code=code))

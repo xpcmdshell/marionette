@@ -1,0 +1,145 @@
+# Getting started
+
+[Documentation](README.md)
+
+Marionette is a portable code-mode runtime for agents. An agent writes ordinary async Python inside an explicit `Session`; the application owns the runtime, capabilities, state, policy, and execution location.
+
+The main boundaries are:
+
+- **Runtime** owns configured tools, artifacts, workflows, dependencies, middleware, and provider lifetimes.
+- **Session** owns one interpreter and one active execution at a time.
+- **Executor** decides where that interpreter runs: `LocalPython`, `Pyodide`, `ModalPython`, or a remote worker through `RemotePython`.
+- **RuntimeClient** connects to an already hosted Runtime. It is different from a remote worker transport.
+
+Inside a session, agent code can call configured CLI, HTTP, MCP, or Python tools through generated `tools.*` bindings; save and load durable state through `artifacts.*`; create, search, and invoke reusable `workflows.*`; inspect or request dependency changes through `deps.*`; and use normal Python control flow, async I/O, and approved packages.
+
+The host mediates every capability. Applications can add boundary middleware for policy, approvals, auditing, redaction, request rewriting, and observability before an operation reaches a provider or store.
+
+## Run the quickstart
+
+The executable quickstart creates a declarative tool and uses the public Runtime and Session API. Run this command from the repository root:
+
+```bash
+uv run python examples/quickstart.py --workspace .marionette
+```
+
+Every session names its executor explicitly.
+
+## Reuse one interpreter across executions
+
+```python
+import asyncio
+
+from marionette import LocalPython, Runtime
+
+
+async def main() -> None:
+    runtime = Runtime()  # in-memory tools, artifacts, workflows, and dependencies
+    async with runtime:
+        async with runtime.session(executor=LocalPython()) as session:
+            result = await session.run("value = 2 + 2")
+            result.raise_for_status()
+            result = await session.run("value * 3")  # globals persist between executions
+            result.raise_for_status()
+            print(result.value)  # 12
+
+
+asyncio.run(main())
+```
+
+A run's `value` is the value of its final expression; printed output arrives separately as `stdout`. `raise_for_status()` returns `None` on success and raises the public `marionette.RunError` otherwise. The exception carries the full result for inspection.
+
+## Add a Python tool and dependencies
+
+```python
+import asyncio
+
+from marionette import LocalPython, PythonToolProvider, Runtime
+
+
+async def current_status(service: str) -> dict:
+    return {"service": service, "state": "healthy"}
+
+
+async def main() -> None:
+    runtime = Runtime(
+        tools=[
+            PythonToolProvider(
+                namespace="ops",
+                functions={"current_status": current_status},
+            )
+        ],
+        deps=["packaging"],  # installed into the interpreter when the session starts
+    )
+    async with runtime:
+        async with runtime.session(executor=LocalPython()) as session:
+            result = await session.run(
+                """
+import packaging.version
+status = await tools.ops.current_status(service="checkout")
+{"service": status["service"], "state": status["state"], "major": packaging.version.Version("24.0").major}
+"""
+            )
+            result.raise_for_status()
+            print(result.value)
+
+
+asyncio.run(main())
+```
+
+Opening a session provisions configured dependencies by running `deps.sync()` inside the interpreter, bounded by the executor's startup deadline. Pass `sync_deps=False` to `runtime.session()` when you manage packages yourself or the executor has no package egress. A `deps=[...]` list is immutable to guest code; pass a `DependencyManager(allow_runtime=True)` when guests may change dependencies at runtime.
+
+## Persist artifacts and expose a session as an agent tool
+
+```python
+import asyncio
+
+from marionette import FileStorage, LocalPython, Runtime
+
+
+async def main() -> None:
+    runtime = Runtime(storage=FileStorage(".marionette", layout="flat"))
+    async with runtime:
+        async with runtime.session(
+            executor=LocalPython(workdir=".marionette/work")
+        ) as session:
+            result = await session.run(
+                """
+from pathlib import Path
+
+await artifacts.save("hello.json", {"message": "Hello from Marionette"})
+Path("input").mkdir(parents=True, exist_ok=True)
+Path("input/notes.txt").write_text("A note from the interpreter", encoding="utf-8")
+await artifacts.save_file("input/notes.txt", name="notes.txt")
+"stored"
+"""
+            )
+            result.raise_for_status()
+
+            # Borrow the open session as an agent tool: shared interpreter and
+            # capabilities, host-owned deadline, and it never closes the session.
+            python_tool = session.as_tool()
+            payload = await python_tool(code="await artifacts.load('hello.json')")
+            print(payload["status"], payload["value"])
+
+
+asyncio.run(main())
+```
+
+`Runtime()` keeps everything in memory for the life of the process. Supply `storage=`, or use `Runtime.from_base(".marionette")` to configure `FileStorage(layout="flat")` and load declarative tools from `base/tools`, when artifacts, workflows, dependency configuration, and vector indexes must outlive the process. Storage supplied by the caller is never closed by the runtime.
+
+## Manage a session manually
+
+The async context manager is the recommended form; it delegates to `start()` and `close()`. Drive them directly when a framework owns the surrounding lifetime:
+
+```python
+session = runtime.session(executor=LocalPython(), sync_deps=False)
+await session.start()  # idempotent; provisions configured deps unless sync_deps=False
+try:
+    result = await session.run("42")
+    result.raise_for_status()
+finally:
+    await session.close()  # retiring a session is final; a closed session cannot reopen
+```
+
+Continue with [runtime lifecycle and execution results](runtime.md), [capabilities and storage](capabilities.md), or [execution environments](execution.md).

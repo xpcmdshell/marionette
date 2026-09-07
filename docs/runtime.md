@@ -1,0 +1,79 @@
+# Runtime lifecycle and execution
+
+[Documentation](README.md)
+
+A `Runtime` must be entered before a session is created. A session must be closed; the async context manager is the recommended form. Executions can never overlap within the same session.
+
+## Stream one execution
+
+```python
+from marionette import LocalPython, Runtime
+from marionette.results import collect_events
+
+
+async def stream_once(runtime: Runtime) -> str:
+    events = []
+    async with runtime.session(executor=LocalPython()) as session:
+        async with session.stream("print('progress')\n42") as stream:
+            async for event in stream:
+                events.append(event)
+
+    result = collect_events(events)
+    result.raise_for_status()
+    return result.stdout
+```
+
+`session.run()` collects the same event stream and returns a `RunResult` with `status`, `value`, `stdout`, `stderr`, `error`, and `events`. `session.stream()` is a context manager so that leaving it early or cancelling its caller cancels the execution.
+
+A timeout retires the session and its worker. Create a new session rather than assuming the interpreter was reset.
+
+## Handle results and failures
+
+`result.raise_for_status()` is the concise success gate. It returns `None` when `status == "ok"` and raises `marionette.RunError` otherwise. The exception retains the entire outcome, including `exc.result.value`, `exc.result.stdout`, and `exc.result.events`, as well as `exc.kind`, `exc.message`, and `exc.traceback`. Failure handling therefore does not need to rerun code to recover diagnostics.
+
+```python
+from marionette import RunError
+
+
+try:
+    (await session.run("1 / 0")).raise_for_status()
+except RunError as exc:
+    print(exc.kind, exc.message)   # execution: division by zero
+    print(len(exc.result.events))  # the full event stream is still available
+```
+
+Inside guest code, a final expression becomes `value`, while `print()` output is captured as `stdout` events. A run that only prints returns `value=None`.
+
+## Borrow a session as an agent tool
+
+Use `session.as_tool()` to hand a session to an agent framework. `RemoteSession.as_tool()` works the same way for hosted runtimes. The borrowed `CodeExecutionTool`:
+
+- Accepts only `code` in its input schema. The deadline is a host property: one timeout for every call, `60.0` seconds by default, and it must be a finite positive number. Agent input cannot extend it.
+- Returns a compact serialized result containing `status`, `value`, `stdout`, `stderr`, and `error`. Pass `include_events=True` when the caller needs the event log. Host code can produce the same payload with `marionette.agent_tool.serialize_run_result(result, include_events=True)`.
+- Never owns the session. Closing the session invalidates every borrowed tool. A call that exhausts the deadline retires the session like any other timeout, so the host must open a new session before making more tool calls.
+
+```python
+python_tool = session.as_tool(name="marionette_python", timeout=120.0)
+payload = await python_tool(code="await tools.ops.current_status(service='api')")
+```
+
+## Concurrency and async cleanup
+
+Both native Python and Pyodide support guest-side `asyncio.gather`, `TaskGroup`, async context managers, and async generators. Concurrent tasks can call tools and invoke workflows within a single execution; the one-active-execution rule does not serialize those calls.
+
+Each execution runs in its own asyncio task context. Python globals persist between executions, but pending tasks created during an execution are cancelled and awaited before it completes, including tasks created by cleanup code. Cleanup can await tools, save artifacts, and write captured stdout or stderr.
+
+Await workflow tasks instead of starting fire-and-forget background work. Use `contextlib.aclosing` when leaving an async generator early if its finalizer must finish before execution returns.
+
+Guest-side cancellation and `asyncio.wait_for` do not retire the interpreter. An uncaught guest `CancelledError` becomes an execution error. Cancelling a guest awaiter does not cancel or roll back an already-dispatched host operation.
+
+By contrast, `session.cancel()` and host-enforced execution deadlines terminate the worker and retire the session. Python `finally` blocks are not guaranteed to run during forced termination.
+
+## Thread behavior by executor
+
+- **LocalPython and ModalPython:** `asyncio.to_thread` and `ThreadPoolExecutor` use real threads. A thread can call back into the interpreter's loop with `asyncio.run_coroutine_threadsafe`. Await or join thread work before returning; cancelling its asyncio awaiter does not stop a running thread.
+- **Pyodide 0.29.3:** OS threads are unavailable. Submitting work directly to a `ThreadPoolExecutor` raises `RuntimeError`. Pyodide's `run_in_executor` runs the function inline, so `asyncio.to_thread` can complete synchronous work but does not offload it or keep the event loop responsive. Blocking on a callback to that same loop can deadlock.
+
+Choose native Python, locally or in a remote native worker, for workflows or libraries that require real threading. Marionette does not emulate threads in Pyodide. See [Pyodide's platform limitations](https://pyodide.org/en/0.29.3/usage/wasm-constraints.html).
+
+See [execution environments and capability boundaries](execution.md) when choosing an executor.

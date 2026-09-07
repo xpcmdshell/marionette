@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import fakeredis
@@ -32,7 +33,7 @@ async def test_redis_storage_shares_artifacts_workflows_and_deps_by_workspace(
 
     async with first:
         async with first.session(
-            executor=LocalPython(workdir=tmp_path / "first", venv="none")
+            executor=LocalPython(workdir=tmp_path / "first", python=sys.executable)
         ) as session:
             created = await session.run(
                 '''
@@ -51,7 +52,7 @@ await deps.add("packaging")
             )
     async with second:
         async with second.session(
-            executor=LocalPython(workdir=tmp_path / "second", venv="none")
+            executor=LocalPython(workdir=tmp_path / "second", python=sys.executable)
         ) as session:
             shared = await session.run(
                 """
@@ -64,7 +65,7 @@ configured_deps = await deps.list()
             )
     async with isolated:
         async with isolated.session(
-            executor=LocalPython(workdir=tmp_path / "isolated", venv="none")
+            executor=LocalPython(workdir=tmp_path / "isolated", python=sys.executable)
         ) as session:
             isolated_result = await session.run(
                 """

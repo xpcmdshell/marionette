@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -65,7 +66,7 @@ endpoints:
 
         async with runtime:
             async with runtime.session(
-                executor=LocalPython(workdir=tmp_path / "work", venv="none")
+                executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
             ) as session:
                 result = await session.run(
                     """
@@ -139,7 +140,7 @@ endpoints:
 
         async with runtime:
             async with runtime.session(
-                executor=LocalPython(workdir=tmp_path / "work", venv="none")
+                executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
             ) as session:
                 result = await session.run("await tools.api.teapot()", timeout=20.0)
 

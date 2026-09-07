@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -57,7 +58,7 @@ async def run(workspace: Path) -> dict[str, object]:
 
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=workspace / "work", venv="none"),
+            executor=LocalPython(workdir=workspace / "work", python=sys.executable),
             timeout=10,
         ) as session:
             allowed = await session.run('await tools.ops.status(scope="public")')

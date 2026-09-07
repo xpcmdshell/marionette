@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import sys
 from pathlib import Path
 
 import httpx
+import msgpack
 import pytest
 
 from marionette import (
@@ -18,6 +21,67 @@ from marionette.client import RemoteRuntimeError, RemoteRuntimeUnauthorizedError
 from marionette.executors.remote import RemoteUnauthorizedError
 
 
+class _RawWorkerConnection:
+    def __init__(self) -> None:
+        self.sent: asyncio.Queue[bytes] = asyncio.Queue()
+        self.outbound: asyncio.Queue[bytes] = asyncio.Queue()
+
+    async def send(self, packet: bytes) -> None:
+        await self.sent.put(packet)
+
+    async def receive(self) -> bytes:
+        return await self.outbound.get()
+
+    async def close(self) -> None:
+        pass
+
+
+class _RawExecutor:
+    startup_timeout = 5.0
+
+    def __init__(self, connection: _RawWorkerConnection) -> None:
+        self.connection = connection
+
+    async def open(self) -> _RawWorkerConnection:
+        return self.connection
+
+    def capabilities(self) -> dict[str, object]:
+        return {}
+
+
+def _opaque_packet(message_type: str, request_id: str, payload: bytes) -> bytes:
+    return msgpack.packb(
+        {"type": message_type, "id": request_id, "payload": payload},
+        use_bin_type=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_raw_worker_relay_preserves_opaque_packets_in_both_directions() -> None:
+    worker = _RawWorkerConnection()
+    inbound = _opaque_packet("request", "inbound", b"\xc1not-python-msgpack")
+    outbound = _opaque_packet("response", "outbound", b"\xc1still-opaque")
+    await worker.outbound.put(outbound)
+
+    server = SatelliteServer(
+        Runtime(),
+        executor_factory=lambda: _RawExecutor(worker),
+        auth_token="secret",
+    )
+    await server.start()
+    remote = None
+    try:
+        async with asyncio.timeout(5):
+            remote = await RemotePython(server.url, token="secret").open()
+            await remote.send(inbound)
+            assert await worker.sent.get() == inbound
+            assert await remote.receive() == outbound
+    finally:
+        if remote is not None:
+            await remote.close()
+        await server.close()
+
+
 @pytest.mark.asyncio
 async def test_remote_satellite_executor_runs_over_authenticated_http_with_persistent_sessions_and_storage(
     tmp_path: Path,
@@ -27,7 +91,9 @@ async def test_remote_satellite_executor_runs_over_authenticated_http_with_persi
     )
     server = SatelliteServer(
         host_runtime,
-        executor_factory=lambda: LocalPython(workdir=tmp_path / "satellite-work", venv="none"),
+        executor_factory=lambda: LocalPython(
+            workdir=tmp_path / "satellite-work", python=sys.executable
+        ),
         auth_token="secret",
         max_timeout=10.0,
     )
@@ -66,7 +132,7 @@ async def test_runtime_client_enforces_auth_and_resource_limits(tmp_path: Path) 
     host_runtime = Runtime()
     server = SatelliteServer(
         host_runtime,
-        executor_factory=lambda: LocalPython(workdir=tmp_path / "work", venv="none"),
+        executor_factory=lambda: LocalPython(workdir=tmp_path / "work", python=sys.executable),
         auth_token="secret",
         max_timeout=1.0,
     )
@@ -105,7 +171,7 @@ async def test_remote_python_worker_callbacks_use_initiating_runtime_capabilitie
     )
     server = SatelliteServer(
         Runtime(),
-        executor_factory=lambda: LocalPython(workdir=tmp_path / "worker", venv="none"),
+        executor_factory=lambda: LocalPython(workdir=tmp_path / "worker", python=sys.executable),
         auth_token="secret",
     )
     await server.start()
@@ -126,7 +192,7 @@ async def test_remote_python_worker_callbacks_use_initiating_runtime_capabilitie
 async def test_hosted_timeout_defaults_retire_and_release_session() -> None:
     async with SatelliteServer(
         Runtime(),
-        executor_factory=lambda: LocalPython(venv="none"),
+        executor_factory=lambda: LocalPython(python=sys.executable),
         auth_token="secret",
         max_timeout=2,
     ) as server:

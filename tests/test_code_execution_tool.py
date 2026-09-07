@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +37,7 @@ async def test_runtime_as_tool_exposes_framework_neutral_callable_with_persisten
 
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
         ) as session:
             tool = session.as_tool(name="python_code", timeout=10.0)
             assert tool.name == "python_code"
@@ -69,7 +70,7 @@ async def test_session_code_execution_tool_does_not_close_caller_owned_session(
 
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
         ) as session:
             tool = session.as_tool(timeout=10.0)
             await tool(code="value = 7")
@@ -92,7 +93,7 @@ async def test_agent_timeout_argument_is_rejected_and_tool_still_runs(tmp_path: 
 
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
         ) as session:
             tool = session.as_tool()
 
@@ -114,7 +115,7 @@ async def test_host_configured_deadline_times_out_and_retires_session(tmp_path: 
 
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
         ) as session:
             tool = session.as_tool(timeout=0.05)
 
@@ -135,7 +136,7 @@ async def test_serialized_payload_is_compact_by_default_and_events_are_opt_in(
 
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
         ) as session:
             result = await session.run('print("side effect")\n{"n": 6 * 7}', timeout=10.0)
             compact = await session.as_tool()(code='print("side effect")\n{"n": 6 * 7}')
@@ -155,8 +156,10 @@ async def test_serialized_payload_is_compact_by_default_and_events_are_opt_in(
     }
     assert compact == serialize_run_result(result)
     assert set(diagnostic) == set(compact) | {"events"}
-    assert [event["kind"] for event in diagnostic["events"]] == [
-        "run.started",
-        "stdout",
-        "run.completed",
-    ]
+    events = diagnostic["events"]
+    assert events[0]["kind"] == "run.started"
+    assert events[-1]["kind"] == "run.completed"
+    assert (
+        "".join(event["data"]["text"] for event in events if event["kind"] == "stdout")
+        == diagnostic["stdout"]
+    )

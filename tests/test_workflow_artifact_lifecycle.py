@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import fakeredis
@@ -50,7 +51,7 @@ async def test_workflow_versions_expected_version_and_export_import_persist_from
         )
 
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "reopened-work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "reopened-work", python=sys.executable)
         ) as session:
             latest = await session.run(
                 'await workflows.classify_ticket(title="db down")', timeout=30.0
@@ -121,7 +122,7 @@ async def test_artifact_search_export_import_and_overwrite_controls(tmp_path: Pa
         )
         loaded = await runtime.artifacts.load("archives/q1.json")
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
         ) as session:
             agent_lifecycle = await session.run(
                 """

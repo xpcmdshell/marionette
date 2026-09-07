@@ -9,10 +9,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from marionette.executors._process import _terminate_process
 from marionette.executors.base import (
     SubprocessWorkerConnection,
     WorkerConnection,
-    _terminate_process,
 )
 from marionette.sandbox import Sandbox
 
@@ -33,16 +33,24 @@ class Pyodide:
 
         temporary_cache: Path | None = None
         if self.deno_dir is None:
-            temporary_cache = Path(tempfile.mkdtemp(prefix="marionette-deno-"))
+            temporary_cache = Path(tempfile.mkdtemp(prefix="marionette-deno-")).resolve()
             deno_dir = temporary_cache
         else:
             deno_dir = Path(self.deno_dir).expanduser().resolve()
             deno_dir.mkdir(parents=True, exist_ok=True)
-        runner = Path(__file__).with_name("deno_runner").joinpath("main.ts").resolve()
-        worker = runner.with_name("worker.ts")
+        runner_dir = Path(__file__).with_name("deno_runner").resolve()
+        runner = runner_dir / "main.ts"
+        worker = runner_dir / "worker.ts"
+        preparation = runner_dir / "prepare.ts"
         env = {**os.environ, "DENO_DIR": str(deno_dir)}
         process: asyncio.subprocess.Process | None = None
+        package_cache: Path | None = None
         try:
+            package_cache = Path(tempfile.mkdtemp(prefix="marionette-packages-")).resolve()
+            bootstrap_cache = deno_dir / "marionette-runtime"
+            if bootstrap_cache.is_symlink():
+                raise RuntimeError("Pyodide bootstrap cache must not be a symlink")
+            bootstrap_cache.mkdir(exist_ok=True)
             await _run_command(
                 [
                     self.deno_executable,
@@ -54,12 +62,41 @@ class Pyodide:
                     "--node-modules-dir=none",
                     str(runner),
                     str(worker),
+                    str(preparation),
+                ],
+                env=env,
+                timeout=self.startup_timeout,
+            )
+            await _run_command(
+                [
+                    self.deno_executable,
+                    "run",
+                    "--quiet",
+                    "--no-check",
+                    "--no-config",
+                    "--no-lock",
+                    "--node-modules-dir=none",
+                    "--no-prompt",
+                    "--cached-only",
+                    "--deny-env",
+                    "--deny-run",
+                    "--deny-ffi",
+                    "--deny-sys",
+                    f"--allow-read={str(bootstrap_cache).replace(',', ',,')}",
+                    "--allow-write="
+                    + ",".join(
+                        str(path).replace(",", ",,") for path in (bootstrap_cache, package_cache)
+                    ),
+                    "--allow-net=cdn.jsdelivr.net",
+                    str(preparation),
+                    str(bootstrap_cache),
+                    str(package_cache),
                 ],
                 env=env,
                 timeout=self.startup_timeout,
             )
             process = await asyncio.create_subprocess_exec(
-                *self._run_argv(runner, deno_dir),
+                *self._run_argv(runner, deno_dir, package_cache),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -68,19 +105,25 @@ class Pyodide:
             )
             return SubprocessWorkerConnection(
                 process,
-                cleanup_paths=(temporary_cache,) if temporary_cache is not None else (),
+                cleanup_paths=(
+                    (temporary_cache, package_cache)
+                    if temporary_cache is not None
+                    else (package_cache,)
+                ),
             )
         except BaseException:
             if process is not None:
                 await _terminate_process(process)
             if temporary_cache is not None:
                 shutil.rmtree(temporary_cache, ignore_errors=True)
+            if package_cache is not None:
+                shutil.rmtree(package_cache, ignore_errors=True)
             raise
 
     def capabilities(self) -> dict[str, Any]:
         return {
             "executor": "pyodide",
-            "transport": "deno-subprocess-json-lines",
+            "transport": "deno-subprocess-msgpack",
             "enforced": {
                 "files": "allow" if self.sandbox.files == "allow" else "deno",
                 "network": "allow" if self.sandbox.network == "allow" else "deno",
@@ -89,7 +132,7 @@ class Pyodide:
             },
         }
 
-    def _run_argv(self, runner: Path, deno_dir: Path) -> list[str]:
+    def _run_argv(self, runner: Path, deno_dir: Path, package_cache: Path) -> list[str]:
         argv = [
             self.deno_executable,
             "run",
@@ -109,11 +152,23 @@ class Pyodide:
         if self.sandbox.files == "allow":
             argv.extend(["--allow-read", "--allow-write"])
         else:
-            guest_source = runner.parents[2] / "guest.py"
+            source_dir = runner.parents[2]
+            guest_source = source_dir / "guest.py"
+            wire_source = source_dir / "wire.py"
             argv.extend(
                 [
-                    f"--allow-read={runner.parent},{guest_source},{deno_dir}",
-                    f"--allow-write={deno_dir}",
+                    "--allow-read="
+                    + ",".join(
+                        str(path).replace(",", ",,")
+                        for path in (
+                            runner.parent,
+                            guest_source,
+                            wire_source,
+                            deno_dir,
+                            package_cache,
+                        )
+                    ),
+                    f"--allow-write={str(package_cache).replace(',', ',,')}",
                 ]
             )
         if self.sandbox.network == "deny":
@@ -122,7 +177,7 @@ class Pyodide:
             argv.append("--allow-net=cdn.jsdelivr.net,pypi.org,files.pythonhosted.org")
         elif self.sandbox.network == "allow":
             argv.append("--allow-net")
-        argv.append(str(runner))
+        argv.extend((str(runner), str(package_cache)))
         return argv
 
 

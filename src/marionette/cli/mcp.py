@@ -28,7 +28,7 @@ REMOTE_INAPPLICABLE_FLAGS = (
     ("--workspace-id", "workspace_id"),
     ("--tools", "tools"),
     ("--executor", "executor"),
-    ("--venv", "venv"),
+    ("--venv-path", "venv_path"),
     ("--python", "python"),
     ("--startup-timeout", "startup_timeout"),
     ("--dangerously-allow-runtime-deps", "dangerously_allow_runtime_deps"),
@@ -84,11 +84,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bearer token for a hosted Runtime (with --remote-url). Defaults to $MARIONETTE_AUTH_TOKEN.",
     )
     parser.add_argument(
-        "--venv",
-        choices=("managed", "existing", "ephemeral", "none"),
-        help="Local executor venv mode; defaults to 'managed'.",
+        "--venv-path",
+        type=Path,
+        help="Path for a new Marionette-owned local worker environment in stdio mode; must not exist.",
     )
-    parser.add_argument("--python", type=Path, help="Python executable for the local worker.")
+    parser.add_argument(
+        "--python", type=Path, help="Existing Python executable for the local worker."
+    )
     parser.add_argument(
         "--startup-timeout",
         type=float,
@@ -157,6 +159,11 @@ def validate_args(args: argparse.Namespace) -> None:
         ]
         if http_flags:
             raise ConfigError(f"{', '.join(http_flags)} require --transport http")
+    if args.transport == "http" and args.venv_path is not None:
+        raise ConfigError(
+            "--venv-path cannot be combined with --transport http; "
+            "omit it to create a temporary local worker environment for each HTTP client"
+        )
     if args.remote_url is not None:
         provided = [
             flag for flag, attr in REMOTE_INAPPLICABLE_FLAGS if getattr(args, attr) is not None
@@ -179,9 +186,9 @@ def validate_args(args: argparse.Namespace) -> None:
             "--executor pyodide (Deno/Pyodide sandbox), or connect to a hosted satellite with --remote-url URL"
         )
     if args.executor == "pyodide":
-        if args.venv is not None or args.python is not None:
+        if args.venv_path is not None or args.python is not None:
             raise ConfigError(
-                "--venv and --python configure the local Python executor and cannot be combined with --executor pyodide"
+                "--venv-path and --python configure the local Python executor and cannot be combined with --executor pyodide"
             )
     elif args.deno_executable is not None or args.deno_dir is not None:
         raise ConfigError(
@@ -219,7 +226,7 @@ def executor_from_args(args: argparse.Namespace) -> Any:
         from marionette.executors.local import LocalPython
 
         return LocalPython(
-            venv=args.venv or "managed",
+            venv_path=args.venv_path,
             python=args.python,
             startup_timeout=LOCAL_STARTUP_TIMEOUT
             if args.startup_timeout is None

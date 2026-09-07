@@ -27,7 +27,7 @@ from marionette import LocalPython, ModalPython, Runtime
 
 async def main():
     async with Runtime() as runtime:
-        async with runtime.session(executor=LocalPython(workdir=sys.argv[1], venv="none")) as session:
+        async with runtime.session(executor=LocalPython(workdir=sys.argv[1], python=sys.executable)) as session:
             result = await session.run("6 * 7", timeout=10)
             assert result.status == "ok", result.error
         try:

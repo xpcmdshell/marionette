@@ -32,7 +32,9 @@ async def test_runtime_and_session_lifecycle_are_explicit_and_idempotent(tmp_pat
     assert runtime.is_running is False
     await runtime.start()
     await runtime.start()
-    session = runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none"))
+    session = runtime.session(
+        executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
+    )
     await session.start()
     await session.start()
     async with session:
@@ -58,7 +60,7 @@ async def test_session_cancel_stops_running_code_and_allows_replacement_session(
     runtime = Runtime()
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "cancelled", venv="none")
+            executor=LocalPython(workdir=tmp_path / "cancelled", python=sys.executable)
         ) as session:
             running = asyncio.create_task(
                 session.run(
@@ -75,7 +77,7 @@ time.sleep(30)
             interrupted = await running
 
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "replacement", venv="none")
+            executor=LocalPython(workdir=tmp_path / "replacement", python=sys.executable)
         ) as replacement:
             recovered = await replacement.run("6 * 7", timeout=10.0)
 
@@ -92,7 +94,7 @@ async def test_session_rejects_overlapping_executions_without_hidden_queue(tmp_p
     runtime = Runtime()
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "overlap", venv="none")
+            executor=LocalPython(workdir=tmp_path / "overlap", python=sys.executable)
         ) as session:
             running = asyncio.create_task(
                 session.run("import time; time.sleep(1); 42", timeout=10.0)
@@ -111,7 +113,7 @@ async def test_session_timeout_retires_session_and_requires_new_session(tmp_path
     runtime = Runtime()
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "timed-out", venv="none")
+            executor=LocalPython(workdir=tmp_path / "timed-out", python=sys.executable)
         ) as session:
             timed_out = await session.run("import time; time.sleep(10)", timeout=0.2)
             assert session.is_running is False
@@ -119,7 +121,7 @@ async def test_session_timeout_retires_session_and_requires_new_session(tmp_path
                 await session.run("21 * 2", timeout=10.0)
 
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "fresh", venv="none")
+            executor=LocalPython(workdir=tmp_path / "fresh", python=sys.executable)
         ) as replacement:
             fresh = await replacement.run("21 * 2", timeout=10.0)
 
@@ -136,7 +138,7 @@ async def test_runtime_context_closes_child_session_after_user_exception(tmp_pat
     with pytest.raises(RuntimeError, match="boom"):
         async with runtime:
             session = runtime.session(
-                executor=LocalPython(workdir=tmp_path / "exception", venv="none")
+                executor=LocalPython(workdir=tmp_path / "exception", python=sys.executable)
             )
             await session.start()
             result = await session.run("value = 10", timeout=10.0)
@@ -159,7 +161,7 @@ async def test_cancellation_terminates_the_active_host_cli_tool(tmp_path: Path) 
         },
     )
     async with Runtime(tools=[provider]) as runtime:
-        async with runtime.session(executor=LocalPython(venv="none")) as session:
+        async with runtime.session(executor=LocalPython(python=sys.executable)) as session:
             running = asyncio.create_task(session.run("await tools.process.wait()"))
             async with asyncio.timeout(10):
                 while not pid_file.exists():

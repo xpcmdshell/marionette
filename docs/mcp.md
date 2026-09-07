@@ -18,7 +18,7 @@ Choose the executor explicitly:
 
 | Executor | Environment | Configuration |
 |---|---|---|
-| `--executor local` | Native Python; not a sandbox | `--venv` (default: `managed`), `--python` |
+| `--executor local` | Native Python; not a sandbox | `--venv-path` (stdio only), `--python` |
 | `--executor pyodide` | Deno-hosted Pyodide sandbox | `--deno-executable`, `--deno-dir` |
 
 ## Connect over HTTP
@@ -36,6 +36,10 @@ marionette-mcp \
 ```
 
 Configure the agent to connect to `http://127.0.0.1:8765/mcp` with that bearer token. Authentication is required unless you explicitly pass `--insecure-local-dev`.
+
+The local executor gives each HTTP client a separate temporary Python environment by default.
+Use `--python` to select a caller-owned Python installation for all clients. `--venv-path` is
+available only with stdio.
 
 ## Use an existing hosted runtime
 

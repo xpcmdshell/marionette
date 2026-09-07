@@ -46,7 +46,7 @@ async def test_from_base_auto_discovers_workspace_resources_and_persists_state(
     runtime = Runtime.from_base(base, allow_runtime_deps=False)
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
         ) as session:
             created = await session.run(
                 """
@@ -78,7 +78,7 @@ await artifacts.save("reports/summary.json", {"slug": slug, "greeting": greeting
     reopened = Runtime.from_base(base)
     async with reopened:
         async with reopened.session(
-            executor=LocalPython(workdir=tmp_path / "reopened-work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "reopened-work", python=sys.executable)
         ) as session:
             loaded = await session.run(
                 """
@@ -126,7 +126,7 @@ async def run(name: str) -> str:
             tags=("demo",),
         )
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "work", venv="none"),
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable),
             sync_deps=True,
         ) as session:
             workflow_result = await session.run(
@@ -179,7 +179,7 @@ async def test_runtime_explicit_stores_override_loaded_tool_workspace(tmp_path: 
 
     async with runtime:
         async with runtime.session(
-            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
         ) as session:
             result = await session.run(
                 """

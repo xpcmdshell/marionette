@@ -17,7 +17,7 @@ from marionette import LocalPython, Runtime, RuntimeClient, SatelliteServer
 server_runtime = Runtime.from_base("/var/lib/marionette")
 server = SatelliteServer(
     server_runtime,
-    executor_factory=lambda: LocalPython(venv="managed"),
+    executor_factory=lambda: LocalPython(),
     auth_token="change-me",
 )
 
@@ -44,8 +44,7 @@ MARIONETTE_AUTH_TOKEN=change-me \
   --executor local \
   --redis-url redis://redis:6379/0 \
   --redis-prefix marionette \
-  --workspace-id hosted-demo \
-  --venv managed
+  --workspace-id hosted-demo
 ```
 
 `--executor local` (or `--executor pyodide`) is required, with the same flag-compatibility rules as `marionette-mcp`; `/health` reports the selected executor.

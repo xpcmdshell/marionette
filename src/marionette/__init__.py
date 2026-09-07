@@ -15,6 +15,7 @@ from marionette.executors.deno import Pyodide
 from marionette.executors.local import LocalPython
 from marionette.executors.modal import ModalPython
 from marionette.executors.remote import ContainerRunPlan, RemotePython
+from marionette.executors.sprite import SpritePython
 from marionette.mcp_server import create_mcp_server
 from marionette.production import (
     AuditLog,
@@ -75,6 +76,7 @@ __all__ = [
     "Pyodide",
     "RemotePython",
     "ModalPython",
+    "SpritePython",
     "Sandbox",
     "SatelliteServer",
     "ContainerRunPlan",

@@ -271,7 +271,7 @@ async def test_copilot_terminal_failure_survives_idle_and_closes_resources(termi
 
     monkeypatch.setattr(copilot, "CopilotClient", Client)
     async with Runtime() as runtime:
-        async with runtime.session(executor=LocalPython(venv="none")) as session:
+        async with runtime.session(executor=LocalPython(python=sys.executable)) as session:
             async with asyncio.timeout(5):
                 with pytest.raises(RuntimeError):
                     await agent.run_copilot(session, model="unused")

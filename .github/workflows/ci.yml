@@ -16,6 +16,7 @@ concurrency:
 env:
   MARIONETTE_RUN_MODAL_E2E: "0"
   MARIONETTE_RUN_NETWORK_E2E: "1"
+  MARIONETTE_RUN_SPRITE_E2E: "0"
 
 jobs:
   quality:
@@ -59,7 +60,7 @@ jobs:
       - name: Install ripgrep
         run: sudo apt-get update && sudo apt-get install --yes ripgrep
       - name: Install dependencies
-        run: uv sync --locked --python 3.13 --extra testing --extra redis --extra modal --extra copilot
+        run: uv sync --locked --python 3.13 --extra testing --extra redis --extra modal --extra sprites --extra copilot
       - name: Run tests
         run: uv run --no-sync pytest -m "not docker"
 
@@ -81,7 +82,7 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - name: Install dependencies
-        run: uv sync --locked --python 3.13 --extra testing --extra redis --extra modal --extra copilot
+        run: uv sync --locked --python 3.13 --extra testing --extra redis --extra modal --extra sprites --extra copilot
       - name: Require Docker and Redis image
         run: |
           docker info

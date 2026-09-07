@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING, Any, Self
 from uuid import uuid4
 
 from marionette.boundary import BoundaryContext, BoundaryRequest, BoundaryResult, call_boundary
+from marionette.executors._process import _finish_cleanup
 from marionette.results import ErrorInfo, RunEvent, RunResult, collect_events
+from marionette.wire import EncodeError, decode_message, encode_message
 
 if TYPE_CHECKING:
     from marionette.agent_tool import CodeExecutionTool
@@ -53,6 +55,7 @@ class Session:
         self._dispose_task: asyncio.Task[None] | None = None
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._host_tasks: set[asyncio.Task[None]] = set()
+        self._host_sending: set[asyncio.Task[None]] = set()
         self._events: asyncio.Queue[RunEvent | None] | None = None
         self._execution_id: str | None = None
         self._stdout: list[str] = []
@@ -173,6 +176,8 @@ class Session:
                 self._active = None
                 self._events = None
                 self._execution_id = None
+                self._stdout = []
+                self._stderr = []
 
     async def cancel(self) -> None:
         task = self._active
@@ -193,11 +198,7 @@ class Session:
     async def _retire(self) -> None:
         if self._dispose_task is None:
             self._dispose_task = asyncio.create_task(self._dispose())
-        try:
-            await asyncio.shield(self._dispose_task)
-        except asyncio.CancelledError:
-            await self._dispose_task
-            raise
+        await _finish_cleanup(self._dispose_task)
 
     async def _dispose(self) -> None:
         self._state = "closed"
@@ -245,8 +246,18 @@ class Session:
                         "code": str(next_request.arguments["code"]),
                     }
                 )
-            if response.get("type") != "exec.result":
-                raise RuntimeError(f"Unexpected worker response: {response!r}")
+                if response.get("type") != "exec.result":
+                    raise RuntimeError(f"Unexpected worker response: {response!r}")
+                # Cancel unfinished tool work, but let started replies finish before
+                # reusing the stream. Keep this drain inside the execution deadline
+                # so a peer that stops reading cannot hold the session indefinitely.
+                tasks = tuple(self._host_tasks)
+                for task in tasks:
+                    if task not in self._host_sending:
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                if not self.is_running:
+                    raise EOFError("Worker connection failed while finishing host replies")
             finished = True
             error = response.get("error")
             return BoundaryResult(
@@ -274,6 +285,8 @@ class Session:
             result = RunResult(
                 status="timeout", error=ErrorInfo("timeout", "Execution timed out; session retired")
             )
+        except EncodeError as exc:
+            result = RunResult(status="error", error=ErrorInfo("EncodeError", str(exc)))
         except Exception as exc:
             if executed and not finished:
                 await self._retire()
@@ -297,7 +310,7 @@ class Session:
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         try:
-            await connection.send({**message, "id": request_id})
+            await connection.send(encode_message({**message, "id": request_id}))
             return await future
         finally:
             self._pending.pop(request_id, None)
@@ -311,26 +324,7 @@ class Session:
         assert connection is not None
         try:
             while True:
-                message = await connection.receive()
-                kind = message.get("type")
-                if kind == "event":
-                    if message.get("id") == self._execution_id and self._events is not None:
-                        event = RunEvent(str(message["kind"]), dict(message.get("data") or {}))
-                        if event.kind == "stdout":
-                            self._stdout.append(str(event.data.get("text", "")))
-                        elif event.kind == "stderr":
-                            self._stderr.append(str(event.data.get("text", "")))
-                        self._events.put_nowait(event)
-                elif kind == "host.call":
-                    if not self.is_running or self._active is None or self._active.done():
-                        raise RuntimeError("Worker attempted a host operation outside execution")
-                    task = asyncio.create_task(self._host_call(message, connection))
-                    self._host_tasks.add(task)
-                    task.add_done_callback(self._host_tasks.discard)
-                else:
-                    future = self._pending.get(str(message.get("id")))
-                    if future is not None and not future.done():
-                        future.set_result(message)
+                self._route_message(decode_message(await connection.receive()), connection)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -338,6 +332,28 @@ class Session:
             for future in self._pending.values():
                 if not future.done():
                     future.set_exception(exc)
+
+    def _route_message(self, message: dict[str, Any], connection: WorkerConnection) -> None:
+        """Route one record without retaining it in the long-lived reader coroutine."""
+        kind = message.get("type")
+        if kind == "event":
+            if message.get("id") == self._execution_id and self._events is not None:
+                event = RunEvent(str(message["kind"]), dict(message.get("data") or {}))
+                if event.kind == "stdout":
+                    self._stdout.append(str(event.data.get("text", "")))
+                elif event.kind == "stderr":
+                    self._stderr.append(str(event.data.get("text", "")))
+                self._events.put_nowait(event)
+        elif kind == "host.call":
+            if not self.is_running or self._active is None or self._active.done():
+                raise RuntimeError("Worker attempted a host operation outside execution")
+            task = asyncio.create_task(self._host_call(message, connection))
+            self._host_tasks.add(task)
+            task.add_done_callback(self._host_tasks.discard)
+        else:
+            future = self._pending.get(str(message.get("id")))
+            if future is not None and not future.done():
+                future.set_result(message)
 
     async def _host_call(self, message: dict[str, Any], connection: WorkerConnection) -> None:
         target, method = str(message["target"]), str(message["method"])
@@ -367,13 +383,35 @@ class Session:
             }
             response = {"type": "host.result", "id": message["id"], "ok": False, "error": error}
             self._emit(RunEvent(f"{target}.{method}.failed", {**data, "error": error}))
+        task = asyncio.current_task()
+        assert task is not None
+        self._host_sending.add(task)
         try:
             if self._connection is connection and self.is_running:
-                await connection.send(response)
+                try:
+                    await connection.send(encode_message(response))
+                except EncodeError as exc:
+                    await connection.send(
+                        encode_message(
+                            {
+                                "type": "host.result",
+                                "id": message["id"],
+                                "ok": False,
+                                "error": {
+                                    "kind": "EncodeError",
+                                    "message": str(exc),
+                                    "traceback": None,
+                                },
+                            }
+                        )
+                    )
         except Exception as exc:
+            self._state = "failed"
             for future in self._pending.values():
                 if not future.done():
                     future.set_exception(exc)
+        finally:
+            self._host_sending.discard(task)
 
     def _emit(self, event: RunEvent) -> None:
         if self._events is not None:

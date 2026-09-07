@@ -83,12 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Additional YAML/JSON tool definition directory.",
     )
     serve.add_argument("--work-root", type=Path)
-    serve.add_argument(
-        "--venv",
-        choices=("managed", "existing", "ephemeral", "none"),
-        help="Local executor venv mode; defaults to 'managed'.",
-    )
-    serve.add_argument("--python", type=Path)
+    serve.add_argument("--python", type=Path, help="Existing Python executable for local workers.")
     serve.add_argument(
         "--startup-timeout",
         type=float,
@@ -143,9 +138,9 @@ def validate_serve_args(args: argparse.Namespace) -> None:
             raise ConfigError(
                 "--work-root configures local worker files and cannot be combined with --executor pyodide"
             )
-        if args.venv is not None or args.python is not None:
+        if args.python is not None:
             raise ConfigError(
-                "--venv and --python configure the local Python executor and cannot be combined with --executor pyodide"
+                "--python configures the local Python executor and cannot be combined with --executor pyodide"
             )
     elif args.deno_executable is not None or args.deno_dir is not None:
         raise ConfigError(
@@ -180,7 +175,6 @@ async def serve(args: argparse.Namespace) -> None:
             )
         return LocalPython(
             workdir=work_root / f"worker-{uuid4().hex}",
-            venv=args.venv or "managed",
             python=args.python,
             startup_timeout=30.0 if args.startup_timeout is None else args.startup_timeout,
         )

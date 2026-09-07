@@ -17,7 +17,9 @@ def run_tools_cli(*args: str) -> subprocess.CompletedProcess[str]:
 
 def test_tools_cli_validate_and_inspect_preview_generated_bindings(tmp_path: Path) -> None:
     script = tmp_path / "echo.py"
-    script.write_text("import argparse; p=argparse.ArgumentParser(); p.add_argument('--text'); print(p.parse_args().text)")
+    script.write_text(
+        "import argparse; p=argparse.ArgumentParser(); p.add_argument('--text'); print(p.parse_args().text)"
+    )
     tools_path = tmp_path / "tools"
     tools_path.mkdir()
     (tools_path / "text.yaml").write_text(

@@ -9,7 +9,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from marionette.executors.base import SubprocessWorkerConnection, WorkerConnection, _terminate_process
+from marionette.executors.base import (
+    SubprocessWorkerConnection,
+    WorkerConnection,
+    _terminate_process,
+)
 from marionette.sandbox import Sandbox
 
 
@@ -40,7 +44,17 @@ class Pyodide:
         process: asyncio.subprocess.Process | None = None
         try:
             await _run_command(
-                [self.deno_executable, "cache", "--quiet", "--no-check", "--no-config", "--no-lock", "--node-modules-dir=none", str(runner), str(worker)],
+                [
+                    self.deno_executable,
+                    "cache",
+                    "--quiet",
+                    "--no-check",
+                    "--no-config",
+                    "--no-lock",
+                    "--node-modules-dir=none",
+                    str(runner),
+                    str(worker),
+                ],
                 env=env,
                 timeout=self.startup_timeout,
             )
@@ -96,7 +110,12 @@ class Pyodide:
             argv.extend(["--allow-read", "--allow-write"])
         else:
             guest_source = runner.parents[2] / "guest.py"
-            argv.extend([f"--allow-read={runner.parent},{guest_source},{deno_dir}", f"--allow-write={deno_dir}"])
+            argv.extend(
+                [
+                    f"--allow-read={runner.parent},{guest_source},{deno_dir}",
+                    f"--allow-write={deno_dir}",
+                ]
+            )
         if self.sandbox.network == "deny":
             argv.append("--deny-net")
         elif self.sandbox.network == "deps-only":

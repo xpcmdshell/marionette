@@ -24,8 +24,6 @@ def echo(text: str) -> str:
     return text
 
 
-
-
 def _value(result: Any) -> Any:
     payload = result.structuredContent
     assert payload is not None
@@ -33,17 +31,25 @@ def _value(result: Any) -> Any:
 
 
 @pytest.mark.asyncio
-async def test_mcp_server_uses_official_client_for_runtime_and_service_operations(tmp_path: Path) -> None:
+async def test_mcp_server_uses_official_client_for_runtime_and_service_operations(
+    tmp_path: Path,
+) -> None:
     runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="mcp", allow_runtime_deps=True),
-        tools=[PythonToolProvider(namespace="text", functions={"echo": echo}, description="Text tools")],
+        tools=[
+            PythonToolProvider(namespace="text", functions={"echo": echo}, description="Text tools")
+        ],
     )
-    server = create_mcp_server(runtime, executor=LocalPython(workdir=tmp_path / "work", venv="none"))
+    server = create_mcp_server(
+        runtime, executor=LocalPython(workdir=tmp_path / "work", venv="none")
+    )
 
     async with runtime, create_connected_server_and_client_session(server) as client:
         server_tools = await client.list_tools()
         tool_names = {tool.name for tool in server_tools.tools}
-        run_schema = next(tool.inputSchema for tool in server_tools.tools if tool.name == "run_code")
+        run_schema = next(
+            tool.inputSchema for tool in server_tools.tools if tool.name == "run_code"
+        )
         assert set(run_schema["properties"]) == {"code"}
         assert "register_artifact" not in tool_names
         assert "save_artifact" in tool_names
@@ -54,7 +60,9 @@ async def test_mcp_server_uses_official_client_for_runtime_and_service_operation
 
         run = await client.call_tool(
             "run_code",
-            {"code": 'value = await tools.text.echo(text="hello")\nawait artifacts.save("hello.txt", value)\nvalue'},
+            {
+                "code": 'value = await tools.text.echo(text="hello")\nawait artifacts.save("hello.txt", value)\nvalue'
+            },
         )
         created = await client.call_tool(
             "create_workflow",
@@ -64,7 +72,9 @@ async def test_mcp_server_uses_official_client_for_runtime_and_service_operation
                 "description": "Prefix text",
             },
         )
-        workflow_run = await client.call_tool("run_code", {"code": 'await workflows.prefix(text="ok")'})
+        workflow_run = await client.call_tool(
+            "run_code", {"code": 'await workflows.prefix(text="ok")'}
+        )
         artifacts = await client.call_tool("list_artifacts", {})
         deps = await client.call_tool("list_deps", {})
         deleted = await client.call_tool("delete_workflow", {"name": "prefix"})
@@ -84,7 +94,9 @@ async def test_mcp_server_uses_official_client_for_runtime_and_service_operation
 @pytest.mark.asyncio
 async def test_mcp_client_reports_structured_run_errors_via_official_sdk(tmp_path: Path) -> None:
     runtime = Runtime(storage=FileStorage(tmp_path / "storage", workspace_id="mcp-errors"))
-    server = create_mcp_server(runtime, executor=LocalPython(workdir=tmp_path / "work", venv="none"))
+    server = create_mcp_server(
+        runtime, executor=LocalPython(workdir=tmp_path / "work", venv="none")
+    )
 
     async with runtime, create_connected_server_and_client_session(server) as client:
         unknown = await client.call_tool("missing", {})
@@ -108,7 +120,9 @@ async def test_mcp_client_cannot_bypass_runtime_tool_policy(tmp_path: Path) -> N
 
     def policy(request: BoundaryRequest, _context: Any) -> PolicyDecision:
         if request.name == "tools.call" and request.arguments.get("name") == "secrets.read":
-            return PolicyDecision.deny(rule_id="mcp-no-secrets", reason="MCP secret calls require approval")
+            return PolicyDecision.deny(
+                rule_id="mcp-no-secrets", reason="MCP secret calls require approval"
+            )
         return PolicyDecision.allow(rule_id="mcp-allowed", reason="allowed")
 
     runtime = Runtime(
@@ -116,7 +130,9 @@ async def test_mcp_client_cannot_bypass_runtime_tool_policy(tmp_path: Path) -> N
         tools=[PythonToolProvider(namespace="secrets", functions={"read": secret})],
         middleware=[boundary_policy_middleware(policy, audit_log=audit)],
     )
-    server = create_mcp_server(runtime, executor=LocalPython(workdir=tmp_path / "work", venv="none"))
+    server = create_mcp_server(
+        runtime, executor=LocalPython(workdir=tmp_path / "work", venv="none")
+    )
 
     async with runtime, create_connected_server_and_client_session(server) as client:
         result = await client.call_tool(
@@ -138,12 +154,18 @@ async def test_mcp_clients_isolate_python_state_and_roundtrip_binary_artifacts()
     async with Runtime() as runtime:
         server = create_mcp_server(runtime, executor=LocalPython(venv="none"))
         async with create_connected_server_and_client_session(server) as first:
-            initialized = await first.call_tool("run_code", {"code": "private_value = 23; private_value"})
+            initialized = await first.call_tool(
+                "run_code", {"code": "private_value = 23; private_value"}
+            )
             assert _value(initialized)["value"] == 23
             async with create_connected_server_and_client_session(server) as second:
-                isolated = await second.call_tool("run_code", {"code": "'private_value' in globals()"})
+                isolated = await second.call_tool(
+                    "run_code", {"code": "'private_value' in globals()"}
+                )
                 assert _value(isolated)["value"] is False
-                saved = await second.call_tool("save_artifact", {"name": "original", "data": encode_wire(b"\x00\xff")})
+                saved = await second.call_tool(
+                    "save_artifact", {"name": "original", "data": encode_wire(b"\x00\xff")}
+                )
                 assert not saved.isError
                 exported = await second.call_tool("export_artifact", {"name": "original"})
                 record = _value(exported)
@@ -174,33 +196,47 @@ async def test_mcp_reset_discards_interpreter_state_but_preserves_workspace(tmp_
     async with Runtime(storage=FileStorage(tmp_path / "store")) as runtime:
         server = create_mcp_server(runtime, executor=LocalPython(venv="none"))
         async with create_connected_server_and_client_session(server) as client:
-            initialized = await client.call_tool("run_code", {"code": '''
+            initialized = await client.call_tool(
+                "run_code",
+                {
+                    "code": """
 private_value = 23
 import fractions
 await artifacts.save("kept.json", {"value": private_value})
 await workflows.create("kept_flow", "async def run():\\n    return 42")
-'''})
+"""
+                },
+            )
             assert not initialized.isError
             reset = await client.call_tool("reset_session", {})
             assert not reset.isError
-            observed = await client.call_tool("run_code", {"code": '''
+            observed = await client.call_tool(
+                "run_code",
+                {
+                    "code": """
 {
     "variable": "private_value" in globals(),
     "import": "fractions" in globals(),
     "artifact": await artifacts.load("kept.json"),
     "workflow": await workflows.invoke("kept_flow"),
 }
-'''})
+"""
+                },
+            )
             assert _value(observed)["value"] == {
-                "variable": False, "import": False,
-                "artifact": {"value": 23}, "workflow": 42,
+                "variable": False,
+                "import": False,
+                "artifact": {"value": 23},
+                "workflow": 42,
             }
 
 
 @pytest.mark.asyncio
 async def test_mcp_deadline_requires_explicit_reset_and_survives_reset() -> None:
     async with Runtime() as runtime:
-        server = create_mcp_server(runtime, executor=LocalPython(venv="none"), execution_timeout=0.2)
+        server = create_mcp_server(
+            runtime, executor=LocalPython(venv="none"), execution_timeout=0.2
+        )
         async with create_connected_server_and_client_session(server) as client:
             timed_out = await client.call_tool("run_code", {"code": "import time; time.sleep(10)"})
             assert timed_out.isError
@@ -211,7 +247,9 @@ async def test_mcp_deadline_requires_explicit_reset_and_survives_reset() -> None
             assert not reset.isError
             recovered = await client.call_tool("run_code", {"code": "6 * 7"})
             assert _value(recovered)["value"] == 42
-            timed_out_again = await client.call_tool("run_code", {"code": "import time; time.sleep(10)"})
+            timed_out_again = await client.call_tool(
+                "run_code", {"code": "import time; time.sleep(10)"}
+            )
             assert _value(timed_out_again)["status"] == "timeout"
 
 

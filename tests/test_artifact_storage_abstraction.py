@@ -11,7 +11,6 @@ from marionette import MemoryArtifactStore, Pyodide, Runtime
 async def test_artifacts_use_pluggable_storage_backend(tmp_path: Path) -> None:
     artifact_store = MemoryArtifactStore()
 
-
     runtime = Runtime(artifacts=artifact_store)
 
     async with runtime:

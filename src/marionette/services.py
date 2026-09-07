@@ -25,14 +25,29 @@ class Artifacts:
     def __init__(self, call: OperationCall) -> None:
         self._call = call
 
-    async def save(self, name: str, data: Any, *, description: str = "", metadata: dict[str, Any] | None = None) -> dict[str, Any]:
-        return await self._call("artifacts", "save", {"name": name, "data": data, "description": description, "metadata": metadata or {}})
+    async def save(
+        self, name: str, data: Any, *, description: str = "", metadata: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        return await self._call(
+            "artifacts",
+            "save",
+            {"name": name, "data": data, "description": description, "metadata": metadata or {}},
+        )
 
-    async def save_file(self, path: str | Path, *, name: str | None = None, description: str = "", metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def save_file(
+        self,
+        path: str | Path,
+        *,
+        name: str | None = None,
+        description: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Read a caller-local file and save its bytes through the artifact boundary."""
         source = Path(path)
         data = source.read_bytes()
-        return await self.save(source.name if name is None else name, data, description=description, metadata=metadata)
+        return await self.save(
+            source.name if name is None else name, data, description=description, metadata=metadata
+        )
 
     async def load(self, name: str) -> Any:
         return await self._call("artifacts", "load", {"name": name})
@@ -40,9 +55,20 @@ class Artifacts:
     async def list(self) -> list[dict[str, Any]]:
         return await self._call("artifacts", "list", {})
 
-    async def search(self, pattern: str = "**", *, prefix: str | None = None, metadata: dict[str, Any] | None = None, limit: int | None = None) -> list[dict[str, Any]]:
+    async def search(
+        self,
+        pattern: str = "**",
+        *,
+        prefix: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
         """Match names with Python glob patterns, recursively and including hidden names."""
-        return await self._call("artifacts", "search", {"pattern": pattern, "prefix": prefix, "metadata": metadata or {}, "limit": limit})
+        return await self._call(
+            "artifacts",
+            "search",
+            {"pattern": pattern, "prefix": prefix, "metadata": metadata or {}, "limit": limit},
+        )
 
     async def get(self, name: str) -> dict[str, Any] | None:
         return await self._call("artifacts", "get", {"name": name})
@@ -56,7 +82,9 @@ class Artifacts:
     async def export(self, name: str) -> dict[str, Any]:
         return await self._call("artifacts", "export", {"name": name})
 
-    async def import_artifact(self, record: dict[str, Any], *, overwrite: bool = False) -> dict[str, Any]:
+    async def import_artifact(
+        self, record: dict[str, Any], *, overwrite: bool = False
+    ) -> dict[str, Any]:
         return await self._call("artifacts", "import", {"record": record, "overwrite": overwrite})
 
 
@@ -64,11 +92,35 @@ class Workflows:
     def __init__(self, call: OperationCall) -> None:
         self._call = call
 
-    async def create(self, name: str, source: str, *, description: str = "", tags: Sequence[str] = ()) -> dict[str, Any]:
-        return await self._call("workflows", "create", {"name": name, "source": source, "description": description, "tags": list(tags)})
+    async def create(
+        self, name: str, source: str, *, description: str = "", tags: Sequence[str] = ()
+    ) -> dict[str, Any]:
+        return await self._call(
+            "workflows",
+            "create",
+            {"name": name, "source": source, "description": description, "tags": list(tags)},
+        )
 
-    async def update(self, name: str, *, source: str | None = None, description: str | None = None, tags: Sequence[str] | None = None, expected_version: int | None = None) -> dict[str, Any]:
-        return await self._call("workflows", "update", {"name": name, "source": source, "description": description, "tags": None if tags is None else list(tags), "expected_version": expected_version})
+    async def update(
+        self,
+        name: str,
+        *,
+        source: str | None = None,
+        description: str | None = None,
+        tags: Sequence[str] | None = None,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        return await self._call(
+            "workflows",
+            "update",
+            {
+                "name": name,
+                "source": source,
+                "description": description,
+                "tags": None if tags is None else list(tags),
+                "expected_version": expected_version,
+            },
+        )
 
     async def get(self, name: str) -> dict[str, Any] | None:
         return await self._call("workflows", "get", {"name": name})
@@ -85,7 +137,9 @@ class Workflows:
     async def export(self, name: str, *, version: int | None = None) -> dict[str, Any]:
         return await self._call("workflows", "export", {"name": name, "version": version})
 
-    async def import_workflow(self, record: dict[str, Any], *, overwrite: bool = False) -> dict[str, Any]:
+    async def import_workflow(
+        self, record: dict[str, Any], *, overwrite: bool = False
+    ) -> dict[str, Any]:
         return await self._call("workflows", "import", {"record": record, "overwrite": overwrite})
 
     async def delete(self, name: str) -> bool:

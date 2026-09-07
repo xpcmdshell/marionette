@@ -13,7 +13,9 @@ async def test_file_storage_wires_artifacts_workflows_and_dependencies(tmp_path:
 
     writer = Runtime(storage=storage)
     async with writer:
-        async with writer.session(executor=LocalPython(workdir=tmp_path / "writer-work", venv="none")) as session:
+        async with writer.session(
+            executor=LocalPython(workdir=tmp_path / "writer-work", venv="none")
+        ) as session:
             written = await session.run(
                 '''
 await artifacts.save("reports/summary.txt", "hello from client a")
@@ -36,11 +38,15 @@ await deps.add("packaging")
                 timeout=120.0,
             )
 
-    reader = Runtime(storage=FileStorage(tmp_path / "storage", workspace_id="client-a", allow_runtime_deps=False))
+    reader = Runtime(
+        storage=FileStorage(tmp_path / "storage", workspace_id="client-a", allow_runtime_deps=False)
+    )
     async with reader:
-        async with reader.session(executor=LocalPython(workdir=tmp_path / "reader-work", venv="none")) as session:
+        async with reader.session(
+            executor=LocalPython(workdir=tmp_path / "reader-work", venv="none")
+        ) as session:
             read = await session.run(
-                '''
+                """
 sync = await deps.sync()
 artifact = await artifacts.load("reports/summary.txt")
 workflow_result = await workflows.format_summary(prefix="READ")
@@ -52,7 +58,7 @@ deps_list = await deps.list()
     "deps": deps_list,
     "sync_failed": sync["failed"],
 }
-''',
+""",
                 timeout=120.0,
             )
 
@@ -80,7 +86,9 @@ deps_list = await deps.list()
 async def test_file_storage_isolates_different_workspaces(tmp_path: Path) -> None:
     writer = Runtime(storage=FileStorage(tmp_path / "storage", workspace_id="tenant-a"))
     async with writer:
-        async with writer.session(executor=LocalPython(workdir=tmp_path / "writer-work", venv="none")) as session:
+        async with writer.session(
+            executor=LocalPython(workdir=tmp_path / "writer-work", venv="none")
+        ) as session:
             created = await session.run(
                 '''
 await artifacts.save("shared.txt", "tenant-a")
@@ -96,15 +104,17 @@ await workflows.create(
 
     reader = Runtime(storage=FileStorage(tmp_path / "storage", workspace_id="tenant-b"))
     async with reader:
-        async with reader.session(executor=LocalPython(workdir=tmp_path / "reader-work", venv="none")) as session:
+        async with reader.session(
+            executor=LocalPython(workdir=tmp_path / "reader-work", venv="none")
+        ) as session:
             isolated = await session.run(
-                '''
+                """
 {
     "artifacts": await artifacts.list(),
     "workflows": await workflows.list(),
     "deps": await deps.list(),
 }
-''',
+""",
                 timeout=120.0,
             )
     assert created.status == "ok"
@@ -119,12 +129,14 @@ async def test_explicit_runtime_stores_override_storage_defaults(tmp_path: Path)
     runtime = Runtime(storage=storage, artifacts=artifact_override)
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             result = await session.run(
-                '''
+                """
 await artifacts.save("override.txt", "explicit")
 await artifacts.load("override.txt")
-''',
+""",
                 timeout=120.0,
             )
 

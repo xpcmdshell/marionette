@@ -29,7 +29,9 @@ class BoundaryResult:
 
 
 BoundaryNext = Callable[[BoundaryRequest, BoundaryContext], Awaitable[BoundaryResult]]
-BoundaryMiddleware = Callable[[BoundaryRequest, BoundaryContext, BoundaryNext], Awaitable[BoundaryResult]]
+BoundaryMiddleware = Callable[
+    [BoundaryRequest, BoundaryContext, BoundaryNext], Awaitable[BoundaryResult]
+]
 
 
 async def call_boundary(
@@ -38,7 +40,9 @@ async def call_boundary(
     context: BoundaryContext,
     call_next: BoundaryNext,
 ) -> BoundaryResult:
-    async def invoke(index: int, current_request: BoundaryRequest, current_context: BoundaryContext) -> BoundaryResult:
+    async def invoke(
+        index: int, current_request: BoundaryRequest, current_context: BoundaryContext
+    ) -> BoundaryResult:
         if index == len(middleware):
             return await call_next(current_request, current_context)
         return await middleware[index](

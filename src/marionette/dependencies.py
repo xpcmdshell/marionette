@@ -6,7 +6,6 @@ import re
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-
 _VALID_PACKAGE_PATTERN = re.compile(
     r"^[a-zA-Z0-9]"
     r"[a-zA-Z0-9._-]*"
@@ -23,20 +22,15 @@ class RuntimeDependenciesDisabledError(Exception):
 
 @runtime_checkable
 class DependencyStore(Protocol):
-    def list(self) -> list[str]:
-        ...
+    def list(self) -> list[str]: ...
 
-    def add(self, package: str) -> str:
-        ...
+    def add(self, package: str) -> str: ...
 
-    def remove(self, package: str) -> bool:
-        ...
+    def remove(self, package: str) -> bool: ...
 
-    def clear(self) -> None:
-        ...
+    def clear(self) -> None: ...
 
-    def hash(self) -> str:
-        ...
+    def hash(self) -> str: ...
 
 
 class MemoryDependencyStore:
@@ -51,7 +45,9 @@ class MemoryDependencyStore:
     def add(self, package: str) -> str:
         normalized = _normalize_package_spec(package)
         base_name = _package_base_name(normalized)
-        self._packages = {existing for existing in self._packages if _package_base_name(existing) != base_name}
+        self._packages = {
+            existing for existing in self._packages if _package_base_name(existing) != base_name
+        }
         self._packages.add(normalized)
         return normalized
 
@@ -60,7 +56,9 @@ class MemoryDependencyStore:
             return False
         base_name = _package_base_name(package)
         before = len(self._packages)
-        self._packages = {existing for existing in self._packages if _package_base_name(existing) != base_name}
+        self._packages = {
+            existing for existing in self._packages if _package_base_name(existing) != base_name
+        }
         return len(self._packages) != before
 
     def clear(self) -> None:
@@ -87,7 +85,9 @@ class FileDependencyStore:
     def add(self, package: str) -> str:
         normalized = _normalize_package_spec(package)
         base_name = _package_base_name(normalized)
-        packages = {existing for existing in self._read() if _package_base_name(existing) != base_name}
+        packages = {
+            existing for existing in self._read() if _package_base_name(existing) != base_name
+        }
         packages.add(normalized)
         self._write(packages)
         return normalized
@@ -132,7 +132,9 @@ class FileDependencyStore:
         sorted_packages = sorted(packages)
         content = "".join(f"{package}\n" for package in sorted_packages)
         self.requirements_path.write_text(content)
-        self.metadata_path.write_text(json.dumps(_dependency_metadata(sorted_packages), sort_keys=True, indent=2) + "\n")
+        self.metadata_path.write_text(
+            json.dumps(_dependency_metadata(sorted_packages), sort_keys=True, indent=2) + "\n"
+        )
 
 
 class DependencyManager:
@@ -174,7 +176,11 @@ class DependencyManager:
 
     def status(self) -> dict[str, Any]:
         packages = self.list()
-        metadata = self.store.metadata() if hasattr(self.store, "metadata") else _dependency_metadata(packages)
+        metadata = (
+            self.store.metadata()
+            if hasattr(self.store, "metadata")
+            else _dependency_metadata(packages)
+        )
         return {
             "packages": packages,
             "hash": _hash_packages(packages),

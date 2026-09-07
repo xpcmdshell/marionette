@@ -6,7 +6,9 @@ import os
 import pytest
 
 if os.environ.get("MARIONETTE_RUN_MODAL_E2E") != "1":
-    pytest.skip("set MARIONETTE_RUN_MODAL_E2E=1 for billable Modal CPU tests", allow_module_level=True)
+    pytest.skip(
+        "set MARIONETTE_RUN_MODAL_E2E=1 for billable Modal CPU tests", allow_module_level=True
+    )
 
 import modal
 
@@ -64,14 +66,17 @@ async def test_modal_streams_before_completion_and_correlates_concurrent_tools(m
 
     provider = PythonToolProvider(namespace="data", functions={"lookup": lookup})
     async with Runtime(tools=[provider]) as runtime:
-        async with runtime.session(executor=ModalPython(app_name=modal_app.name, sandbox_timeout=180)) as session:
+        async with runtime.session(
+            executor=ModalPython(app_name=modal_app.name, sandbox_timeout=180)
+        ) as session:
             async with session.stream(
                 """
 import asyncio
 tasks = [asyncio.create_task(tools.data.lookup(name=name)) for name in ("first", "second")]
 print("ready")
 await asyncio.gather(*tasks)
-""", timeout=30,
+""",
+                timeout=30,
             ) as stream:
                 events = []
                 async for event in stream:
@@ -103,15 +108,17 @@ await workflows.create(
 )
 await artifacts.save("packet.bin", bytes(range(256)) * 256)
 "saved"
-''', timeout=30,
+''',
+                timeout=30,
             )
             assert written.status == "ok", written.error
         async with runtime.session(executor=executor) as reader:
             restored = await reader.run(
-                '''
+                """
 matches = await workflows.search("saved binary packet", limit=1)
 await workflows.invoke(matches[0]["name"])
-''', timeout=30,
+""",
+                timeout=30,
             )
             assert restored.status == "ok", restored.error
             assert restored.value == {"size": 65536, "prefix": [0, 1, 2, 3]}
@@ -129,17 +136,23 @@ async def test_modal_failed_execution_retires_session_and_terminates_sandbox(mod
 
     provider = PythonToolProvider(namespace="control", functions={"ready": ready})
     async with Runtime(tools=[provider]) as runtime:
-        async with runtime.session(executor=ModalPython(app_name=modal_app.name, sandbox_timeout=180)) as session:
-            sandbox = next(iter([sb async for sb in modal.Sandbox.list.aio(app_id=modal_app.app_id)]))
+        async with runtime.session(
+            executor=ModalPython(app_name=modal_app.name, sandbox_timeout=180)
+        ) as session:
+            sandbox = next(
+                iter([sb async for sb in modal.Sandbox.list.aio(app_id=modal_app.app_id)])
+            )
             try:
                 if mode == "worker-exit":
                     result = await session.run("import os; os._exit(7)", timeout=20)
                     assert result.status == "error"
                 else:
-                    running = asyncio.create_task(session.run(
-                        "await tools.control.ready()\nwhile True: pass",
-                        timeout=5 if mode == "timeout" else 30,
-                    ))
+                    running = asyncio.create_task(
+                        session.run(
+                            "await tools.control.ready()\nwhile True: pass",
+                            timeout=5 if mode == "timeout" else 30,
+                        )
+                    )
                     await asyncio.wait_for(entered.wait(), timeout=20)
                     if mode == "cancel":
                         await session.cancel()
@@ -176,7 +189,8 @@ with socket.socket() as connection:
     except OSError:
         blocked = True
 {"blocked": blocked, "version": str(Version("v2.0")), "tool": await tools.host.value()}
-""", timeout=30,
+""",
+                timeout=30,
             )
             assert result.status == "ok", result.error
             assert result.value == {"blocked": True, "version": "2.0", "tool": "host capability"}
@@ -188,9 +202,14 @@ with socket.socket() as connection:
 async def test_modal_dependency_sync_obeys_explicit_network_policy(modal_app, block_network):
     from marionette import DependencyManager, MemoryDependencyStore
 
-    image = modal.Image.debian_slim(python_version="3.12").env({"PIP_RETRIES": "0", "PIP_TIMEOUT": "2"})
+    image = modal.Image.debian_slim(python_version="3.12").env(
+        {"PIP_RETRIES": "0", "PIP_TIMEOUT": "2"}
+    )
     executor = ModalPython(
-        app_name=modal_app.name, image=image, block_network=block_network, sandbox_timeout=180,
+        app_name=modal_app.name,
+        image=image,
+        block_network=block_network,
+        sandbox_timeout=180,
     )
     dependencies = DependencyManager(store=MemoryDependencyStore(["packaging==25.0"]))
     async with Runtime(deps=dependencies) as runtime:

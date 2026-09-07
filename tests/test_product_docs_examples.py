@@ -6,7 +6,6 @@ import sys
 from pathlib import Path
 
 
-
 def test_quickstart_example_runs_local_workspace_flow(tmp_path: Path) -> None:
     completed = subprocess.run(
         [
@@ -47,5 +46,9 @@ def test_production_policy_example_runs_and_returns_audit_evidence(tmp_path: Pat
     payload = json.loads(completed.stdout)
     assert payload["denied_status"] == "error"
     assert payload["denied_error_kind"] == "policy_denied"
-    assert payload["audit_kinds"] == ["tool.policy.allowed", "tool.call.completed", "tool.policy.denied"]
+    assert payload["audit_kinds"] == [
+        "tool.policy.allowed",
+        "tool.call.completed",
+        "tool.policy.denied",
+    ]
     assert payload["denied_rule"] == "no-secrets"

@@ -74,7 +74,9 @@ def test_satellite_cli_fails_closed_without_auth(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_satellite_cli_serves_health_and_remote_sessions_with_resource_limits(tmp_path: Path) -> None:
+async def test_satellite_cli_serves_health_and_remote_sessions_with_resource_limits(
+    tmp_path: Path,
+) -> None:
     port = free_port()
     storage_root = tmp_path / "storage"
     process = subprocess.Popen(
@@ -109,10 +111,10 @@ async def test_satellite_cli_serves_health_and_remote_sessions_with_resource_lim
         async with RuntimeClient.connect(url, token=None, insecure=True) as client:
             async with client.session(timeout=1.0) as session:
                 written = await session.run(
-                    '''
+                    """
 await artifacts.save("remote.txt", "from satellite cli")
 "ok"
-'''
+"""
                 )
                 limited = await session.run("1 + 1", timeout=5.0)
 
@@ -125,7 +127,9 @@ await artifacts.save("remote.txt", "from satellite cli")
         assert limited.status == "error"
         assert limited.error is not None
         assert limited.error.kind == "resource_limit"
-        assert (storage_root / "workspaces" / "tenant-a" / "artifacts" / "remote.txt").read_text() == "from satellite cli"
+        assert (
+            storage_root / "workspaces" / "tenant-a" / "artifacts" / "remote.txt"
+        ).read_text() == "from satellite cli"
     finally:
         if process.poll() is None:
             process.terminate()
@@ -182,7 +186,9 @@ recipes:
         health = wait_for_health(url)
         async with RuntimeClient.connect(url, token=None, insecure=True) as client:
             async with client.session(timeout=5.0) as session:
-                result = await session.run('await tools.text.slugify(text="Satellite Tool Loading")')
+                result = await session.run(
+                    'await tools.text.slugify(text="Satellite Tool Loading")'
+                )
 
         assert health["tools"] == {"count": 1, "namespaces": ["text"]}
         assert result.status == "ok"
@@ -194,7 +200,9 @@ recipes:
 
 
 @pytest.mark.asyncio
-async def test_satellite_cli_does_not_duplicate_workspace_tools_or_leak_paths(tmp_path: Path) -> None:
+async def test_satellite_cli_does_not_duplicate_workspace_tools_or_leak_paths(
+    tmp_path: Path,
+) -> None:
     port = free_port()
     storage_root = tmp_path / "workspace"
     tools_dir = storage_root / "tools"
@@ -252,8 +260,6 @@ recipes:
             process.wait(timeout=5)
 
 
-
-
 def test_satellite_cli_requires_bearer_token_when_auth_enabled(tmp_path: Path) -> None:
     port = free_port()
     process = subprocess.Popen(
@@ -282,7 +288,9 @@ def test_satellite_cli_requires_bearer_token_when_auth_enabled(tmp_path: Path) -
     url = f"http://127.0.0.1:{port}"
     try:
         wait_for_health(url)
-        request = Request(url + "/sessions", data=json.dumps({"session_id": "blocked"}).encode(), method="POST")
+        request = Request(
+            url + "/sessions", data=json.dumps({"session_id": "blocked"}).encode(), method="POST"
+        )
         with pytest.raises(HTTPError) as exc_info:
             urlopen(request, timeout=5)
         assert exc_info.value.code == 401
@@ -321,7 +329,9 @@ def test_satellite_cli_reads_auth_token_from_container_environment(tmp_path: Pat
     try:
         health = wait_for_health(url)
         assert health["auth"] == "bearer-token"
-        request = Request(url + "/sessions", data=json.dumps({"session_id": "blocked"}).encode(), method="POST")
+        request = Request(
+            url + "/sessions", data=json.dumps({"session_id": "blocked"}).encode(), method="POST"
+        )
         with pytest.raises(HTTPError) as exc_info:
             urlopen(request, timeout=5)
         assert exc_info.value.code == 401
@@ -433,7 +443,12 @@ def test_satellite_cli_prints_container_run_plan(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_satellite_cli_can_use_redis_storage_for_remote_persistence(tmp_path: Path) -> None:
     with FakeRedisServer() as redis:
-        seed_storage = RedisStorage(url=redis.url, prefix="satellite-tests", workspace_id="redis-tenant", allow_runtime_deps=True)
+        seed_storage = RedisStorage(
+            url=redis.url,
+            prefix="satellite-tests",
+            workspace_id="redis-tenant",
+            allow_runtime_deps=True,
+        )
         seed_storage.dependency_manager().add("packaging")
         seed_storage.close()
         port = free_port()
@@ -487,15 +502,24 @@ await workflows.create(
 await workflows.redis_digest(prefix="container")
 '''
                     )
-            storage = RedisStorage(url=redis.url, prefix="satellite-tests", workspace_id="redis-tenant", allow_runtime_deps=True)
+            storage = RedisStorage(
+                url=redis.url,
+                prefix="satellite-tests",
+                workspace_id="redis-tenant",
+                allow_runtime_deps=True,
+            )
             try:
                 assert health["storage"] == "redis"
                 assert health["workspace_id"] == "redis-tenant"
                 assert written.status == "ok"
                 assert written.value == "container:persistent"
-                assert storage.artifact_store().load("redis-report.json") == {"status": "persistent"}
+                assert storage.artifact_store().load("redis-report.json") == {
+                    "status": "persistent"
+                }
                 assert storage.artifact_store().load("redis-deps.json") == ["packaging"]
-                assert [workflow["name"] for workflow in storage.workflow_library().list()] == ["redis_digest"]
+                assert [workflow["name"] for workflow in storage.workflow_library().list()] == [
+                    "redis_digest"
+                ]
                 assert storage.dependency_store().list() == ["packaging"]
             finally:
                 storage.close()

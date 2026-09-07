@@ -14,7 +14,9 @@ from marionette.cli.store import _canonical_redis_url
 
 def write_operator_workspace(base: Path) -> None:
     storage = FileStorage(base, allow_runtime_deps=True, layout="flat")
-    storage.artifact_store().save("reports/source.json", {"source": "local"}, description="Source report")
+    storage.artifact_store().save(
+        "reports/source.json", {"source": "local"}, description="Source report"
+    )
     storage.dependency_store().add("packaging")
     (base / "tools").mkdir(parents=True, exist_ok=True)
     (base / "tools" / "text.yaml").write_text(
@@ -79,10 +81,14 @@ def test_store_cli_bootstrap_list_diff_pull_and_runtime_reuse(tmp_path: Path) ->
     pulled = tmp_path / "pulled"
     write_operator_workspace(source)
 
-    bootstrapped = run_store("bootstrap", "--source", str(source), "--target", str(target), "--type", "all", "--clear")
+    bootstrapped = run_store(
+        "bootstrap", "--source", str(source), "--target", str(target), "--type", "all", "--clear"
+    )
     listed = run_store("list", "--target", str(target), "--type", "all")
     unchanged = run_store("diff", "--source", str(source), "--target", str(target), "--type", "all")
-    pulled_result = run_store("pull", "--target", str(target), "--dest", str(pulled), "--type", "all")
+    pulled_result = run_store(
+        "pull", "--target", str(target), "--dest", str(pulled), "--type", "all"
+    )
 
     assert json.loads(bootstrapped.stdout) == {
         "artifacts": ["reports/source.json"],
@@ -115,13 +121,15 @@ def test_store_cli_bootstrap_list_diff_pull_and_runtime_reuse(tmp_path: Path) ->
     async def run_pulled() -> None:
         nonlocal result
         async with runtime:
-            async with runtime.session(executor=LocalPython(workdir=pulled / "work", venv="none")) as session:
+            async with runtime.session(
+                executor=LocalPython(workdir=pulled / "work", venv="none")
+            ) as session:
                 result = await session.run(
-                    '''
+                    """
 upper = await tools.text.upper(text="review")
 summary = await workflows.summarize(prefix=upper)
 {"upper": upper, "summary": summary, "deps": await deps.list()}
-''',
+""",
                     timeout=10.0,
                 )
 
@@ -133,7 +141,9 @@ summary = await workflows.summarize(prefix=upper)
     assert result.value == {"upper": "REVIEW", "summary": "REVIEW:local", "deps": ["packaging"]}
 
 
-def test_store_cli_bootstraps_file_workspace_to_redis_and_pulls_reusable_copy(tmp_path: Path) -> None:
+def test_store_cli_bootstraps_file_workspace_to_redis_and_pulls_reusable_copy(
+    tmp_path: Path,
+) -> None:
     source = tmp_path / "source"
     copied = tmp_path / "copied"
     pulled = tmp_path / "pulled"
@@ -153,7 +163,9 @@ def test_store_cli_bootstraps_file_workspace_to_redis_and_pulls_reusable_copy(tm
             *redis_args,
         )
         listed = run_store("list", "--target", redis.url, "--type", "all", *redis_args)
-        unchanged = run_store("diff", "--source", str(source), "--target", redis.url, "--type", "all", *redis_args)
+        unchanged = run_store(
+            "diff", "--source", str(source), "--target", redis.url, "--type", "all", *redis_args
+        )
         copied_result = run_store(
             "bootstrap",
             "--source",
@@ -165,7 +177,9 @@ def test_store_cli_bootstraps_file_workspace_to_redis_and_pulls_reusable_copy(tm
             "--clear",
             *redis_args,
         )
-        pulled_result = run_store("pull", "--target", redis.url, "--dest", str(pulled), "--type", "all", *redis_args)
+        pulled_result = run_store(
+            "pull", "--target", redis.url, "--dest", str(pulled), "--type", "all", *redis_args
+        )
 
     expected_list = {
         "artifacts": ["reports/source.json"],
@@ -191,13 +205,15 @@ def test_store_cli_bootstraps_file_workspace_to_redis_and_pulls_reusable_copy(tm
     async def run_pulled() -> None:
         nonlocal result
         async with runtime:
-            async with runtime.session(executor=LocalPython(workdir=pulled / "work", venv="none")) as session:
+            async with runtime.session(
+                executor=LocalPython(workdir=pulled / "work", venv="none")
+            ) as session:
                 result = await session.run(
-                    '''
+                    """
 upper = await tools.text.upper(text="redis")
 summary = await workflows.summarize(prefix=upper)
 {"upper": upper, "summary": summary, "artifact": await artifacts.load("reports/source.json"), "deps": await deps.list()}
-''',
+""",
                     timeout=10.0,
                 )
 
@@ -220,7 +236,17 @@ def test_store_cli_rejects_clear_between_equivalent_redis_workspaces(tmp_path: P
 
     with FakeRedisServer() as redis:
         redis_args = ["--redis-prefix", "ops", "--workspace-id", "team-a"]
-        run_store("bootstrap", "--source", str(source), "--target", redis.url, "--type", "all", "--clear", *redis_args)
+        run_store(
+            "bootstrap",
+            "--source",
+            str(source),
+            "--target",
+            redis.url,
+            "--type",
+            "all",
+            "--clear",
+            *redis_args,
+        )
         equivalent_url = redis.url.removesuffix("/0")
         completed = subprocess.run(
             [
@@ -245,11 +271,15 @@ def test_store_cli_rejects_clear_between_equivalent_redis_workspaces(tmp_path: P
         listed = run_store("list", "--target", redis.url, "--type", "all", *redis_args)
 
     assert completed.returncode != 0
-    assert "--clear cannot be used when source and target are the same workspace" in completed.stderr
+    assert (
+        "--clear cannot be used when source and target are the same workspace" in completed.stderr
+    )
     assert json.loads(listed.stdout)["workflows"] == ["summarize"]
 
 
-def test_store_cli_rejects_clear_between_redis_urls_with_equivalent_query_db(tmp_path: Path) -> None:
+def test_store_cli_rejects_clear_between_redis_urls_with_equivalent_query_db(
+    tmp_path: Path,
+) -> None:
     source = tmp_path / "source"
     write_operator_workspace(source)
 
@@ -257,7 +287,17 @@ def test_store_cli_rejects_clear_between_redis_urls_with_equivalent_query_db(tmp
         redis_args = ["--redis-prefix", "ops", "--workspace-id", "team-a"]
         redis_db_one = redis.url.removesuffix("/0") + "/1"
         redis_db_one_query = redis.url.removesuffix("/0") + "?db=1"
-        run_store("bootstrap", "--source", str(source), "--target", redis_db_one, "--type", "all", "--clear", *redis_args)
+        run_store(
+            "bootstrap",
+            "--source",
+            str(source),
+            "--target",
+            redis_db_one,
+            "--type",
+            "all",
+            "--clear",
+            *redis_args,
+        )
         completed = subprocess.run(
             [
                 sys.executable,
@@ -281,7 +321,9 @@ def test_store_cli_rejects_clear_between_redis_urls_with_equivalent_query_db(tmp
         listed = run_store("list", "--target", redis_db_one, "--type", "all", *redis_args)
 
     assert completed.returncode != 0
-    assert "--clear cannot be used when source and target are the same workspace" in completed.stderr
+    assert (
+        "--clear cannot be used when source and target are the same workspace" in completed.stderr
+    )
     assert json.loads(listed.stdout)["workflows"] == ["summarize"]
 
 
@@ -298,7 +340,11 @@ def test_store_cli_rejects_redis_tool_names_that_escape_destination(tmp_path: Pa
 
     with FakeRedisServer() as redis:
         storage = RedisStorage(url=redis.url, prefix="ops", workspace_id="team-a")
-        storage.client.hset(f"{storage.key_prefix}:tools", "../workflows/escape.py", "async def run():\n    return 'bad'\n")
+        storage.client.hset(
+            f"{storage.key_prefix}:tools",
+            "../workflows/escape.py",
+            "async def run():\n    return 'bad'\n",
+        )
         storage.close()
         completed = subprocess.run(
             [
@@ -332,7 +378,9 @@ def test_store_cli_reports_stable_diff_for_added_removed_and_changed_items(tmp_p
     source = tmp_path / "source"
     target = tmp_path / "target"
     write_operator_workspace(source)
-    run_store("bootstrap", "--source", str(source), "--target", str(target), "--type", "all", "--clear")
+    run_store(
+        "bootstrap", "--source", str(source), "--target", str(target), "--type", "all", "--clear"
+    )
 
     (source / "workflows" / "summarize.py").write_text(
         '''"""Changed workflow."""
@@ -341,11 +389,15 @@ async def run(prefix: str) -> str:
     return f"changed:{prefix}"
 '''
     )
-    (source / "workflows" / "new_workflow.py").write_text("async def run() -> str:\n    return 'new'\n")
+    (source / "workflows" / "new_workflow.py").write_text(
+        "async def run() -> str:\n    return 'new'\n"
+    )
     (target / "tools" / "text.yaml").unlink()
     FileStorage(target, layout="flat").dependency_store().add("attrs")
 
-    diff = json.loads(run_store("diff", "--source", str(source), "--target", str(target), "--type", "all").stdout)
+    diff = json.loads(
+        run_store("diff", "--source", str(source), "--target", str(target), "--type", "all").stdout
+    )
 
     assert diff["workflows"] == {"=": [], "+": [], "-": ["new_workflow"], "~": ["summarize"]}
     assert diff["tools"] == {"=": [], "+": [], "-": ["text.yaml"], "~": []}
@@ -359,13 +411,23 @@ def test_store_cli_includes_yaml_yml_and_json_tool_definitions(tmp_path: Path) -
     tools = source / "tools"
     tools.mkdir(parents=True)
     (tools / "cli.yaml").write_text("name: cli\ncommand: [python, -c, print('ok')]\n")
-    (tools / "http.yml").write_text("name: api\ntype: http\nbase_url: http://127.0.0.1\nendpoints: {}\n")
-    (tools / "mcp.json").write_text(json.dumps({"name": "clock", "type": "mcp", "session_factory": "myapp:create"}))
+    (tools / "http.yml").write_text(
+        "name: api\ntype: http\nbase_url: http://127.0.0.1\nendpoints: {}\n"
+    )
+    (tools / "mcp.json").write_text(
+        json.dumps({"name": "clock", "type": "mcp", "session_factory": "myapp:create"})
+    )
 
-    bootstrapped = run_store("bootstrap", "--source", str(source), "--target", str(target), "--type", "tools", "--clear")
+    bootstrapped = run_store(
+        "bootstrap", "--source", str(source), "--target", str(target), "--type", "tools", "--clear"
+    )
     listed = run_store("list", "--target", str(target), "--type", "tools")
-    unchanged = run_store("diff", "--source", str(source), "--target", str(target), "--type", "tools")
-    pulled_result = run_store("pull", "--target", str(target), "--dest", str(pulled), "--type", "tools")
+    unchanged = run_store(
+        "diff", "--source", str(source), "--target", str(target), "--type", "tools"
+    )
+    pulled_result = run_store(
+        "pull", "--target", str(target), "--dest", str(pulled), "--type", "tools"
+    )
 
     expected = ["cli.yaml", "http.yml", "mcp.json"]
     assert json.loads(bootstrapped.stdout) == {"tools": expected}
@@ -426,7 +488,9 @@ def test_store_cli_rejects_bootstrap_clear_when_source_and_target_are_same(tmp_p
     )
 
     assert completed.returncode != 0
-    assert "--clear cannot be used when source and target are the same workspace" in completed.stderr
+    assert (
+        "--clear cannot be used when source and target are the same workspace" in completed.stderr
+    )
     assert (workspace / "workflows" / "summarize.py").exists()
     assert (workspace / "artifacts" / "reports" / "source.json").exists()
 
@@ -438,7 +502,16 @@ def test_store_cli_clear_removes_legacy_workflow_subdirectories(tmp_path: Path) 
     (target / "workflows" / "legacy").mkdir(parents=True)
     (target / "workflows" / "legacy" / "old.py").write_text("async def run():\n    return 'old'\n")
 
-    run_store("bootstrap", "--source", str(source), "--target", str(target), "--type", "workflows", "--clear")
+    run_store(
+        "bootstrap",
+        "--source",
+        str(source),
+        "--target",
+        str(target),
+        "--type",
+        "workflows",
+        "--clear",
+    )
 
     assert not (target / "workflows" / "legacy").exists()
     assert (target / "workflows" / "summarize.py").exists()

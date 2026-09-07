@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
+
 from marionette.agent_tool import TOOL_TIMEOUT_SECONDS
 from marionette.client import RuntimeClient
 from marionette.mcp_server import create_mcp_server, streamable_http_app
@@ -54,10 +55,16 @@ def main(argv: list[str] | None = None) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Expose Marionette through the official MCP SDK.")
-    parser.add_argument("--base", type=Path, help="Workspace directory with tools/, workflows/, artifacts/, requirements.txt.")
+    parser.add_argument(
+        "--base",
+        type=Path,
+        help="Workspace directory with tools/, workflows/, artifacts/, requirements.txt.",
+    )
     parser.add_argument("--redis", help="Redis URL for shared storage.")
     parser.add_argument("--redis-prefix", help="Redis key prefix; defaults to 'marionette'.")
-    parser.add_argument("--workspace-id", help="Workspace identifier for scoped storage; defaults to 'default'.")
+    parser.add_argument(
+        "--workspace-id", help="Workspace identifier for scoped storage; defaults to 'default'."
+    )
     parser.add_argument(
         "--tools",
         action="append",
@@ -69,12 +76,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("local", "pyodide"),
         help="Executor for local code runs: 'local' (native Python) or 'pyodide' (Deno sandbox). Required unless --remote-url.",
     )
-    parser.add_argument("--remote-url", help="Hosted SatelliteServer URL; uses RuntimeClient for all operations.")
+    parser.add_argument(
+        "--remote-url", help="Hosted SatelliteServer URL; uses RuntimeClient for all operations."
+    )
     parser.add_argument(
         "--auth-token",
         help="Bearer token for a hosted Runtime (with --remote-url). Defaults to $MARIONETTE_AUTH_TOKEN.",
     )
-    parser.add_argument("--venv", choices=("managed", "existing", "ephemeral", "none"), help="Local executor venv mode; defaults to 'managed'.")
+    parser.add_argument(
+        "--venv",
+        choices=("managed", "existing", "ephemeral", "none"),
+        help="Local executor venv mode; defaults to 'managed'.",
+    )
     parser.add_argument("--python", type=Path, help="Python executable for the local worker.")
     parser.add_argument(
         "--startup-timeout",
@@ -87,8 +100,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=TOOL_TIMEOUT_SECONDS,
         help=f"Host-side code execution deadline in seconds; defaults to {TOOL_TIMEOUT_SECONDS:g}.",
     )
-    parser.add_argument("--deno-executable", help="Pyodide executor Deno binary; defaults to 'deno'.")
-    parser.add_argument("--deno-dir", type=Path, help="Deno cache directory for the Pyodide executor.")
+    parser.add_argument(
+        "--deno-executable", help="Pyodide executor Deno binary; defaults to 'deno'."
+    )
+    parser.add_argument(
+        "--deno-dir", type=Path, help="Deno cache directory for the Pyodide executor."
+    )
     parser.add_argument(
         "--dangerously-allow-runtime-deps",
         action="store_true",
@@ -96,13 +113,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow agents to modify runtime dependencies for a local workspace.",
     )
     parser.add_argument("--transport", choices=("stdio", "http"), default="stdio")
-    parser.add_argument("--host", help="HTTP host when --transport http is used; defaults to 127.0.0.1.")
-    parser.add_argument("--port", type=int, help="HTTP port when --transport http is used; defaults to 8080.")
+    parser.add_argument(
+        "--host", help="HTTP host when --transport http is used; defaults to 127.0.0.1."
+    )
+    parser.add_argument(
+        "--port", type=int, help="HTTP port when --transport http is used; defaults to 8080."
+    )
     parser.add_argument(
         "--http-auth-token",
         help="Bearer token required by the MCP Streamable HTTP endpoint.",
     )
-    parser.add_argument("--insecure-local-dev", action="store_true", help="Disable MCP HTTP auth for explicit local development.")
+    parser.add_argument(
+        "--insecure-local-dev",
+        action="store_true",
+        help="Disable MCP HTTP auth for explicit local development.",
+    )
     return parser
 
 
@@ -113,20 +138,29 @@ def validate_args(args: argparse.Namespace) -> None:
     a flag present on the command line triggers rejection. Mode defaults are
     resolved later in runtime_from_args/executor_from_args.
     """
-    if args.startup_timeout is not None and (not math.isfinite(args.startup_timeout) or args.startup_timeout <= 0):
+    if args.startup_timeout is not None and (
+        not math.isfinite(args.startup_timeout) or args.startup_timeout <= 0
+    ):
         raise ConfigError("--startup-timeout must be a finite positive number of seconds")
     if not math.isfinite(args.execution_timeout) or args.execution_timeout <= 0:
         raise ConfigError("--execution-timeout must be a finite positive number of seconds")
     if args.transport == "stdio":
-        http_flags = [flag for flag, value in (
-            ("--host", args.host), ("--port", args.port),
-            ("--http-auth-token", args.http_auth_token),
-            ("--insecure-local-dev", True if args.insecure_local_dev else None),
-        ) if value is not None]
+        http_flags = [
+            flag
+            for flag, value in (
+                ("--host", args.host),
+                ("--port", args.port),
+                ("--http-auth-token", args.http_auth_token),
+                ("--insecure-local-dev", True if args.insecure_local_dev else None),
+            )
+            if value is not None
+        ]
         if http_flags:
             raise ConfigError(f"{', '.join(http_flags)} require --transport http")
     if args.remote_url is not None:
-        provided = [flag for flag, attr in REMOTE_INAPPLICABLE_FLAGS if getattr(args, attr) is not None]
+        provided = [
+            flag for flag, attr in REMOTE_INAPPLICABLE_FLAGS if getattr(args, attr) is not None
+        ]
         if provided:
             raise ConfigError(
                 f"{', '.join(provided)} cannot be combined with --remote-url; the hosted satellite "
@@ -136,7 +170,9 @@ def validate_args(args: argparse.Namespace) -> None:
     if args.redis is None and (args.redis_prefix is not None or args.workspace_id is not None):
         raise ConfigError("--redis-prefix and --workspace-id require --redis")
     if args.auth_token is not None:
-        raise ConfigError("--auth-token requires --remote-url; local runtimes are not reached through a bearer token")
+        raise ConfigError(
+            "--auth-token requires --remote-url; local runtimes are not reached through a bearer token"
+        )
     if args.executor is None:
         raise ConfigError(
             "an explicit executor is required: pass --executor local (native Python) or "
@@ -144,14 +180,22 @@ def validate_args(args: argparse.Namespace) -> None:
         )
     if args.executor == "pyodide":
         if args.venv is not None or args.python is not None:
-            raise ConfigError("--venv and --python configure the local Python executor and cannot be combined with --executor pyodide")
+            raise ConfigError(
+                "--venv and --python configure the local Python executor and cannot be combined with --executor pyodide"
+            )
     elif args.deno_executable is not None or args.deno_dir is not None:
-        raise ConfigError("--deno-executable and --deno-dir configure the Pyodide executor and cannot be combined with --executor local")
+        raise ConfigError(
+            "--deno-executable and --deno-dir configure the Pyodide executor and cannot be combined with --executor local"
+        )
 
 
 def runtime_from_args(args: argparse.Namespace) -> Runtime | RuntimeClient:
     if args.remote_url is not None:
-        token = args.auth_token if args.auth_token is not None else os.environ.get("MARIONETTE_AUTH_TOKEN")
+        token = (
+            args.auth_token
+            if args.auth_token is not None
+            else os.environ.get("MARIONETTE_AUTH_TOKEN")
+        )
         try:
             return RuntimeClient.connect(args.remote_url, token=token)
         except ValueError as exc:
@@ -177,7 +221,9 @@ def executor_from_args(args: argparse.Namespace) -> Any:
         return LocalPython(
             venv=args.venv or "managed",
             python=args.python,
-            startup_timeout=LOCAL_STARTUP_TIMEOUT if args.startup_timeout is None else args.startup_timeout,
+            startup_timeout=LOCAL_STARTUP_TIMEOUT
+            if args.startup_timeout is None
+            else args.startup_timeout,
         )
     if args.executor == "pyodide":
         from marionette.executors.deno import Pyodide
@@ -185,7 +231,9 @@ def executor_from_args(args: argparse.Namespace) -> Any:
         return Pyodide(
             deno_executable=args.deno_executable or "deno",
             deno_dir=args.deno_dir,
-            startup_timeout=PYODIDE_STARTUP_TIMEOUT if args.startup_timeout is None else args.startup_timeout,
+            startup_timeout=PYODIDE_STARTUP_TIMEOUT
+            if args.startup_timeout is None
+            else args.startup_timeout,
         )
     raise ConfigError(
         "an explicit executor is required: pass --executor local (native Python) or "
@@ -228,7 +276,9 @@ async def _serve(args: argparse.Namespace) -> None:
             return
         await runtime.start()
         executor = executor_from_args(args)
-        server = create_mcp_server(runtime, executor=executor, execution_timeout=args.execution_timeout)
+        server = create_mcp_server(
+            runtime, executor=executor, execution_timeout=args.execution_timeout
+        )
         await _serve_transport(server, args)
     finally:
         if isinstance(runtime, Runtime):

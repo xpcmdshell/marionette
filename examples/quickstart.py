@@ -8,7 +8,6 @@ from pathlib import Path
 
 from marionette import LocalPython, Runtime
 
-
 TOOL_DEFINITION = """
 name: text
 description: Text helpers

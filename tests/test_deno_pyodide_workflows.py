@@ -66,7 +66,9 @@ async def test_file_workflow_store_persists_across_independent_runtimes(tmp_path
 
     writer = Runtime(workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)))
     async with writer:
-        async with writer.session(executor=Pyodide(deno_dir=tmp_path / "writer-deno-cache")) as session:
+        async with writer.session(
+            executor=Pyodide(deno_dir=tmp_path / "writer-deno-cache")
+        ) as session:
             created = await session.run(
                 '''
 await workflows.create(
@@ -82,16 +84,17 @@ await workflows.create(
 
     reader = Runtime(workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)))
     async with reader:
-        async with reader.session(executor=Pyodide(deno_dir=tmp_path / "reader-deno-cache")) as session:
+        async with reader.session(
+            executor=Pyodide(deno_dir=tmp_path / "reader-deno-cache")
+        ) as session:
             loaded = await session.run(
-                '''
+                """
 matches = await workflows.search("incident handoff", limit=1)
 value = await workflows.invoke(matches[0]["name"], service="checkout")
 {"matches": [match["name"] for match in matches], "value": value}
-''',
+""",
                 timeout=120.0,
             )
-
 
     assert created.status == "ok"
     assert loaded.status == "ok"
@@ -226,7 +229,9 @@ async def test_persisted_workflows_have_generated_bindings_on_new_runtime(tmp_pa
 
     writer = Runtime(workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)))
     async with writer:
-        async with writer.session(executor=Pyodide(deno_dir=tmp_path / "writer-deno-cache")) as session:
+        async with writer.session(
+            executor=Pyodide(deno_dir=tmp_path / "writer-deno-cache")
+        ) as session:
             created = await session.run(
                 '''
 await workflows.create(
@@ -242,13 +247,15 @@ await workflows.create(
 
     reader = Runtime(workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)))
     async with reader:
-        async with reader.session(executor=Pyodide(deno_dir=tmp_path / "reader-deno-cache")) as session:
+        async with reader.session(
+            executor=Pyodide(deno_dir=tmp_path / "reader-deno-cache")
+        ) as session:
             loaded = await session.run(
-                '''
+                """
 direct = await workflows.format_release_notes(version="v1.2.3", audience="customers")
 listed = await workflows.list()
 {"direct": direct, "listed": [workflow["name"] for workflow in listed]}
-''',
+""",
                 timeout=120.0,
             )
 

@@ -8,12 +8,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-import httpx
 import fakeredis
+import httpx
 import pytest
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
+
 from marionette.cli.mcp import (
     ConfigError,
     _storage_from_args,
@@ -79,7 +80,9 @@ def wait_for_port(port: int, process: subprocess.Popen[str], *, timeout: float =
 
 
 @pytest.mark.asyncio
-async def test_mcp_stdio_command_uses_official_client_and_persists_base_workspace(tmp_path: Path) -> None:
+async def test_mcp_stdio_command_uses_official_client_and_persists_base_workspace(
+    tmp_path: Path,
+) -> None:
     base = tmp_path / ".marionette"
     write_workspace(base)
     params = StdioServerParameters(
@@ -103,12 +106,12 @@ async def test_mcp_stdio_command_uses_official_client_and_persists_base_workspac
             run = await client.call_tool(
                 "run_code",
                 {
-                    "code": '''
+                    "code": """
 slug = await tools.text.slugify(text="MCP CLI Report")
 formatted = await workflows.format_report(slug=slug)
 await artifacts.save("reports/summary.json", {"slug": slug, "formatted": formatted})
 {"slug": slug, "formatted": formatted, "deps": await deps.list()}
-'''
+"""
                 },
             )
             artifacts = await client.call_tool("list_artifacts", {})
@@ -159,11 +162,17 @@ async def test_mcp_http_command_uses_official_streamable_http_client(tmp_path: P
     )
     try:
         wait_for_port(port, process)
-        async with streamable_http_client(f"http://127.0.0.1:{port}/mcp") as (read_stream, write_stream, _):
+        async with streamable_http_client(f"http://127.0.0.1:{port}/mcp") as (
+            read_stream,
+            write_stream,
+            _,
+        ):
             async with ClientSession(read_stream, write_stream) as client:
                 await client.initialize()
                 listed = await client.list_tools()
-                run = await client.call_tool("run_code", {"code": 'await workflows.format_report(slug="http")'})
+                run = await client.call_tool(
+                    "run_code", {"code": 'await workflows.format_report(slug="http")'}
+                )
 
         assert listed.tools[0].name == "run_code"
         assert not run.isError
@@ -212,7 +221,11 @@ async def test_mcp_http_auth_protects_streamable_http_transport(tmp_path: Path) 
             assert unauthorized.status_code == 401
 
         async with httpx.AsyncClient(headers={"Authorization": "Bearer secret"}) as http_client:
-            async with streamable_http_client(url, http_client=http_client) as (read_stream, write_stream, _):
+            async with streamable_http_client(url, http_client=http_client) as (
+                read_stream,
+                write_stream,
+                _,
+            ):
                 async with ClientSession(read_stream, write_stream) as client:
                     await client.initialize()
                     run = await client.call_tool("run_code", {"code": "21 * 2"})
@@ -264,6 +277,7 @@ def test_mcp_cli_rejects_inapplicable_flags_for_remote_mode(tmp_path: Path) -> N
     with pytest.raises(ConfigError, match="--tools cannot be combined with --remote-url"):
         validate_args(_parsed("--remote-url", url, "--tools", str(tmp_path)))
 
+
 def test_mcp_cli_rejects_runtime_dependency_opt_in_for_remote_host() -> None:
     with pytest.raises(ConfigError, match="hosted satellite configures its own"):
         validate_args(
@@ -282,7 +296,9 @@ def test_mcp_cli_rejects_non_positive_or_non_finite_execution_timeout(value: str
 
 
 def test_mcp_cli_runtime_dependency_mutation_requires_dangerous_opt_in(tmp_path: Path) -> None:
-    disabled = runtime_from_args(_parsed("--executor", "local", "--base", str(tmp_path / "disabled")))
+    disabled = runtime_from_args(
+        _parsed("--executor", "local", "--base", str(tmp_path / "disabled"))
+    )
     with pytest.raises(RuntimeDependenciesDisabledError):
         disabled.storage.dependency_manager().add("packaging")
 
@@ -298,9 +314,13 @@ def test_mcp_cli_runtime_dependency_mutation_requires_dangerous_opt_in(tmp_path:
     assert enabled.storage.dependency_manager().add("packaging") == "packaging"
 
 
-def test_mcp_cli_applies_runtime_dependency_policy_to_redis_storage(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_mcp_cli_applies_runtime_dependency_policy_to_redis_storage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr("marionette.redis_storage._redis_client", lambda url: fakeredis.FakeRedis())
-    disabled = _storage_from_args(_parsed("--executor", "local", "--redis", "redis://localhost:6379/0"))
+    disabled = _storage_from_args(
+        _parsed("--executor", "local", "--redis", "redis://localhost:6379/0")
+    )
     enabled = _storage_from_args(
         _parsed(
             "--executor",
@@ -321,9 +341,13 @@ def test_mcp_cli_applies_runtime_dependency_policy_to_redis_storage(monkeypatch:
 
 
 def test_mcp_cli_rejects_flags_from_the_other_executor() -> None:
-    with pytest.raises(ConfigError, match="--venv and --python configure the local Python executor"):
+    with pytest.raises(
+        ConfigError, match="--venv and --python configure the local Python executor"
+    ):
         validate_args(_parsed("--executor", "pyodide", "--venv", "none"))
-    with pytest.raises(ConfigError, match="--deno-executable and --deno-dir configure the Pyodide executor"):
+    with pytest.raises(
+        ConfigError, match="--deno-executable and --deno-dir configure the Pyodide executor"
+    ):
         validate_args(_parsed("--executor", "local", "--deno-executable", "deno"))
 
 

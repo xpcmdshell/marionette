@@ -12,7 +12,6 @@ from mcp.client.streamable_http import streamable_http_client
 
 from .conftest import free_port, terminate_process, wait_for_json_url, wait_for_port
 
-
 pytestmark = pytest.mark.e2e
 
 
@@ -23,7 +22,9 @@ def _value(result: object) -> object:
 
 
 @pytest.mark.asyncio
-async def test_mcp_http_server_can_front_a_remote_satellite_as_black_box_client(tmp_path: Path) -> None:
+async def test_mcp_http_server_can_front_a_remote_satellite_as_black_box_client(
+    tmp_path: Path,
+) -> None:
     satellite_port = free_port()
     mcp_port = free_port()
     satellite = subprocess.Popen(
@@ -85,7 +86,11 @@ async def test_mcp_http_server_can_front_a_remote_satellite_as_black_box_client(
 
         async with httpx.AsyncClient(headers={"Authorization": "Bearer mcp-secret"}) as http_client:
             async with (
-                streamable_http_client(mcp_url, http_client=http_client) as (read_stream, write_stream, _),
+                streamable_http_client(mcp_url, http_client=http_client) as (
+                    read_stream,
+                    write_stream,
+                    _,
+                ),
                 ClientSession(read_stream, write_stream) as client,
             ):
                 initialized = await client.initialize()

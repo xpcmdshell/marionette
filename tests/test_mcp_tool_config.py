@@ -46,7 +46,9 @@ def _terminate_process(process: subprocess.Popen[bytes]) -> None:
 
 
 @pytest.mark.asyncio
-async def test_yaml_mcp_stdio_config_launches_server_and_generates_bindings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_yaml_mcp_stdio_config_launches_server_and_generates_bindings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     server = tmp_path / "search_mcp.py"
     server.write_text(
         """
@@ -101,7 +103,9 @@ tags: [web, search]
     runtime = Runtime(tools=load_tool_providers(tools_path))
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             result = await session.run(
                 """
 callables = await tools.exa.list()
@@ -192,7 +196,9 @@ tags: [remote]
         runtime = Runtime(tools=load_tool_providers(tools_path))
 
         async with runtime:
-            async with runtime.session(executor=LocalPython(workdir=tmp_path / f"work-{transport}", venv="none")) as session:
+            async with runtime.session(
+                executor=LocalPython(workdir=tmp_path / f"work-{transport}", venv="none")
+            ) as session:
                 result = await session.run(
                     f"""
 callables = await tools.remote.list()
@@ -265,7 +271,9 @@ if __name__ == "__main__":
     runtime = Runtime(tools=[provider])
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             result = await session.run(
                 """
 callables = await tools.math.list()
@@ -327,7 +335,9 @@ if __name__ == "__main__":
         runtime = Runtime(tools=[provider])
 
         async with runtime:
-            async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            async with runtime.session(
+                executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            ) as session:
                 result = await session.run(
                     'await tools.remote.ping(text="hello factory")',
                     timeout=30.0,

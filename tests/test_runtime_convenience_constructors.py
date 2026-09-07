@@ -37,15 +37,19 @@ async def run(name: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_from_base_auto_discovers_workspace_resources_and_persists_state(tmp_path: Path) -> None:
+async def test_from_base_auto_discovers_workspace_resources_and_persists_state(
+    tmp_path: Path,
+) -> None:
     base = tmp_path / ".marionette"
     write_workspace(base)
 
     runtime = Runtime.from_base(base, allow_runtime_deps=False)
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             created = await session.run(
-                '''
+                """
 slug = await tools.text.slugify(text="Hello Marionette!")
 greeting = await workflows.greet(name=slug)
 await artifacts.save("reports/summary.json", {"slug": slug, "greeting": greeting})
@@ -56,7 +60,7 @@ await artifacts.save("reports/summary.json", {"slug": slug, "greeting": greeting
     "tools": [tool["name"] for tool in await tools.list()],
     "workflows": [workflow["name"] for workflow in await workflows.list()],
 }
-''',
+""",
                 timeout=30.0,
             )
 
@@ -73,15 +77,17 @@ await artifacts.save("reports/summary.json", {"slug": slug, "greeting": greeting
 
     reopened = Runtime.from_base(base)
     async with reopened:
-        async with reopened.session(executor=LocalPython(workdir=tmp_path / "reopened-work", venv="none")) as session:
+        async with reopened.session(
+            executor=LocalPython(workdir=tmp_path / "reopened-work", venv="none")
+        ) as session:
             loaded = await session.run(
-                '''
+                """
 {
     "artifact": await artifacts.load("reports/summary.json"),
     "workflow": await workflows.greet(name="again"),
     "deps": await deps.list(),
 }
-''',
+""",
                 timeout=30.0,
             )
 
@@ -103,7 +109,9 @@ async def test_runtime_sdk_facades_mirror_agent_namespaces(tmp_path: Path) -> No
         tools = await runtime.tools.list()
         matching_tools = await runtime.tools.search("slug", limit=1)
         discovered = [
-            await runtime.tools.call(f"{group['name']}.{binding['name']}", {"text": "Discovered tool"})
+            await runtime.tools.call(
+                f"{group['name']}.{binding['name']}", {"text": "Discovered tool"}
+            )
             for group in matching_tools
             for binding in group["callables"]
         ]
@@ -121,7 +129,9 @@ async def run(name: str) -> str:
             executor=LocalPython(workdir=tmp_path / "work", venv="none"),
             sync_deps=True,
         ) as session:
-            workflow_result = await session.run('await workflows.farewell(name="Ada")', timeout=30.0)
+            workflow_result = await session.run(
+                'await workflows.farewell(name="Ada")', timeout=30.0
+            )
             imported_dep = await session.run(
                 'from packaging.version import parse\nstr(parse("1.2.3"))',
                 timeout=30.0,
@@ -152,13 +162,13 @@ async def run(name: str) -> str:
     assert deleted_workflow is True
 
 
-
-
 @pytest.mark.asyncio
 async def test_runtime_explicit_stores_override_loaded_tool_workspace(tmp_path: Path) -> None:
     base = tmp_path / "workspace"
     write_workspace(base)
-    storage_override = FileStorage(tmp_path / "explicit-storage", workspace_id="tenant-a", allow_runtime_deps=False)
+    storage_override = FileStorage(
+        tmp_path / "explicit-storage", workspace_id="tenant-a", allow_runtime_deps=False
+    )
     artifact_override = FileArtifactStore(tmp_path / "explicit-artifacts")
 
     runtime = Runtime(
@@ -168,13 +178,15 @@ async def test_runtime_explicit_stores_override_loaded_tool_workspace(tmp_path: 
     )
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             result = await session.run(
-                '''
+                """
 slug = await tools.text.slugify(text="Override Store")
 await artifacts.save("override.txt", slug)
 {"slug": slug, "deps": await deps.list()}
-''',
+""",
                 timeout=30.0,
             )
 

@@ -10,7 +10,6 @@ from marionette import RuntimeClient
 
 from .conftest import free_port, wait_for_json_url
 
-
 pytestmark = [pytest.mark.e2e, pytest.mark.docker, pytest.mark.redis]
 
 
@@ -22,7 +21,17 @@ async def test_hosted_satellite_container_uses_real_redis_and_survives_satellite
     _docker(docker_cmd, "build", "-f", "examples/hosted_deployment/Dockerfile", "-t", image, ".")
     network = _docker_stdout(docker_cmd, "network", "create", f"marionette-e2e-{os.getpid()}")
     redis_name = f"marionette-e2e-redis-net-{os.getpid()}"
-    redis_id = _docker_stdout(docker_cmd, "run", "--rm", "-d", "--name", redis_name, "--network", network, "redis:7-alpine")
+    redis_id = _docker_stdout(
+        docker_cmd,
+        "run",
+        "--rm",
+        "-d",
+        "--name",
+        redis_name,
+        "--network",
+        network,
+        "redis:7-alpine",
+    )
     try:
         _wait_for_container_redis(docker_cmd, redis_name)
         first = _SatelliteContainer(docker_cmd, image=image, network=network, port=free_port())
@@ -46,7 +55,9 @@ await workflows.container_status(prefix="first")
         with second:
             async with RuntimeClient.connect(second.url, token="container-secret") as client:
                 async with client.session(timeout=30.0) as session:
-                    restored = await session.run('await workflows.container_status(prefix="second")')
+                    restored = await session.run(
+                        'await workflows.container_status(prefix="second")'
+                    )
 
         assert written.status == "ok"
         assert written.value == "first:persisted"
@@ -93,7 +104,9 @@ class _SatelliteContainer:
             _docker(self.docker, "rm", "-f", self.container_id, check=False)
             self.container_id = None
             output = "\n".join(part for part in (logs.stdout, logs.stderr) if part).strip()
-            raise AssertionError(f"Satellite container failed readiness: {exc}\nContainer logs:\n{output}") from exc
+            raise AssertionError(
+                f"Satellite container failed readiness: {exc}\nContainer logs:\n{output}"
+            ) from exc
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -125,4 +138,6 @@ def _docker_stdout(docker: str, *args: str) -> str:
 
 
 def _docker(docker: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([docker, *args], check=check, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return subprocess.run(
+        [docker, *args], check=check, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )

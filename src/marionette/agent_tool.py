@@ -58,7 +58,9 @@ class CodeExecutionTool:
         return await self.call(code=code)
 
     async def call(self, *, code: str) -> dict[str, Any]:
-        return serialize_run_result(await self.session.run(code, timeout=self.timeout), include_events=self.include_events)
+        return serialize_run_result(
+            await self.session.run(code, timeout=self.timeout), include_events=self.include_events
+        )
 
 
 def serialize_run_result(result: RunResult, *, include_events: bool = False) -> dict[str, Any]:

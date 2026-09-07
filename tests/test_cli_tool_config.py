@@ -81,7 +81,9 @@ recipes:
     runtime = Runtime(tools=load_tool_providers(tools_path))
 
     async with runtime:
-        async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", venv="none")
+        ) as session:
             valid = await session.run(
                 """
 callables = await tools.grep.list()

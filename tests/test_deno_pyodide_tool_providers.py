@@ -21,7 +21,9 @@ from marionette import (
 
 
 @pytest.mark.asyncio
-async def test_interpreted_python_can_call_cli_and_http_tools_with_discovery(tmp_path: Path) -> None:
+async def test_interpreted_python_can_call_cli_and_http_tools_with_discovery(
+    tmp_path: Path,
+) -> None:
     script = tmp_path / "echo_tool.py"
     script.write_text(
         """
@@ -68,9 +70,11 @@ print("CLI:" + args.text.upper())
         )
 
         async with runtime:
-            async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
+            async with runtime.session(
+                executor=Pyodide(deno_dir=tmp_path / "deno-cache")
+            ) as session:
                 result = await session.run(
-                    '''
+                    """
 all_tools = await tools.list()
 http_matches = await tools.search("HTTP users", limit=5)
 shell_callables = await tools.shell.list()
@@ -91,7 +95,7 @@ escape_value = await tools.call("shell.echo", {"text": "escape"})
     "http_default": http_default,
     "escape_value": escape_value,
 }
-''',
+""",
                     timeout=120.0,
                 )
     finally:
@@ -164,7 +168,7 @@ recipes:
     async with runtime:
         async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
             result = await session.run(
-                '''
+                """
 recipes = await tools.text.list()
 matches = await tools.search("transformations prefix", limit=3)
 value = await tools.text.upper(text="hello")
@@ -174,7 +178,7 @@ value = await tools.text.upper(text="hello")
     "matches": [tool["name"] for tool in matches],
     "value": value,
 }
-''',
+""",
                 timeout=120.0,
             )
 
@@ -229,9 +233,11 @@ endpoints:
         runtime = Runtime(tools=load_tool_providers(tools_path))
 
         async with runtime:
-            async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
+            async with runtime.session(
+                executor=Pyodide(deno_dir=tmp_path / "deno-cache")
+            ) as session:
                 result = await session.run(
-                    '''
+                    """
 matches = await tools.search("HTTP users", limit=3)
 callables = await tools.api.list()
 user = await tools.api.get_user(user_id="42", verbose="true")
@@ -243,7 +249,7 @@ current_user = await tools.api.current_user()
     "user": user,
     "current_user": current_user,
 }
-''',
+""",
                     timeout=120.0,
                 )
     finally:
@@ -265,7 +271,7 @@ current_user = await tools.api.current_user()
             "parameters": ["user_id", "query_params"],
             "required": [],
             "tags": ["http"],
-        }
+        },
     ]
     assert result.value["user"] == {
         "method": "GET",
@@ -277,8 +283,6 @@ current_user = await tools.api.current_user()
         "path": "/users/me",
         "query": {},
     }
-
-
 
 
 @pytest.mark.asyncio
@@ -309,7 +313,9 @@ async def test_json_http_tool_definitions_load_post_endpoints(tmp_path: Path) ->
         runtime = Runtime(tools=load_tool_providers(tools_path))
 
         async with runtime:
-            async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
+            async with runtime.session(
+                executor=Pyodide(deno_dir=tmp_path / "deno-cache")
+            ) as session:
                 result = await session.run('await tools.api.create_user(name="Ada")', timeout=120.0)
     finally:
         server.close()
@@ -382,8 +388,6 @@ description: Missing required factory
 
     with pytest.raises(ValueError, match="transport.*session_factory"):
         load_tool_providers(tools_path)
-
-
 
 
 class _JsonServer:

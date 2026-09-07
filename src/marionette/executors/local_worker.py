@@ -1,4 +1,5 @@
 """Native worker process for :class:`marionette.executors.local.LocalPython`."""
+
 from __future__ import annotations
 
 import asyncio
@@ -10,7 +11,6 @@ import sys
 import uuid
 from pathlib import Path
 from typing import Any
-
 
 _GUEST_SPEC = importlib.util.spec_from_file_location(
     "_marionette_portable_guest",
@@ -29,6 +29,8 @@ _CONTROL_STDOUT = sys.stdout
 _PENDING_HOST_CALLS: dict[str, asyncio.Future[dict[str, Any]]] = {}
 _COMMANDS: asyncio.Queue[dict[str, Any] | BaseException] = asyncio.Queue()
 _ATTEMPTED_INSTALLS: set[str] = set()
+
+
 def _write(message: dict[str, Any]) -> None:
     _CONTROL_STDOUT.write(json.dumps(encode_wire(message), separators=(",", ":")) + "\n")
     _CONTROL_STDOUT.flush()
@@ -77,7 +79,15 @@ async def _host_call(target: str, method: str, kwargs: dict[str, Any]) -> Any:
     result: asyncio.Future[dict[str, Any]] = loop.create_future()
     _PENDING_HOST_CALLS[request_id] = result
     try:
-        _write({"type": "host.call", "id": request_id, "target": target, "method": method, "kwargs": kwargs})
+        _write(
+            {
+                "type": "host.call",
+                "id": request_id,
+                "target": target,
+                "method": method,
+                "kwargs": kwargs,
+            }
+        )
         message = await result
     finally:
         _PENDING_HOST_CALLS.pop(request_id, None)
@@ -103,7 +113,11 @@ async def _install_package(spec: str) -> dict[str, Any]:
     if package in _ATTEMPTED_INSTALLS:
         return {"installed": [], "already_present": [package], "failed": [], "diagnostics": []}
     uv = shutil.which("uv")
-    command = [uv, "pip", "install", "--python", sys.executable, package] if uv else [sys.executable, "-m", "pip", "install", package]
+    command = (
+        [uv, "pip", "install", "--python", sys.executable, package]
+        if uv
+        else [sys.executable, "-m", "pip", "install", package]
+    )
     process = await asyncio.create_subprocess_exec(
         *command,
         stdout=asyncio.subprocess.PIPE,
@@ -140,7 +154,12 @@ async def _install_packages(packages: list[str]) -> dict[str, Any]:
         already_present.extend(result["already_present"])
         failed.extend(result["failed"])
         diagnostics.extend(result.get("diagnostics", []))
-    return {"installed": installed, "already_present": already_present, "failed": failed, "diagnostics": diagnostics}
+    return {
+        "installed": installed,
+        "already_present": already_present,
+        "failed": failed,
+        "diagnostics": diagnostics,
+    }
 
 
 def _emit_for(request_id: str):
@@ -195,14 +214,20 @@ async def _serve() -> None:
                 # Guest implementation.  The host owns the execution task.
                 guest._emit_callback = _emit_for(request_id)  # type: ignore[attr-defined]
                 try:
-                    result = await guest.execute(str(message.get("code") or ""), request_id=request_id)
+                    result = await guest.execute(
+                        str(message.get("code") or ""), request_id=request_id
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     result = {
                         "status": "error",
                         "value": None,
-                        "error": {"kind": type(exc).__name__, "message": str(exc), "traceback": None},
+                        "error": {
+                            "kind": type(exc).__name__,
+                            "message": str(exc),
+                            "traceback": None,
+                        },
                     }
                 _write({"type": "exec.result", "id": request_id, **result})
                 continue

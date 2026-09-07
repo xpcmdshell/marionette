@@ -13,12 +13,13 @@ from marionette import AuditLog, LocalPython, PolicyDecision, Runtime, policy_mi
 
 from .conftest import free_port, terminate_process, wait_for_port
 
-
 pytestmark = pytest.mark.e2e
 
 
 @pytest.mark.asyncio
-async def test_public_runtime_facade_drives_real_cli_http_mcp_tools_policy_and_streaming(tmp_path: Path) -> None:
+async def test_public_runtime_facade_drives_real_cli_http_mcp_tools_policy_and_streaming(
+    tmp_path: Path,
+) -> None:
     rg = shutil.which("rg")
     if rg is None:
         pytest.skip("ripgrep is required for the real CLI tool journey")
@@ -40,9 +41,11 @@ async def test_public_runtime_facade_drives_real_cli_http_mcp_tools_policy_and_s
         )
 
         async with runtime:
-            async with runtime.session(executor=LocalPython(workdir=tmp_path / "work", venv="none")) as session:
+            async with runtime.session(
+                executor=LocalPython(workdir=tmp_path / "work", venv="none")
+            ) as session:
                 async with session.stream(
-                    '''
+                    """
 print("journey-start")
 matches = await tools.ripgrep.text(pattern="alpha", path="data.md")
 doc = await tools.runbook.lookup(service="payments", kind="runbook")
@@ -53,16 +56,24 @@ await artifacts.save("journey/result.json", {
     "reversed": reversed_text,
 })
 {"doc": doc, "reversed": reversed_text}
-''',
+""",
                     timeout=30.0,
                 ) as stream:
                     events = [event async for event in stream]
-                denied = await session.run('await tools.runbook.lookup(service="secret", kind="runbook")', timeout=30.0)
-                reopened = await session.run('await artifacts.load("journey/result.json")', timeout=30.0)
+                denied = await session.run(
+                    'await tools.runbook.lookup(service="secret", kind="runbook")', timeout=30.0
+                )
+                reopened = await session.run(
+                    'await artifacts.load("journey/result.json")', timeout=30.0
+                )
 
         kinds = [event.kind for event in events]
         assert events[-1].data["status"] == "ok"
-        assert events[-1].data["value"]["doc"] == {"service": "payments", "kind": "runbook", "owner": "ops"}
+        assert events[-1].data["value"]["doc"] == {
+            "service": "payments",
+            "kind": "runbook",
+            "owner": "ops",
+        }
         assert events[-1].data["value"]["reversed"] == {"reversed": "cba"}
         assert "stdout" in kinds
         assert "tools.call.started" in kinds
@@ -88,7 +99,9 @@ await artifacts.save("journey/result.json", {
 
 @pytest.mark.network
 @pytest.mark.asyncio
-async def test_managed_venv_syncs_preconfigured_dependency_across_reopened_runtime(tmp_path: Path) -> None:
+async def test_managed_venv_syncs_preconfigured_dependency_across_reopened_runtime(
+    tmp_path: Path,
+) -> None:
     if os.environ.get("MARIONETTE_RUN_NETWORK_E2E") != "1":
         pytest.skip("set MARIONETTE_RUN_NETWORK_E2E=1 to run dependency-install E2E tests")
     base = tmp_path / ".marionette"
@@ -102,10 +115,10 @@ async def test_managed_venv_syncs_preconfigured_dependency_across_reopened_runti
             sync_deps=True,
         ) as session:
             installed = await session.run(
-                '''
+                """
 from packaging.version import Version
 {"version": str(Version("1.2.3")), "deps": await deps.list()}
-''',
+""",
                 timeout=60.0,
             )
 
@@ -116,10 +129,10 @@ from packaging.version import Version
             sync_deps=True,
         ) as session:
             reopened = await session.run(
-                '''
+                """
 from packaging.version import Version
 str(Version("2.0.0"))
-''',
+""",
                 timeout=60.0,
             )
 
@@ -133,7 +146,9 @@ def _tool_policy(request: object, _context: object) -> PolicyDecision:
     name = str(getattr(request, "name", ""))
     arguments = dict(getattr(request, "arguments", {}) or {})
     if name == "runbook.lookup" and arguments.get("service") == "secret":
-        return PolicyDecision.deny(rule_id="no-secret-runbooks", reason="secret runbooks require approval")
+        return PolicyDecision.deny(
+            rule_id="no-secret-runbooks", reason="secret runbooks require approval"
+        )
     return PolicyDecision.allow(rule_id="e2e-allowed", reason="tool is allowed in the E2E journey")
 
 
@@ -171,7 +186,9 @@ class Handler(BaseHTTPRequestHandler):
 ThreadingHTTPServer(('127.0.0.1', {port}), Handler).serve_forever()
 """.strip()
     )
-    process = subprocess.Popen([sys.executable, str(server)], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process = subprocess.Popen(
+        [sys.executable, str(server)], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
     wait_for_port(port, process)
     return process
 

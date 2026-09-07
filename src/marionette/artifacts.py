@@ -34,23 +34,17 @@ class ArtifactStore(Protocol):
         *,
         description: str = "",
         metadata: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        ...
+    ) -> dict[str, Any]: ...
 
-    def load(self, name: str) -> Any:
-        ...
+    def load(self, name: str) -> Any: ...
 
-    def exists(self, name: str) -> bool:
-        ...
+    def exists(self, name: str) -> bool: ...
 
-    def get(self, name: str) -> dict[str, Any] | None:
-        ...
+    def get(self, name: str) -> dict[str, Any] | None: ...
 
-    def list(self) -> list[dict[str, Any]]:
-        ...
+    def list(self) -> list[dict[str, Any]]: ...
 
-    def delete(self, name: str) -> None:
-        ...
+    def delete(self, name: str) -> None: ...
 
 
 class FileArtifactStore:
@@ -70,7 +64,9 @@ class FileArtifactStore:
         artifact_path = self._safe_path(name)
         artifact_path.parent.mkdir(parents=True, exist_ok=True)
         data_type = self._write_data(artifact_path, data)
-        return self._track(name, description=description, metadata={**(metadata or {}), "_data_type": data_type})
+        return self._track(
+            name, description=description, metadata={**(metadata or {}), "_data_type": data_type}
+        )
 
     def load(self, name: str) -> Any:
         artifact_path = self._safe_path(name)
@@ -182,7 +178,10 @@ class MemoryArtifactStore:
         return Artifact(name=name, path=name, **self._metadata[name]).to_dict()
 
     def list(self) -> list[dict[str, Any]]:
-        return [Artifact(name=name, path=name, **metadata).to_dict() for name, metadata in self._metadata.items()]
+        return [
+            Artifact(name=name, path=name, **metadata).to_dict()
+            for name, metadata in self._metadata.items()
+        ]
 
     def delete(self, name: str) -> None:
         self._validate_name(name)
@@ -191,8 +190,14 @@ class MemoryArtifactStore:
 
     def _track(self, name: str, *, description: str, metadata: dict[str, Any]) -> dict[str, Any]:
         created_at = datetime.now(UTC).isoformat()
-        self._metadata[name] = {"description": description, "created_at": created_at, "metadata": metadata}
-        return Artifact(name=name, path=name, description=description, created_at=created_at, metadata=metadata).to_dict()
+        self._metadata[name] = {
+            "description": description,
+            "created_at": created_at,
+            "metadata": metadata,
+        }
+        return Artifact(
+            name=name, path=name, description=description, created_at=created_at, metadata=metadata
+        ).to_dict()
 
     def _validate_name(self, name: str) -> None:
         resolved = Path("/") / name

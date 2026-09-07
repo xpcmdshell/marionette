@@ -6,15 +6,13 @@ import json
 import shutil
 import sys
 from dataclasses import dataclass
-from pathlib import Path
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from marionette import FileStorage, RedisStorage
 from marionette.tools import TOOL_DEFINITION_SUFFIXES, supported_tool_definition_paths
 from marionette.workflows import Workflow
-
 
 ITEM_TYPES = ("workflows", "artifacts", "deps", "tools")
 
@@ -33,7 +31,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Operate on Marionette file/shared storage.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    bootstrap = subparsers.add_parser("bootstrap", help="Copy items from source workspace into target storage.")
+    bootstrap = subparsers.add_parser(
+        "bootstrap", help="Copy items from source workspace into target storage."
+    )
     bootstrap.add_argument("--source", required=True)
     bootstrap.add_argument("--target", required=True)
     bootstrap.add_argument("--type", choices=(*ITEM_TYPES, "all"), default="workflows")
@@ -45,7 +45,9 @@ def build_parser() -> argparse.ArgumentParser:
     list_.add_argument("--type", choices=(*ITEM_TYPES, "all"), default="workflows")
     _add_shared_storage_flags(list_)
 
-    pull = subparsers.add_parser("pull", help="Export items from target storage to a local workspace.")
+    pull = subparsers.add_parser(
+        "pull", help="Export items from target storage to a local workspace."
+    )
     pull.add_argument("--target", required=True)
     pull.add_argument("--dest", type=Path, required=True)
     pull.add_argument("--type", choices=(*ITEM_TYPES, "all"), default="workflows")
@@ -71,19 +73,45 @@ class StoreLocation:
     def identity(self) -> tuple[str, str, str]:
         if self.file_root is not None:
             return ("file", str(self.file_root.resolve()), "default")
-        return ("redis", _canonical_redis_url(self.raw), f"{self.storage.prefix}:{self.storage.workspace_id}")
+        return (
+            "redis",
+            _canonical_redis_url(self.raw),
+            f"{self.storage.prefix}:{self.storage.workspace_id}",
+        )
 
 
 def dispatch(args: argparse.Namespace) -> dict[str, Any]:
     types = _types(args.type)
     if args.command == "bootstrap":
-        return bootstrap(args.source, args.target, types, clear=bool(args.clear), redis_prefix=args.redis_prefix, workspace_id=args.workspace_id)
+        return bootstrap(
+            args.source,
+            args.target,
+            types,
+            clear=bool(args.clear),
+            redis_prefix=args.redis_prefix,
+            workspace_id=args.workspace_id,
+        )
     if args.command == "list":
-        return list_items(args.target, types, redis_prefix=args.redis_prefix, workspace_id=args.workspace_id)
+        return list_items(
+            args.target, types, redis_prefix=args.redis_prefix, workspace_id=args.workspace_id
+        )
     if args.command == "pull":
-        return pull(args.target, args.dest, types, name=args.name, redis_prefix=args.redis_prefix, workspace_id=args.workspace_id)
+        return pull(
+            args.target,
+            args.dest,
+            types,
+            name=args.name,
+            redis_prefix=args.redis_prefix,
+            workspace_id=args.workspace_id,
+        )
     if args.command == "diff":
-        return diff(args.source, args.target, types, redis_prefix=args.redis_prefix, workspace_id=args.workspace_id)
+        return diff(
+            args.source,
+            args.target,
+            types,
+            redis_prefix=args.redis_prefix,
+            workspace_id=args.workspace_id,
+        )
     raise ValueError(f"unknown command: {args.command}")
 
 
@@ -123,12 +151,16 @@ def bootstrap(
     return list_items(target, types, redis_prefix=redis_prefix, workspace_id=workspace_id)
 
 
-def list_items(target: str, types: tuple[str, ...], *, redis_prefix: str, workspace_id: str) -> dict[str, list[str]]:
+def list_items(
+    target: str, types: tuple[str, ...], *, redis_prefix: str, workspace_id: str
+) -> dict[str, list[str]]:
     location = _open_location(target, redis_prefix=redis_prefix, workspace_id=workspace_id)
     storage = location.storage
     result: dict[str, list[str]] = {}
     if "artifacts" in types:
-        result["artifacts"] = sorted(artifact["name"] for artifact in storage.artifact_store().list())
+        result["artifacts"] = sorted(
+            artifact["name"] for artifact in storage.artifact_store().list()
+        )
     if "deps" in types:
         result["deps"] = storage.dependency_store().list()
     if "tools" in types:
@@ -158,7 +190,9 @@ def pull(
     if "artifacts" in types:
         target_artifacts = target_storage.artifact_store()
         dest_artifacts = dest_storage.artifact_store()
-        artifacts = target_artifacts.list() if name is None else [_require_artifact(target_artifacts, name)]
+        artifacts = (
+            target_artifacts.list() if name is None else [_require_artifact(target_artifacts, name)]
+        )
         for artifact in artifacts:
             dest_artifacts.save(
                 artifact["name"],
@@ -192,17 +226,31 @@ def diff(
         source_items = _fingerprints(source_location, item_type)
         target_items = _fingerprints(target_location, item_type)
         result[item_type] = {
-            "=": sorted(name for name in source_items.keys() & target_items.keys() if source_items[name] == target_items[name]),
+            "=": sorted(
+                name
+                for name in source_items.keys() & target_items.keys()
+                if source_items[name] == target_items[name]
+            ),
             "+": sorted(target_items.keys() - source_items.keys()),
             "-": sorted(source_items.keys() - target_items.keys()),
-            "~": sorted(name for name in source_items.keys() & target_items.keys() if source_items[name] != target_items[name]),
+            "~": sorted(
+                name
+                for name in source_items.keys() & target_items.keys()
+                if source_items[name] != target_items[name]
+            ),
         }
     return _ordered_result(result, types)
 
 
 def _add_shared_storage_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--redis-prefix", default="marionette", help="Redis key prefix for redis:// sources or targets.")
-    parser.add_argument("--workspace-id", default="default", help="Workspace ID for redis:// sources or targets.")
+    parser.add_argument(
+        "--redis-prefix",
+        default="marionette",
+        help="Redis key prefix for redis:// sources or targets.",
+    )
+    parser.add_argument(
+        "--workspace-id", default="default", help="Workspace ID for redis:// sources or targets."
+    )
 
 
 def _open_location(value: str | Path, *, redis_prefix: str, workspace_id: str) -> StoreLocation:
@@ -210,11 +258,17 @@ def _open_location(value: str | Path, *, redis_prefix: str, workspace_id: str) -
     if raw.startswith(("redis://", "rediss://")):
         return StoreLocation(
             raw=raw,
-            storage=RedisStorage(url=raw, prefix=redis_prefix, workspace_id=workspace_id, allow_runtime_deps=True),
+            storage=RedisStorage(
+                url=raw, prefix=redis_prefix, workspace_id=workspace_id, allow_runtime_deps=True
+            ),
             file_root=None,
         )
     root = Path(raw)
-    return StoreLocation(raw=raw, storage=FileStorage(root, allow_runtime_deps=True, layout="flat"), file_root=root.resolve())
+    return StoreLocation(
+        raw=raw,
+        storage=FileStorage(root, allow_runtime_deps=True, layout="flat"),
+        file_root=root.resolve(),
+    )
 
 
 def _clear(location: StoreLocation, types: tuple[str, ...]) -> None:
@@ -245,7 +299,11 @@ def _types(value: str) -> tuple[str, ...]:
 
 
 def _ordered_result(value: dict[str, Any], types: tuple[str, ...]) -> dict[str, Any]:
-    return {item_type: value[item_type] for item_type in ITEM_TYPES if item_type in types and item_type in value}
+    return {
+        item_type: value[item_type]
+        for item_type in ITEM_TYPES
+        if item_type in types and item_type in value
+    }
 
 
 def _copy_tools(source: StoreLocation, dest: StoreLocation, *, only: str | None = None) -> None:
@@ -259,7 +317,10 @@ def _copy_tools(source: StoreLocation, dest: StoreLocation, *, only: str | None 
 def _tool_names(location: StoreLocation) -> list[str]:
     if location.file_root is not None:
         return [item.name for item in supported_tool_definition_paths(location.file_root / "tools")]
-    return sorted(_validate_tool_definition_name(name) for name in map(_text, _redis_client(location).hkeys(_redis_tools_key(location))))
+    return sorted(
+        _validate_tool_definition_name(name)
+        for name in map(_text, _redis_client(location).hkeys(_redis_tools_key(location)))
+    )
 
 
 def _load_tool_content(location: StoreLocation, name: str) -> str:
@@ -318,7 +379,9 @@ def _fingerprints(location: StoreLocation, item_type: str) -> dict[str, str]:
     if item_type == "deps":
         return {dep: _hash_text(dep) for dep in storage.dependency_store().list()}
     if item_type == "tools":
-        return {name: _hash_text(_load_tool_content(location, name)) for name in _tool_names(location)}
+        return {
+            name: _hash_text(_load_tool_content(location, name)) for name in _tool_names(location)
+        }
     raise ValueError(f"unknown item type: {item_type}")
 
 

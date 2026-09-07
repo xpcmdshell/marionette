@@ -7,9 +7,8 @@ import pytest
 from marionette import (
     Executor,
     LocalPython,
-    ModalPython,
     MemoryArtifactStore,
-    Pyodide,
+    ModalPython,
     PythonToolProvider,
     Runtime,
 )
@@ -31,11 +30,7 @@ async def test_stored_workflows_isolate_contextvars_across_concurrent_nested_tas
 
     artifacts = MemoryArtifactStore()
     runtime = Runtime(
-        tools=[
-            PythonToolProvider(
-                namespace="probe", functions={"record_context": record_context}
-            )
-        ],
+        tools=[PythonToolProvider(namespace="probe", functions={"record_context": record_context})],
         artifacts=artifacts,
     )
     source = """
@@ -267,9 +262,7 @@ async def run() -> dict:
         }
         assert recovered.status == "ok"
         assert recovered.value == f"checksum:{expected_checksum}\n".encode()
-        assert (
-            artifacts.load("threaded-output.txt") == f"checksum:{expected_checksum}\n".encode()
-        )
+        assert artifacts.load("threaded-output.txt") == f"checksum:{expected_checksum}\n".encode()
         return
 
     assert result.status == "error"
@@ -306,9 +299,7 @@ async def run() -> dict:
     async with Runtime() as runtime:
         await runtime.workflows.create(name="to_thread_report", source=source)
         async with runtime.session(executor=interpreter_executor) as session:
-            result = await session.run(
-                'await workflows.invoke("to_thread_report")', timeout=15
-            )
+            result = await session.run('await workflows.invoke("to_thread_report")', timeout=15)
             assert result.status == "ok", result.error
             assert result.value == {
                 "off_thread": isinstance(interpreter_executor, (LocalPython, ModalPython)),

@@ -291,6 +291,12 @@ class Session:
                 if not future.done():
                     future.cancel()
             self.runtime._sessions.discard(self)
+        if self._reader is not None and not self._reader.cancelled():
+            # A reader-initiated cleanup failure must remain visible even when a
+            # subsequent connection.close() is idempotent and returns normally.
+            error = self._reader.exception()
+            if error is not None:
+                raise error
 
     async def _execute(
         self, code: str, timeout: float | None, queue: asyncio.Queue[RunEvent | None]
@@ -403,6 +409,10 @@ class Session:
             for future in self._pending.values():
                 if not future.done():
                     future.set_exception(exc)
+            # Decoding can fail after transport framing succeeds, including while
+            # idle. Reclaim the connection here, not through Session.close(), which
+            # joins this reader. Shield cleanup against concurrent owner shutdown.
+            await _finish_cleanup(asyncio.create_task(connection.close()))
 
     def _route_message(self, message: dict[str, Any], connection: WorkerConnection) -> None:
         """Route one record without retaining it in the long-lived reader coroutine."""

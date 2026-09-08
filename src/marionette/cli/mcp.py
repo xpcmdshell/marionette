@@ -18,6 +18,7 @@ from marionette.tools import ToolProvider, load_tool_providers
 
 LOCAL_STARTUP_TIMEOUT = 30.0
 PYODIDE_STARTUP_TIMEOUT = 120.0
+MICROSANDBOX_STARTUP_TIMEOUT = 120.0
 
 # Flags that configure a local workspace/executor and are meaningless when the
 # MCP server fronts a hosted satellite, which configures its own.
@@ -34,6 +35,10 @@ REMOTE_INAPPLICABLE_FLAGS = (
     ("--dangerously-allow-runtime-deps", "dangerously_allow_runtime_deps"),
     ("--deno-executable", "deno_executable"),
     ("--deno-dir", "deno_dir"),
+    ("--microsandbox-image", "microsandbox_image"),
+    ("--microsandbox-cpus", "microsandbox_cpus"),
+    ("--microsandbox-memory-mb", "microsandbox_memory_mb"),
+    ("--microsandbox-network", "microsandbox_network"),
 )
 
 
@@ -73,8 +78,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--executor",
-        choices=("local", "pyodide"),
-        help="Executor for local code runs: 'local' (native Python) or 'pyodide' (Deno sandbox). Required unless --remote-url.",
+        choices=("local", "pyodide", "microsandbox"),
+        help="Executor for local code runs: native Python, Deno/Pyodide, or a local Microsandbox microVM. Required unless --remote-url.",
     )
     parser.add_argument(
         "--remote-url", help="Hosted SatelliteServer URL; uses RuntimeClient for all operations."
@@ -94,7 +99,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--startup-timeout",
         type=float,
-        help=f"Executor startup deadline in seconds; defaults to {LOCAL_STARTUP_TIMEOUT:g} (local) or {PYODIDE_STARTUP_TIMEOUT:g} (pyodide).",
+        help=f"Executor startup deadline in seconds; defaults to {LOCAL_STARTUP_TIMEOUT:g} (local) or {PYODIDE_STARTUP_TIMEOUT:g} (pyodide and microsandbox).",
     )
     parser.add_argument(
         "--execution-timeout",
@@ -107,6 +112,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--deno-dir", type=Path, help="Deno cache directory for the Pyodide executor."
+    )
+    parser.add_argument(
+        "--microsandbox-image",
+        help="Microsandbox guest image; defaults to 'python:3.13-slim'.",
+    )
+    parser.add_argument(
+        "--microsandbox-cpus",
+        type=int,
+        help="Positive virtual CPU count for the Microsandbox guest; defaults to 1.",
+    )
+    parser.add_argument(
+        "--microsandbox-memory-mb",
+        type=int,
+        help="Positive guest memory allocation in MiB for Microsandbox; defaults to 1024.",
+    )
+    parser.add_argument(
+        "--microsandbox-network",
+        choices=("public", "none"),
+        help="Microsandbox guest network policy; defaults to 'public'.",
     )
     parser.add_argument(
         "--dangerously-allow-runtime-deps",
@@ -182,18 +206,39 @@ def validate_args(args: argparse.Namespace) -> None:
         )
     if args.executor is None:
         raise ConfigError(
-            "an explicit executor is required: pass --executor local (native Python) or "
-            "--executor pyodide (Deno/Pyodide sandbox), or connect to a hosted satellite with --remote-url URL"
+            "an explicit executor is required: pass --executor local, pyodide, or microsandbox, "
+            "or connect to a hosted satellite with --remote-url URL"
         )
-    if args.executor == "pyodide":
-        if args.venv_path is not None or args.python is not None:
-            raise ConfigError(
-                "--venv-path and --python configure the local Python executor and cannot be combined with --executor pyodide"
-            )
-    elif args.deno_executable is not None or args.deno_dir is not None:
+    local_python_flags = args.venv_path is not None or args.python is not None
+    deno_flags = args.deno_executable is not None or args.deno_dir is not None
+    microsandbox_flags = (
+        args.microsandbox_image is not None
+        or args.microsandbox_cpus is not None
+        or args.microsandbox_memory_mb is not None
+        or args.microsandbox_network is not None
+    )
+    if args.executor == "pyodide" and local_python_flags:
         raise ConfigError(
-            "--deno-executable and --deno-dir configure the Pyodide executor and cannot be combined with --executor local"
+            "--venv-path and --python configure the local Python executor and cannot be combined with --executor pyodide"
         )
+    if args.executor != "pyodide" and deno_flags:
+        raise ConfigError(
+            "--deno-executable and --deno-dir configure the Pyodide executor and cannot be combined with this executor"
+        )
+    if args.executor != "microsandbox" and microsandbox_flags:
+        raise ConfigError(
+            "--microsandbox-image, --microsandbox-cpus, --microsandbox-memory-mb, and "
+            "--microsandbox-network require --executor microsandbox"
+        )
+    if args.executor == "microsandbox":
+        if local_python_flags:
+            raise ConfigError(
+                "--venv-path and --python configure the local Python executor and cannot be combined with --executor microsandbox"
+            )
+        if args.microsandbox_cpus is not None and args.microsandbox_cpus <= 0:
+            raise ConfigError("--microsandbox-cpus must be a positive integer")
+        if args.microsandbox_memory_mb is not None and args.microsandbox_memory_mb <= 0:
+            raise ConfigError("--microsandbox-memory-mb must be a positive integer")
 
 
 def runtime_from_args(args: argparse.Namespace) -> Runtime | RuntimeClient:
@@ -242,9 +287,23 @@ def executor_from_args(args: argparse.Namespace) -> Any:
             if args.startup_timeout is None
             else args.startup_timeout,
         )
+    if args.executor == "microsandbox":
+        from marionette.executors.microsandbox import MicrosandboxPython
+
+        return MicrosandboxPython(
+            image=args.microsandbox_image or "python:3.13-slim",
+            cpus=1 if args.microsandbox_cpus is None else args.microsandbox_cpus,
+            memory_mb=(
+                1024 if args.microsandbox_memory_mb is None else args.microsandbox_memory_mb
+            ),
+            network=args.microsandbox_network or "public",
+            startup_timeout=MICROSANDBOX_STARTUP_TIMEOUT
+            if args.startup_timeout is None
+            else args.startup_timeout,
+        )
     raise ConfigError(
-        "an explicit executor is required: pass --executor local (native Python) or "
-        "--executor pyodide (Deno/Pyodide sandbox), or connect to a hosted satellite with --remote-url URL"
+        "an explicit executor is required: pass --executor local, pyodide, or microsandbox, "
+        "or connect to a hosted satellite with --remote-url URL"
     )
 
 

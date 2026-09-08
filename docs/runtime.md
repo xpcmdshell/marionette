@@ -71,7 +71,7 @@ By contrast, `session.cancel()` and host-enforced execution deadlines terminate 
 
 ## Thread behavior by executor
 
-- **LocalPython, ModalPython, and SpritePython:** `asyncio.to_thread` and `ThreadPoolExecutor` use real threads. A thread can call back into the interpreter's loop with `asyncio.run_coroutine_threadsafe`. Await or join thread work before returning; cancelling its asyncio awaiter does not stop a running thread.
+- **LocalPython, MicrosandboxPython, ModalPython, and SpritePython:** `asyncio.to_thread` and `ThreadPoolExecutor` use real threads. A thread can call back into the interpreter's loop with `asyncio.run_coroutine_threadsafe`. Await or join thread work before returning; cancelling its asyncio awaiter does not stop a running thread.
 - **Pyodide 0.29.3:** OS threads are unavailable. Submitting work directly to a `ThreadPoolExecutor` raises `RuntimeError`. Pyodide's `run_in_executor` runs the function inline, so `asyncio.to_thread` can complete synchronous work but does not offload it or keep the event loop responsive. Blocking on a callback to that same loop can deadlock.
 
 Choose native Python, locally or in a remote native worker, for workflows or libraries that require real threading. Marionette does not emulate threads in Pyodide. See [Pyodide's platform limitations](https://pyodide.org/en/0.29.3/usage/wasm-constraints.html).

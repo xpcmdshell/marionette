@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import socket
@@ -15,6 +16,11 @@ import fakeredis
 import pytest
 
 from marionette import RedisStorage, RuntimeClient
+from marionette.cli.satellite import (
+    ConfigError,
+    build_parser,
+    validate_serve_args,
+)
 
 
 def free_port() -> int:
@@ -529,47 +535,63 @@ await workflows.redis_digest(prefix="container")
                 process.wait(timeout=5)
 
 
-def test_satellite_cli_requires_explicit_executor(tmp_path: Path) -> None:
-    completed = subprocess.run(
+def _serve_args(tmp_path: Path, *argv: str) -> argparse.Namespace:
+    return build_parser().parse_args(
         [
-            sys.executable,
-            "-m",
-            "marionette.cli.satellite",
             "serve",
             "--storage-root",
             str(tmp_path / "storage"),
             "--insecure-local-dev",
-        ],
-        check=False,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+            *argv,
+        ]
     )
 
-    assert completed.returncode != 0
-    assert "an explicit executor is required" in completed.stderr
+
+def test_satellite_cli_requires_explicit_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MARIONETTE_AUTH_TOKEN", raising=False)
+    with pytest.raises(ConfigError):
+        validate_serve_args(_serve_args(tmp_path))
 
 
-def test_satellite_cli_rejects_flags_from_the_other_executor(tmp_path: Path) -> None:
-    completed = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "marionette.cli.satellite",
-            "serve",
-            "--storage-root",
-            str(tmp_path / "storage"),
-            "--insecure-local-dev",
-            "--executor",
-            "pyodide",
-            "--python",
-            sys.executable,
-        ],
-        check=False,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("--executor", "pyodide", "--python", sys.executable),
+        ("--executor", "local", "--deno-dir", "deno-cache"),
+        ("--executor", "local", "--microsandbox-image", "python:3.13"),
+        ("--executor", "pyodide", "--microsandbox-network", "none"),
+        ("--executor", "microsandbox", "--python", sys.executable),
+        ("--executor", "microsandbox", "--work-root", "workers"),
+        ("--executor", "microsandbox", "--deno-executable", "deno"),
+    ],
+)
+def test_satellite_cli_rejects_flags_from_the_other_executor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    argv: tuple[str, ...],
+) -> None:
+    monkeypatch.delenv("MARIONETTE_AUTH_TOKEN", raising=False)
+    with pytest.raises(ConfigError):
+        validate_serve_args(_serve_args(tmp_path, *argv))
 
-    assert completed.returncode != 0
-    assert "--python configures the local Python executor" in completed.stderr
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--microsandbox-cpus", "0"),
+        ("--microsandbox-cpus", "-1"),
+        ("--microsandbox-memory-mb", "0"),
+        ("--microsandbox-memory-mb", "-1"),
+    ],
+)
+def test_satellite_cli_rejects_non_positive_microsandbox_resources(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flag: str,
+    value: str,
+) -> None:
+    monkeypatch.delenv("MARIONETTE_AUTH_TOKEN", raising=False)
+    with pytest.raises(ConfigError):
+        validate_serve_args(_serve_args(tmp_path, "--executor", "microsandbox", flag, value))

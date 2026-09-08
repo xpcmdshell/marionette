@@ -47,7 +47,32 @@ MARIONETTE_AUTH_TOKEN=change-me \
   --workspace-id hosted-demo
 ```
 
-`--executor local` (or `--executor pyodide`) is required, with the same flag-compatibility rules as `marionette-mcp`; `/health` reports the selected executor.
+`--executor local`, `--executor pyodide`, or `--executor microsandbox` is required, with the same
+flag-compatibility rules as `marionette-mcp`; `/health` reports the selected executor.
+
+To isolate satellite sessions in local microVMs, install the optional extra on the satellite host
+and select Microsandbox:
+
+```bash
+pip install 'marionette[microsandbox]'
+MARIONETTE_AUTH_TOKEN=change-me \
+  marionette-satellite serve \
+  --host 0.0.0.0 \
+  --port 8080 \
+  --executor microsandbox \
+  --microsandbox-image python:3.13-slim \
+  --microsandbox-cpus 2 \
+  --microsandbox-memory-mb 2048 \
+  --microsandbox-network none \
+  --storage-root /var/lib/marionette
+```
+
+The executor factory equivalent is
+`lambda: MicrosandboxPython(image="python:3.13-slim", cpus=2, memory_mb=2048, network="none")`.
+Each client session gets an ephemeral local VM and disk, while artifacts and workflows persist in
+the satellite's configured host storage. The SDK backend must resolve to local; cloud selection is
+rejected before provisioning. See [Execution environments](execution.md) for host prerequisites,
+offline bootstrap behavior, and dependency-network behavior.
 
 ## Generate a container invocation plan
 

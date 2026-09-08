@@ -8,6 +8,7 @@ Marionette deliberately does not claim that every execution mode provides the sa
 | --- | --- |
 | `LocalPython` | Native Python subprocess for trusted automation and development. Process isolation is not an adversarial sandbox. |
 | `Pyodide` | Deno-hosted Python with the configured Deno file, network, and command restrictions. Use it when a local restricted environment is appropriate. |
+| `MicrosandboxPython` | Native Python in a local, session-owned microVM, with optional guest networking. Use it for hardware-backed local isolation. |
 | `RemotePython` | An executor that opens an authenticated worker channel to `SatelliteServer`; the initiating Runtime still owns tools, state, and policy. |
 | `ModalPython` | Native Python in an owned, disposable Modal CPU container. Guest networking is allowed; tools, state, and policy stay in the initiating Runtime. |
 | `SpritePython` | Native Python in an owned Sprite VM. Guest networking is allowed; tools, state, and policy stay in the initiating Runtime. |
@@ -59,6 +60,70 @@ Marionette installs worker dependencies automatically, using its bundled uv for 
 A supplied venv does not need pip installed. A supplied non-venv interpreter must already contain
 the required MessagePack version: Marionette never installs into system Python. Guest-requested
 package installation also requires a venv.
+
+## Run Python in a local Microsandbox microVM
+
+Install the optional SDK integration:
+
+```bash
+pip install 'marionette[microsandbox]'
+```
+
+Microsandbox must be able to start local microVMs. macOS requires Apple Silicon, and Linux requires
+KVM access. Microsandbox's Windows support is a preview and this integration has not been tested on
+Windows. Marionette uses the local backend only: if the process-wide Microsandbox SDK configuration
+resolves to a cloud backend, opening a session fails before provisioning. No cloud account, cloud
+runtime installation, or host filesystem mount is required.
+
+```python
+import asyncio
+
+from marionette import MicrosandboxPython, Runtime
+
+
+async def main() -> None:
+    executor = MicrosandboxPython(
+        image="python:3.13-slim",
+        cpus=2,
+        memory_mb=2048,
+        network="none",
+        startup_timeout=120,
+    )
+    async with Runtime() as runtime:
+        async with runtime.session(executor=executor) as session:
+            result = await session.run("6 * 7")
+            result.raise_for_status()
+            print(result.value)
+
+
+asyncio.run(main())
+```
+The default image supplies CPython 3.13. Custom images must provide a compatible CPython 3.13+
+interpreter on `PATH` and a glibc-based Linux userspace for the host's native VM architecture.
+
+
+`cpus` is a positive virtual CPU count, `memory_mb` is a positive guest allocation in MiB, and
+`network` is either `"public"` or `"none"`. These limits describe the guest. They do not bound host
+memory: unread SDK output events are queued and can continue to consume host memory.
+`"public"` permits public-internet egress rather than unrestricted access to the host or private
+networks. With `"none"`, guest external networking is disabled, but host tool calls remain available.
+
+Each session owns a new ephemeral microVM and guest disk. Closing the session or its Runtime destroys
+both, so guest files and interpreter state do not persist across sessions. Artifacts, workflows, and
+other state saved through the host Runtime use its configured storage and persist independently.
+There are no host mounts into the guest.
+
+Marionette stages its worker into the guest's private environment from architecture- and
+Python-matched wheels on the host. This bootstrap does not depend on guest networking, including
+with `network="none"`. The host must have the OCI image and worker packages cached or be able to
+download them. Worker packages use uv's cache; Marionette does not maintain another persistent cache.
+
+Normal dependency installation still downloads packages inside a public-network guest. With
+`network="none"`, packages must already be available. Packages inherited from the image are importable,
+but uv does not count them as installed in the private virtual environment when synchronizing
+dependencies. For image-managed dependencies, open the session with `sync_deps=False`, for example
+`runtime.session(executor=MicrosandboxPython(network="none"), sync_deps=False)`.
+Packages already installed in the private environment can be synchronized offline normally.
 
 ## Run Python in an owned Sprite
 

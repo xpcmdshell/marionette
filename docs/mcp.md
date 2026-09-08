@@ -20,6 +20,25 @@ Choose the executor explicitly:
 |---|---|---|
 | `--executor local` | Native Python; not a sandbox | `--venv-path` (stdio only), `--python` |
 | `--executor pyodide` | Deno-hosted Pyodide sandbox | `--deno-executable`, `--deno-dir` |
+| `--executor microsandbox` | Local session-owned native Python microVM | `--microsandbox-image`, `--microsandbox-cpus`, `--microsandbox-memory-mb`, `--microsandbox-network` |
+
+Install `marionette[microsandbox]` before selecting Microsandbox:
+
+```bash
+pip install 'marionette[microsandbox]'
+marionette-mcp \
+  --executor microsandbox \
+  --base /absolute/path/to/workspace \
+  --microsandbox-image python:3.13-slim \
+  --microsandbox-cpus 2 \
+  --microsandbox-memory-mb 2048 \
+  --microsandbox-network none
+```
+
+CPU and memory values must be positive; memory is measured in MiB. Network is `public` or `none`.
+Microsandbox runs on the local backend only. A cloud-selected SDK backend is rejected before a VM
+is provisioned, and no cloud account is needed. Executor-specific options are rejected with another
+executor, and all local executor options are rejected when `--remote-url` selects a hosted Runtime.
 
 ## Connect over HTTP
 
@@ -57,7 +76,7 @@ The hosted runtime owns the workspace, executor, and dependency permissions. Con
 
 Use `--execution-timeout SECONDS` to set the deadline for each `run_code` call. The default is 60 seconds, in both local and remote modes. Agents cannot extend it through their tool arguments.
 
-`--startup-timeout SECONDS` separately controls local executor startup. It defaults to 30 seconds for native Python and 120 seconds for Pyodide. Both timeout options require finite, positive values.
+`--startup-timeout SECONDS` separately controls local executor startup. It defaults to 30 seconds for native Python and 120 seconds for Pyodide and Microsandbox. Both timeout options require finite, positive values.
 
 ## Allow agents to install packages
 

@@ -168,7 +168,8 @@ class Runtime:
 
         if executor is None:
             raise TypeError(
-                "Choose an executor explicitly: LocalPython, Pyodide, ModalPython, SpritePython, or RemotePython"
+                "Choose an executor explicitly: LocalPython, Pyodide, MicrosandboxPython, "
+                "ModalPython, SpritePython, or RemotePython"
             )
         return Session(self, executor=executor, timeout=timeout, sync_deps=sync_deps)
 

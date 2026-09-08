@@ -150,8 +150,8 @@ asyncio.run(main())
 ## Choose where code runs
 
 Choose the backend that fits your setup: an unsandboxed Python subprocess,
-Deno/Pyodide for restricted local execution, Modal or Sprites for managed cloud sandboxes,
-or a satellite deployed in a remote container.
+Deno/Pyodide for restricted local execution, Microsandbox for local microVMs,
+Modal or Sprites for managed cloud sandboxes, or a satellite deployed in a remote container.
 
 Tool composition, artifacts, and workflows use the same APIs across backends.
 The execution guides cover each backend's package support and isolation model.

@@ -6,14 +6,14 @@ Marionette is a portable code-mode runtime for agents. An agent writes ordinary 
 
 The main boundaries are:
 
-- **Runtime** owns configured tools, artifacts, workflows, dependencies, middleware, and provider lifetimes.
-- **Session** owns one interpreter and one active execution at a time.
-- **Executor** decides where that interpreter runs: `LocalPython`, `Pyodide`, `ModalPython`, `SpritePython`, or a remote worker through `RemotePython`.
+- **Runtime** owns durable state, dependency configuration, and application-host capabilities.
+- **Session** owns one interpreter and one active execution at a time. Microsandbox sessions also own their microVM and native tools.
+- **Executor** decides where that interpreter runs: `LocalPython`, `Pyodide`, `MicrosandboxPython`, `ModalPython`, `SpritePython`, or a remote worker through `RemotePython`.
 - **RuntimeClient** connects to an already hosted Runtime. It is different from a remote worker transport.
 
 Inside a session, agent code can call configured CLI, HTTP, MCP, or Python tools through generated `tools.*` bindings; save and load durable state through `artifacts.*`; create, search, and invoke reusable `workflows.*`; inspect or request dependency changes through `deps.*`; and use normal Python control flow, async I/O, and approved packages.
 
-The host mediates every capability. Applications can add boundary middleware for policy, approvals, auditing, redaction, request rewriting, and observability before an operation reaches a provider or store.
+Each execution host mediates its capabilities. Applications can add Runtime middleware for code and storage operations. Tool middleware belongs to the registry where tools run: the application Runtime for local tools, or the microVM's registry for Microsandbox. See [execution environments](execution.md) before choosing a boundary.
 
 ## Run the quickstart
 

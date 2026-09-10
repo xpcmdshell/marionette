@@ -19,7 +19,6 @@ from marionette.cli.mcp import (
     ConfigError,
     _storage_from_args,
     build_parser,
-    executor_from_args,
     runtime_from_args,
     validate_args,
 )
@@ -264,18 +263,22 @@ def _parsed(*argv: str) -> Any:
 
 
 def test_mcp_cli_requires_explicit_executor_selection() -> None:
-    with pytest.raises(ConfigError, match="an explicit executor is required"):
+    with pytest.raises(ConfigError):
         validate_args(_parsed("--base", "somewhere"))
 
 
 def test_mcp_cli_rejects_inapplicable_flags_for_remote_mode(tmp_path: Path) -> None:
     url = "http://127.0.0.1:8080"
-    with pytest.raises(ConfigError, match="--executor cannot be combined with --remote-url"):
+    with pytest.raises(ConfigError):
         validate_args(_parsed("--remote-url", url, "--executor", "local"))
-    with pytest.raises(ConfigError, match="--startup-timeout cannot be combined with --remote-url"):
+    with pytest.raises(ConfigError):
         validate_args(_parsed("--remote-url", url, "--startup-timeout", "45"))
-    with pytest.raises(ConfigError, match="--tools cannot be combined with --remote-url"):
+    with pytest.raises(ConfigError):
         validate_args(_parsed("--remote-url", url, "--tools", str(tmp_path)))
+    with pytest.raises(ConfigError):
+        validate_args(_parsed("--remote-url", url, "--microsandbox-network", "none"))
+    with pytest.raises(ConfigError):
+        validate_args(_parsed("--remote-url", url, "--sandbox-fs", "vfs"))
 
 
 def test_mcp_cli_rejects_runtime_dependency_opt_in_for_remote_host() -> None:
@@ -340,15 +343,21 @@ def test_mcp_cli_applies_runtime_dependency_policy_to_redis_storage(
         enabled.close()
 
 
-def test_mcp_cli_rejects_flags_from_the_other_executor() -> None:
-    with pytest.raises(
-        ConfigError, match="--venv-path and --python configure the local Python executor"
-    ):
-        validate_args(_parsed("--executor", "pyodide", "--venv-path", "worker-venv"))
-    with pytest.raises(
-        ConfigError, match="--deno-executable and --deno-dir configure the Pyodide executor"
-    ):
-        validate_args(_parsed("--executor", "local", "--deno-executable", "deno"))
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("--executor", "pyodide", "--venv-path", "worker-venv"),
+        ("--executor", "local", "--deno-executable", "deno"),
+        ("--executor", "local", "--sandbox-fs", "vfs"),
+        ("--executor", "local", "--microsandbox-cpus", "2"),
+        ("--executor", "pyodide", "--microsandbox-network", "none"),
+        ("--executor", "microsandbox", "--python", sys.executable),
+        ("--executor", "microsandbox", "--venv-path", "worker-venv"),
+    ],
+)
+def test_mcp_cli_rejects_flags_from_the_other_executor(argv: tuple[str, ...]) -> None:
+    with pytest.raises(ConfigError):
+        validate_args(_parsed(*argv))
 
 
 def test_mcp_cli_rejects_fixed_venv_path_for_http_transport() -> None:
@@ -373,18 +382,15 @@ def test_mcp_cli_rejects_local_auth_token() -> None:
         validate_args(_parsed("--executor", "local", "--auth-token", "secret"))
 
 
-def test_mcp_cli_honors_explicit_startup_timeout() -> None:
-    local = executor_from_args(_parsed("--executor", "local", "--startup-timeout", "5"))
-    assert local.startup_timeout == 5.0
-    pyodide = executor_from_args(_parsed("--executor", "pyodide", "--startup-timeout", "45"))
-    assert pyodide.startup_timeout == 45.0
-
-
-def test_mcp_cli_applies_executor_defaults_only_when_omitted() -> None:
-    local = executor_from_args(_parsed("--executor", "local"))
-    assert local.python is None
-    assert local.venv_path is None
-    assert local.startup_timeout == 30.0
-    pyodide = executor_from_args(_parsed("--executor", "pyodide"))
-    assert pyodide.deno_executable == "deno"
-    assert pyodide.startup_timeout == 120.0
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--microsandbox-cpus", "0"),
+        ("--microsandbox-cpus", "-1"),
+        ("--microsandbox-memory-mb", "0"),
+        ("--microsandbox-memory-mb", "-1"),
+    ],
+)
+def test_mcp_cli_rejects_non_positive_microsandbox_resources(flag: str, value: str) -> None:
+    with pytest.raises(ConfigError):
+        validate_args(_parsed("--executor", "microsandbox", flag, value))

@@ -27,6 +27,12 @@ async def stream_once(runtime: Runtime) -> str:
 
 A timeout retires the session and its worker. Create a new session rather than assuming the interpreter was reset. Closing a `SpritePython` session also destroys its owned Sprite and guest filesystem, so neither Python state nor guest-local files survive that session. Host artifacts and workflows remain separate and follow the Runtime's storage lifetime. An injected Sprite SDK client is borrowed and remains the caller's responsibility; Marionette closes only clients it creates.
 
+Use `session.tools` to discover or call tools belonging to an open session without executing a
+Python script. The same facade is available on `RemoteSession`. For local executors it delegates
+to Runtime tools; for Microsandbox it addresses that job's native tools inside its VM.
+Cancelling an in-flight backend SDK tool call retires its session because the tool may still be
+performing side effects. Completed tool calls are not rolled back.
+
 ## Handle results and failures
 
 `result.raise_for_status()` is the concise success gate. It returns `None` when `status == "ok"` and raises `marionette.RunError` otherwise. The exception retains the entire outcome, including `exc.result.value`, `exc.result.stdout`, and `exc.result.events`, as well as `exc.kind`, `exc.message`, and `exc.traceback`. Failure handling therefore does not need to rerun code to recover diagnostics.
@@ -72,7 +78,7 @@ By contrast, `session.cancel()` and host-enforced execution deadlines terminate 
 ## Thread behavior by executor
 
 - **LocalPython, ModalPython, and SpritePython:** `asyncio.to_thread` and `ThreadPoolExecutor` use real threads. A thread can call back into the interpreter's loop with `asyncio.run_coroutine_threadsafe`. Await or join thread work before returning; cancelling its asyncio awaiter does not stop a running thread.
-- **Pyodide 0.29.3:** OS threads are unavailable. Submitting work directly to a `ThreadPoolExecutor` raises `RuntimeError`. Pyodide's `run_in_executor` runs the function inline, so `asyncio.to_thread` can complete synchronous work but does not offload it or keep the event loop responsive. Blocking on a callback to that same loop can deadlock.
+- **Pyodide 0.29.3, including Microsandbox scripts:** OS threads are unavailable. Submitting work directly to a `ThreadPoolExecutor` raises `RuntimeError`. Pyodide's `run_in_executor` runs the function inline, so `asyncio.to_thread` can complete synchronous work but does not offload it or keep the event loop responsive. Blocking on a callback to that same loop can deadlock. Microsandbox's native Python tools can use real threads independently of the script interpreter.
 
 Choose native Python, locally or in a remote native worker, for workflows or libraries that require real threading. Marionette does not emulate threads in Pyodide. See [Pyodide's platform limitations](https://pyodide.org/en/0.29.3/usage/wasm-constraints.html).
 

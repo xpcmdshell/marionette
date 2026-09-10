@@ -41,6 +41,9 @@ modal = [
 sprites = [
     "sprites-py>=0.6.0,<0.7",
 ]
+microsandbox = [
+    "microsandbox==0.6.17",
+]
 
 [dependency-groups]
 dev = [

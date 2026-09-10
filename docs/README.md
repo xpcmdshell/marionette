@@ -26,8 +26,8 @@ configuration behind the examples on the project landing page.
 
 ## Choose an execution environment
 
-- [Execution environments](execution.md): local Python, Pyodide, Sprite setup, remote workers,
-  and their capability boundaries.
+- [Execution environments](execution.md): local Python, Pyodide, Microsandbox, Sprite setup,
+  remote workers, and their capability boundaries.
 - [Modal sandboxes](modal.md): setup, authentication, package provisioning, and
   lifecycle controls for managed cloud execution.
 - [Hosted runtimes](deployment.md): remote workers versus hosted runtime clients,

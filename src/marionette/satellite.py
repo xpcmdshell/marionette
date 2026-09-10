@@ -107,16 +107,12 @@ class SatelliteServer:
     async def close(self) -> None:
         sessions = list(self._sessions.values())
         self._sessions.clear()
-        if sessions:
-            await asyncio.gather(
-                *(self._close_session_object(session) for session in sessions),
-                return_exceptions=True,
-            )
         workers = tuple(self._workers)
-        if workers:
-            await asyncio.gather(
-                *(self._close_worker(worker) for worker in workers), return_exceptions=True
-            )
+        results = await asyncio.gather(
+            *(session.close() for session in sessions),
+            *(worker.close() for worker in workers),
+            return_exceptions=True,
+        )
         server = self._uvicorn
         task = self._serve_task
         if server is not None:
@@ -126,6 +122,9 @@ class SatelliteServer:
                 await task
         self._serve_task = None
         self._uvicorn = None
+        errors = [result for result in results if isinstance(result, BaseException)]
+        if errors:
+            raise BaseExceptionGroup("Failed to close satellite resources", errors)
 
     def _routes(self) -> list[Any]:
         return [
@@ -170,15 +169,23 @@ class SatelliteServer:
             return denied
         try:
             payload = await self._json_body(request)
-            value = await self.runtime.call(
-                str(payload["target"]),
-                str(payload["method"]),
-                dict(payload.get("arguments") or {}),
-                session_id=str(payload["session_id"])
-                if payload.get("session_id") is not None
-                else None,
-                caller=str(payload.get("caller") or "sdk"),
-            )
+            target = str(payload["target"])
+            method = str(payload["method"])
+            arguments = dict(payload.get("arguments") or {})
+            session_id = payload.get("session_id")
+            if target == "tools" and session_id is not None:
+                session = self._sessions.get(str(session_id))
+                if session is None:
+                    raise LookupError("Session not found")
+                value = await session._call_tools(target, method, arguments)
+            else:
+                value = await self.runtime.call(
+                    target,
+                    method,
+                    arguments,
+                    session_id=str(session_id) if session_id is not None else None,
+                    caller=str(payload.get("caller") or "sdk"),
+                )
             return JSONResponse(encode_wire({"ok": True, "value": value}))
         except Exception as exc:
             return self._error_response(exc)
@@ -206,12 +213,17 @@ class SatelliteServer:
         denied = self._authorize_http(request)
         if denied is not None:
             return denied
-        session = await self._pop_session(request.path_params["session_id"])
+        session_id = request.path_params["session_id"]
+        session = self._sessions.get(session_id)
         if session is None:
             return JSONResponse(
                 {"error": _error_info("not_found", "Session not found")}, status_code=404
             )
-        await self._close_session_object(session)
+        try:
+            await session.close()
+        except Exception as exc:
+            return self._error_response(exc)
+        await self._pop_session(session_id)
         return JSONResponse({"closed": True})
 
     async def _cancel_endpoint(self, request: Request) -> JSONResponse:
@@ -249,8 +261,10 @@ class SatelliteServer:
                 await websocket.close(code=1011)
         finally:
             if connection is not None:
-                self._workers.discard(connection)
-                await self._close_worker(connection)
+                try:
+                    await connection.close()
+                finally:
+                    self._workers.discard(connection)
 
     async def _relay_worker(self, websocket: WebSocket, connection: Any) -> None:
         async def to_worker() -> None:
@@ -396,16 +410,6 @@ class SatelliteServer:
         async with self._session_lock:
             return self._sessions.pop(session_id, None)
 
-    @staticmethod
-    async def _close_session_object(session: Any) -> None:
-        with contextlib.suppress(Exception):
-            await session.close()
-
-    @staticmethod
-    async def _close_worker(worker: Any) -> None:
-        with contextlib.suppress(Exception):
-            await worker.close()
-
     def _authorize_http(self, request: Request) -> JSONResponse | None:
         if self._authorize_headers(request.headers):
             return None
@@ -422,7 +426,11 @@ class SatelliteServer:
 
     @staticmethod
     def _error_response(exc: Exception) -> JSONResponse:
-        kind = "resource_limit" if isinstance(exc, TimeoutError) else type(exc).__name__
+        kind = (
+            "resource_limit"
+            if isinstance(exc, TimeoutError)
+            else str(getattr(exc, "kind", type(exc).__name__))
+        )
         return JSONResponse({"error": _error_info(kind, str(exc))}, status_code=400)
 
 

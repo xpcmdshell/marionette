@@ -8,12 +8,13 @@ from marionette import FileArtifactStore, Pyodide, Runtime
 
 
 @pytest.mark.asyncio
-async def test_sandboxed_python_uses_artifacts_as_filesystem_path(tmp_path: Path) -> None:
+async def test_virtual_artifact_working_files_require_explicit_persistence(tmp_path: Path) -> None:
     artifact_store = FileArtifactStore(tmp_path / "artifacts")
     runtime = Runtime(artifacts=artifact_store)
+    executor = Pyodide(deno_dir=tmp_path / "deno-cache")
 
     async with runtime:
-        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
+        async with runtime.session(executor=executor) as session:
             result = await session.run(
                 """
 from pathlib import Path
@@ -22,18 +23,33 @@ report = Path(artifacts.path, "reports", "summary.txt")
 report.parent.mkdir(parents=True, exist_ok=True)
 report.write_text("artifact hello")
 
-metadata = await artifacts.save_file(report, name="reports/summary.txt", description="Summary report")
-loaded = (await artifacts.load("reports/summary.txt")).decode()
-
-{"loaded": loaded, "path": metadata["path"], "name": metadata["name"]}
+await artifacts.save_file(report, name="reports/summary.txt", description="Summary report")
+report.write_text("unsaved working-copy edit")
+await artifacts.save("reports/from-save.txt", b"saved directly")
+Path(artifacts.path, "reports", "from-save.txt").read_bytes()
 """,
                 timeout=120.0,
             )
+            result.raise_for_status()
+            assert result.value == b"saved directly"
 
-    assert result.status == "ok"
-    assert result.value == {
-        "loaded": "artifact hello",
-        "path": "reports/summary.txt",
-        "name": "reports/summary.txt",
-    }
+        async with runtime.session(executor=executor) as replacement:
+            restored = await replacement.run(
+                """
+from pathlib import Path
+
+loaded = await artifacts.load("reports/summary.txt")
+{
+    "loaded": loaded,
+    "staged": Path(artifacts.path, "reports", "summary.txt").read_bytes(),
+}
+""",
+                timeout=120.0,
+            )
+            restored.raise_for_status()
+            assert restored.value == {
+                "loaded": b"artifact hello",
+                "staged": b"artifact hello",
+            }
+
     assert artifact_store.load("reports/summary.txt") == b"artifact hello"

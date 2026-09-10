@@ -17,7 +17,8 @@ from marionette import (
     SessionBusyError,
     SessionClosedError,
 )
-from marionette.executors.base import WorkerConnection
+from marionette.executors.base import SubprocessWorkerConnection, WorkerConnection
+from marionette.wire import encode_message
 
 
 def test_session_requires_explicit_execution_boundary() -> None:
@@ -327,3 +328,89 @@ async def test_repeated_runtime_close_cancellation_finishes_host_and_provider_cl
             assert not session.is_running
             assert not runtime.is_running
             await runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("active", "cleanup_failure"), [(False, False), (True, False), (False, True)]
+)
+async def test_decode_failure_reclaims_worker_without_waiting_for_owner_close(
+    active: bool, cleanup_failure: bool
+) -> None:
+    # A real pipe peer sends valid framing with an invalid payload. The transport
+    # cannot detect this fault because only Session interprets MessagePack.
+    peer = r"""
+import struct
+import sys
+import time
+from marionette.wire import decode_message, encode_message, frame_header
+
+def receive():
+    magic, size = struct.unpack(">4sQ", sys.stdin.buffer.read(12))
+    assert magic == b"MRN\x01"
+    return decode_message(sys.stdin.buffer.read(size))
+
+init = receive()
+ready = encode_message({"type": "ready", "id": init["id"]})
+sys.stdout.buffer.write(frame_header(len(ready)) + ready)
+sys.stdout.buffer.flush()
+receive()
+sys.stdout.buffer.write(frame_header(1) + b"\xc1")
+sys.stdout.buffer.flush()
+time.sleep(30)
+"""
+
+    class Connection(SubprocessWorkerConnection):
+        reported_cleanup_failure = False
+
+        async def close(self) -> None:
+            await super().close()
+            if cleanup_failure and not self.reported_cleanup_failure:
+                self.reported_cleanup_failure = True
+                raise RuntimeError("simulated cleanup failure")
+
+    class Executor:
+        startup_timeout = 10.0
+
+        async def open(self) -> WorkerConnection:
+            self.process = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-u",
+                "-c",
+                peer,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=os.name != "nt",
+            )
+            self.connection = Connection(self.process)
+            return self.connection
+
+        def capabilities(self) -> dict[str, str]:
+            return {"executor": "corrupt-pipe-peer"}
+
+    executor = Executor()
+    async with Runtime() as runtime:
+        session = runtime.session(executor=executor)
+        try:
+            await session.start()
+            if active:
+                result = await session.run("42", timeout=10)
+                assert result.status == "error"
+                assert result.error is not None
+                assert result.error.kind == "DecodeError"
+            else:
+                await executor.connection.send(encode_message({"type": "trigger", "id": "fault"}))
+            # The peer otherwise sleeps for 30 seconds. Automatic reclamation,
+            # not the finally block below, must stop it.
+            await asyncio.wait_for(executor.process.wait(), timeout=5)
+            assert not session.is_running
+            if cleanup_failure:
+                with pytest.raises(RuntimeError, match="simulated cleanup failure"):
+                    await session.close()
+        finally:
+            if cleanup_failure:
+                with pytest.raises(RuntimeError, match="simulated cleanup failure"):
+                    await session.close()
+            else:
+                await session.close()

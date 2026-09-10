@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -72,9 +73,13 @@ output
 
 
 @pytest.mark.asyncio
-async def test_open_deno_pyodide_sandbox_allows_intentional_host_access(tmp_path: Path) -> None:
+@pytest.mark.skipif(os.name != "posix", reason="real filesystem mode requires POSIX paths")
+async def test_open_deno_pyodide_sandbox_allows_intentional_host_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     readable = tmp_path / "readable.txt"
     readable.write_text("open-file-access")
+    monkeypatch.chdir(tmp_path)
 
     runtime = Runtime()
     async with runtime:
@@ -82,18 +87,27 @@ async def test_open_deno_pyodide_sandbox_allows_intentional_host_access(tmp_path
             executor=Pyodide(deno_dir=tmp_path / ".marionette-deno", sandbox=Sandbox.open())
         ) as session:
             result = await session.run(
-                f"""
+                """
 from js import Deno
-file_text = await Deno.readTextFile({str(readable)!r})
+from pathlib import Path
+file_text = Path("readable.txt").read_text()
+Path("python-written.txt").write_text(file_text.upper())
+native_text = await Deno.readTextFile(str(Path("python-written.txt").absolute()))
 command = Deno.Command.new("pwd")
 output = await command.output()
-file_text + ":command-exit-" + str(output.code)
+{"file": file_text, "native": native_text, "cwd": str(Path.cwd()), "command_exit": output.code}
 """,
                 timeout=120.0,
             )
 
     assert result.status == "ok"
-    assert result.value == "open-file-access:command-exit-0"
+    assert result.value == {
+        "file": "open-file-access",
+        "native": "OPEN-FILE-ACCESS",
+        "cwd": str(tmp_path.resolve()),
+        "command_exit": 0,
+    }
+    assert (tmp_path / "python-written.txt").read_text() == "OPEN-FILE-ACCESS"
 
 
 @pytest.mark.asyncio

@@ -20,6 +20,69 @@ Choose the executor explicitly:
 |---|---|---|
 | `--executor local` | Native Python; not a sandbox | `--venv-path` (stdio only), `--python` |
 | `--executor pyodide` | Deno-hosted Pyodide sandbox | `--deno-executable`, `--deno-dir` |
+| `--executor microsandbox` | Deno/Pyodide and native tools in a fresh local microVM per session | `--microsandbox-image`, `--microsandbox-cpus`, `--microsandbox-memory-mb`, `--microsandbox-network` |
+
+Install `marionette[microsandbox]` and Deno 2.9.6 on the application host before selecting Microsandbox:
+
+```bash
+pip install 'marionette[microsandbox]'
+marionette-mcp \
+  --executor microsandbox \
+  --base /absolute/path/to/workspace \
+  --microsandbox-image python:3.13-slim \
+  --microsandbox-cpus 2 \
+  --microsandbox-memory-mb 2048 \
+  --microsandbox-network none
+```
+
+CPU and memory values must be positive; memory is measured in MiB. Network is `public` or `none`.
+Microsandbox runs on the local backend only. A cloud-selected SDK backend is rejected before a VM
+is provisioned, and no cloud account is needed. Executor-specific options are rejected with another
+executor, and all local executor options are rejected when `--remote-url` selects a hosted Runtime.
+
+For Microsandbox, install CLI executables and your tools' native Python dependencies in the image.
+The `base/tools` and additional `--tools` directories contain Marionette tool definitions, not
+installations of those tools. These directories are copied into each VM and loaded there.
+Use `--microsandbox-workspace PATH` for optional source code and data.
+`--microsandbox-tool-factory module:factory` instead selects a Python factory installed in the
+image or supplied workspace that returns a `ToolRegistry`; it cannot be combined with `--tools`. Repeat
+`--microsandbox-env NAME` to copy explicitly named environment variables into the VM. Unset names
+are errors; other application environment variables are not inherited.
+
+### Share files and select script permissions
+
+For either Deno-based executor, `--sandbox-fs vfs` is the default: script files are private to
+Pyodide. Select `real` to pass ordinary configuration, data, and artifact working-copy paths
+between scripts and native tools without changing the absolute path:
+
+```bash
+marionette-mcp \
+  --executor microsandbox \
+  --base /absolute/path/to/workspace \
+  --sandbox-fs real \
+  --microsandbox-network none
+```
+
+With Microsandbox this shares files only inside the VM, not files on the application host.
+With local Pyodide, `real` grants broad access to the local execution host's ordinary files.
+It requires a POSIX execution host and does not provide full native filesystem parity.
+See [filesystem modes](execution.md#share-files-with-native-tools) for practical limits and the SDK
+equivalent, and [artifact working copies](capabilities.md#work-with-artifact-files) for durable handoff.
+
+`--sandbox-network` and `--sandbox-commands` independently default to `deny`; both accept `allow`,
+and network also accepts `deps-only` for the package-host allowlist. Selecting `real` does not
+enable either permission. Native tools are not restricted by these script permissions.
+Microsandbox's separate `--microsandbox-network none` disables external networking for the whole VM,
+including tools and package downloads. Package installation needs both VM egress and script permission.
+With local Pyodide, allowing commands grants access to the local machine.
+
+`marionette-satellite serve` accepts the same `--sandbox-fs {vfs,real}` option. Set it on the
+satellite, not on a `--remote-url` MCP bridge. Native `--executor local` does not accept sandbox options.
+
+`--deno-executable` and `--deno-dir` select the host Deno binary and cache for either executor.
+Tool discovery and `call_tool` always address the current MCP session. `reset_session` creates a
+new interpreter and, for Microsandbox, a new VM and tool host; persisted artifacts and workflows
+remain available. See [execution environments](execution.md) for the full boundary and package model.
 
 ## Connect over HTTP
 
@@ -57,7 +120,7 @@ The hosted runtime owns the workspace, executor, and dependency permissions. Con
 
 Use `--execution-timeout SECONDS` to set the deadline for each `run_code` call. The default is 60 seconds, in both local and remote modes. Agents cannot extend it through their tool arguments.
 
-`--startup-timeout SECONDS` separately controls local executor startup. It defaults to 30 seconds for native Python and 120 seconds for Pyodide. Both timeout options require finite, positive values.
+`--startup-timeout SECONDS` separately controls local executor startup. It defaults to 30 seconds for native Python and 120 seconds for Pyodide and Microsandbox. Both timeout options require finite, positive values.
 
 ## Allow agents to install packages
 

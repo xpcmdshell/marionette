@@ -12,6 +12,7 @@ from uuid import uuid4
 from marionette.boundary import BoundaryContext, BoundaryRequest, BoundaryResult, call_boundary
 from marionette.executors._process import _finish_cleanup
 from marionette.results import ErrorInfo, RunEvent, RunResult, collect_events
+from marionette.services import Tools
 from marionette.wire import EncodeError, decode_message, encode_message
 
 if TYPE_CHECKING:
@@ -82,6 +83,8 @@ class Session:
         self._execution_id: str | None = None
         self._stdout: list[str] = []
         self._stderr: list[str] = []
+        self._tool_host = "runtime"
+        self.tools = Tools(self._call_tools)
 
     @property
     def is_running(self) -> bool:
@@ -120,6 +123,7 @@ class Session:
                     reply = await self._request(
                         {
                             "type": "init",
+                            "session_id": self.id,
                             "manifest": {
                                 "tools": self.runtime._tool_manifest,
                                 "workflows": self.runtime._workflows.list(),
@@ -128,6 +132,14 @@ class Session:
                     )
                     if reply.get("type") != "ready":
                         raise RuntimeError(f"Worker initialization failed: {reply!r}")
+                    self._tool_host = reply.get("tool_host", "runtime")
+                    if self._tool_host not in {"runtime", "executor"}:
+                        raise RuntimeError("Worker returned an invalid tool host")
+                    if self._tool_host == "executor" and self.runtime._registry.middleware:
+                        raise ValueError(
+                            "Backend-hosted sessions require tool middleware in the backend's "
+                            "ToolRegistry, not in Runtime"
+                        )
                     if self._state != "starting":
                         raise SessionClosedError("Session was closed during initialization")
                     self._state = "open"
@@ -175,6 +187,42 @@ class Session:
     async def _open(self) -> WorkerConnection:
         self._enter_work()
         return await self.executor.open()
+
+    async def _call_tools(self, target: str, method: str, arguments: dict[str, Any]) -> Any:
+        if not self.is_running:
+            raise SessionClosedError("Session is not running; open a new session")
+        if self._tool_host == "runtime":
+            return await self.runtime.call(
+                target, method, arguments, session_id=self.id, caller="sdk"
+            )
+        caller = asyncio.current_task()
+        assert caller is not None
+        cancellations = caller.cancelling()
+        try:
+            reply = await self._request(
+                {"type": "tools.request", "method": method, "arguments": arguments}
+            )
+            if reply.get("type") != "tools.result":
+                raise RuntimeError(f"Unexpected tool host response: {reply!r}")
+        except EncodeError:
+            raise
+        except asyncio.CancelledError:
+            await self._retire()
+            if caller.cancelling() <= cancellations:
+                raise SessionClosedError("Session closed during the tool operation") from None
+            raise
+        except BaseException:
+            await self._retire()
+            raise
+        if not reply.get("ok"):
+            from marionette.client import RemoteRuntimeError
+
+            error = dict(reply.get("error") or {})
+            raise RemoteRuntimeError(
+                str(error.get("message") or "Backend tool operation failed"),
+                kind=str(error.get("kind") or "remote_error"),
+            )
+        return reply.get("value")
 
     async def __aexit__(self, *_exc: object) -> None:
         await self.close()
@@ -291,6 +339,12 @@ class Session:
                 if not future.done():
                     future.cancel()
             self.runtime._sessions.discard(self)
+        if self._reader is not None and not self._reader.cancelled():
+            # A reader-initiated cleanup failure must remain visible even when a
+            # subsequent connection.close() is idempotent and returns normally.
+            error = self._reader.exception()
+            if error is not None:
+                raise error
 
     async def _execute(
         self, code: str, timeout: float | None, queue: asyncio.Queue[RunEvent | None]
@@ -403,6 +457,10 @@ class Session:
             for future in self._pending.values():
                 if not future.done():
                     future.set_exception(exc)
+            # Decoding can fail after transport framing succeeds, including while
+            # idle. Reclaim the connection here, not through Session.close(), which
+            # joins this reader. Shield cleanup against concurrent owner shutdown.
+            await _finish_cleanup(asyncio.create_task(connection.close()))
 
     def _route_message(self, message: dict[str, Any], connection: WorkerConnection) -> None:
         """Route one record without retaining it in the long-lived reader coroutine."""
@@ -418,6 +476,8 @@ class Session:
         elif kind == "host.call":
             if not self.is_running or self._active is None or self._active.done():
                 raise RuntimeError("Worker attempted a host operation outside execution")
+            if self._tool_host == "executor" and message.get("target") == "tools":
+                raise RuntimeError("Backend attempted to execute a tool on the application host")
             task = asyncio.create_task(self._host_call(message, connection))
             self._host_tasks.add(task)
             task.add_done_callback(self._host_tasks.discard)

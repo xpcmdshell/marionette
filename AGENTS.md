@@ -84,18 +84,20 @@ MARIONETTE_RUN_MODAL_E2E=0 MARIONETTE_RUN_SPRITE_E2E=0 MARIONETTE_RUN_MICROSANDB
 Network-enabled tests may download packages and public resources. They are not permission to make paid or authenticated service calls. Do not enable live Modal, Sprite, or LLM tests unless explicitly requested. Sprite coverage is opt-in with `MARIONETTE_RUN_SPRITE_E2E=1`; setting the flag and making the live call still require explicit permission because the test creates billable account resources.
 
 Microsandbox coverage is local-only and opt-in with `MARIONETTE_RUN_MICROSANDBOX_E2E=1`.
-It requires the `microsandbox` extra and a supported local hypervisor, and may download OCI images
-and packages. Use a dedicated, short `MSB_HOME` to isolate test state and avoid Unix socket path
-limits on macOS. Set SDK environment variables before starting Python:
+It requires the `microsandbox` extra, Deno 2.9.6, and a supported local hypervisor, and may download
+OCI images and packages. Use a dedicated, short `MSB_HOME` to isolate test state and avoid Unix
+socket path limits on macOS. Set SDK environment variables before starting Python:
 
 ```sh
 MSB_HOME="$(mktemp -d /tmp/mrn-msb.XXXXXX)" MSB_BACKEND=local \
   MARIONETTE_RUN_MICROSANDBOX_E2E=1 uv run --no-sync pytest \
-  tests/test_microsandbox_executor.py tests/test_session_binary.py tests/test_guest_task_lifecycle.py
+  tests/test_microsandbox_executor.py tests/test_microsandbox_cli.py
 ```
 
-The shared interpreter fixture adds Microsandbox when that flag is enabled. Remove the dedicated
-runtime directory after its VMs have been reclaimed, not while a test or VM is still running.
+The shared interpreter fixture covers native Python and local Pyodide. Microsandbox's dedicated
+journeys exercise VM-local tools, script permissions, durable storage, and frontend/session isolation.
+`tests/test_tool_host.py` exercises the real native tool endpoint without requiring a hypervisor.
+Remove the dedicated runtime directory only after its VMs have been reclaimed.
 
 For container-related changes, with Docker running:
 

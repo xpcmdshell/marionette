@@ -560,11 +560,11 @@ def test_satellite_cli_requires_explicit_executor(
     [
         ("--executor", "pyodide", "--python", sys.executable),
         ("--executor", "local", "--deno-dir", "deno-cache"),
+        ("--executor", "local", "--sandbox-fs", "vfs"),
         ("--executor", "local", "--microsandbox-image", "python:3.13"),
         ("--executor", "pyodide", "--microsandbox-network", "none"),
         ("--executor", "microsandbox", "--python", sys.executable),
         ("--executor", "microsandbox", "--work-root", "workers"),
-        ("--executor", "microsandbox", "--deno-executable", "deno"),
     ],
 )
 def test_satellite_cli_rejects_flags_from_the_other_executor(

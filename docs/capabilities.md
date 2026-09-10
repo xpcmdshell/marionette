@@ -13,7 +13,7 @@ Agent code receives generated namespaces backed by the host's typed service faca
 | `workflows.*` | Search, create, update, invoke, export, import, and delete workflows. |
 | `deps.*` | Inspect configured dependencies and request environment-specific synchronization. |
 
-These guest-side facades do not expose raw stores or provider objects to the interpreter. Host applications can use `runtime.tools`, `runtime.artifacts`, `runtime.workflows`, and `runtime.deps` for operations outside a code execution.
+These guest-side facades do not expose raw stores or provider objects to the interpreter. Host applications can use `session.tools` for the selected session's tools and `runtime.artifacts`, `runtime.workflows`, and `runtime.deps` for shared state. `runtime.tools` addresses application-host tools; Microsandbox tools instead belong to individual sessions.
 
 Example guest code:
 
@@ -34,6 +34,13 @@ Tools are application capabilities, not ambient imports. The [Python tool exampl
 marionette-tools validate .marionette/tools
 marionette-tools inspect .marionette/tools
 ```
+
+For Microsandbox, configure tool bindings on `MicrosandboxPython`, not `Runtime`. Install CLI
+executables and your tools' native Python dependencies in the VM image. Marionette uploads the
+tool-definition directories and optional workspace files you explicitly supply, not your host's
+installed tools. Providers and their policy run inside the VM. See
+[VM tool configuration](execution.md#configure-tools-on-the-vm) for tool definitions,
+Python factories, native dependencies, and explicit credentials.
 
 ### Connect MCP providers from Python
 
@@ -101,6 +108,39 @@ pdf_records = await artifacts.search(pattern="reports/**/*.pdf")
 ```
 
 This pattern finds PDFs directly under `reports/` and in nested paths. Saved artifacts belong to the configured workspace; session variables are not saved automatically.
+
+### Work with artifact files
+
+Guest `artifacts.save()` and `artifacts.load()` also stage a working copy beneath `artifacts.path`.
+Use that path rather than hard-coding a temporary directory. With `Sandbox(fs="real")`, the staging
+directory is native to the execution host and shared with its native tools at the same absolute path.
+For Microsandbox that host is the VM, not the application machine. With `fs="vfs"` (the default),
+staged files remain in Pyodide's private `/marionette/artifacts` directory and native tools cannot
+open them.
+
+For example, after saving or loading an input, guest code can prepare a path for a configured native
+tool:
+
+```python
+from pathlib import Path
+
+await artifacts.save("job.json", {"format": "pdf", "title": "Summary"})
+job_path = Path(artifacts.path) / "job.json"
+# Pass str(job_path) to the native tool's configuration-file parameter.
+```
+
+Tools can also write results into this directory. Persist a result explicitly:
+
+```python
+await artifacts.save_file(Path(artifacts.path) / "summary.pdf", name="reports/summary.pdf")
+```
+
+Editing a staged file does not update its stored artifact. Call `save_file()` after the edit to
+persist the new bytes, or `save()` with a new value. A later `load()` stages the stored version again.
+On Pyodide-based executors, working copies are session-local, not the durable store. A replacement
+session must load saved artifacts again. Ordinary file edits outside staging are not automatically
+saved as artifacts either. See [filesystem modes](execution.md#share-files-with-native-tools) for sharing
+and permission boundaries.
 
 ## Use shared storage
 

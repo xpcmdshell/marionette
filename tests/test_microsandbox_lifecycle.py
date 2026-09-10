@@ -108,7 +108,7 @@ async def test_bootstrap_failure_destroys_the_owned_sandbox(
     sdk = _SDK("local", sandbox)
     _install_sdk(monkeypatch, sdk)
 
-    async def fail_prepare(_sandbox: Any, _deadline: float) -> None:
+    async def fail_prepare(_sandbox: Any, _deadline: float, _executor: MicrosandboxPython) -> None:
         raise RuntimeError("bootstrap rejected")
 
     monkeypatch.setattr("marionette.executors.microsandbox._prepare", fail_prepare)
@@ -129,7 +129,7 @@ async def test_bootstrap_cancellation_finishes_owned_sandbox_cleanup(
     _install_sdk(monkeypatch, sdk)
     preparing = asyncio.Event()
 
-    async def block_prepare(_sandbox: Any, _deadline: float) -> None:
+    async def block_prepare(_sandbox: Any, _deadline: float, _executor: MicrosandboxPython) -> None:
         preparing.set()
         await asyncio.Event().wait()
 

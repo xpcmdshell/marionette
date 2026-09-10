@@ -208,3 +208,45 @@ async def test_hosted_timeout_defaults_retire_and_release_session() -> None:
             async with httpx.AsyncClient(headers={"Authorization": "Bearer secret"}) as http:
                 released = await http.delete(f"{server.url}/sessions/{session_id}")
                 assert released.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_remote_session_disposal_failures_remain_visible_to_owners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from marionette.executors.base import SubprocessWorkerConnection
+
+    original_close = SubprocessWorkerConnection.close
+    failure = "injected worker disposal failure"
+
+    async def fail_close(connection: SubprocessWorkerConnection) -> None:
+        await original_close(connection)
+        raise RuntimeError(failure)
+
+    monkeypatch.setattr(SubprocessWorkerConnection, "close", fail_close)
+    async with Runtime() as runtime:
+        server = SatelliteServer(
+            runtime,
+            executor_factory=lambda: LocalPython(workdir=tmp_path, python=sys.executable),
+            auth_token="secret",
+        )
+        await server.start()
+        client = RuntimeClient.connect(server.url, token="secret")
+        await client.start()
+        try:
+            session = await client.session().start()
+            result = await session.run("6 * 7")
+            result.raise_for_status()
+            assert result.value == 42
+            with pytest.raises(RemoteRuntimeError) as error:
+                await session.close()
+            assert error.value.kind == "RuntimeError"
+            assert failure in str(error.value)
+            with pytest.raises(BaseExceptionGroup) as client_error:
+                await client.close()
+            assert failure in str(client_error.value.exceptions[0])
+            with pytest.raises(BaseExceptionGroup) as server_error:
+                await server.close()
+            assert failure in str(server_error.value.exceptions[0])
+        finally:
+            await asyncio.gather(client.close(), server.close(), return_exceptions=True)

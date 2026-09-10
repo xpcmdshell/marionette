@@ -27,6 +27,8 @@ class Pyodide:
     startup_timeout: float = 120.0
 
     async def open(self) -> WorkerConnection:
+        if self.sandbox.fs == "real" and os.name == "nt":
+            raise RuntimeError("Pyodide's real filesystem mode requires a POSIX execution host")
         executable = Path(self.deno_executable)
         if shutil.which(self.deno_executable) is None and not executable.exists():
             raise RuntimeError(f"Deno executable not found: {self.deno_executable}")
@@ -40,60 +42,13 @@ class Pyodide:
             deno_dir.mkdir(parents=True, exist_ok=True)
         runner_dir = Path(__file__).with_name("deno_runner").resolve()
         runner = runner_dir / "main.ts"
-        worker = runner_dir / "worker.ts"
-        preparation = runner_dir / "prepare.ts"
         env = {**os.environ, "DENO_DIR": str(deno_dir)}
         process: asyncio.subprocess.Process | None = None
         package_cache: Path | None = None
         try:
             package_cache = Path(tempfile.mkdtemp(prefix="marionette-packages-")).resolve()
-            bootstrap_cache = deno_dir / "marionette-runtime"
-            if bootstrap_cache.is_symlink():
-                raise RuntimeError("Pyodide bootstrap cache must not be a symlink")
-            bootstrap_cache.mkdir(exist_ok=True)
-            await _run_command(
-                [
-                    self.deno_executable,
-                    "cache",
-                    "--quiet",
-                    "--no-check",
-                    "--no-config",
-                    "--no-lock",
-                    "--node-modules-dir=none",
-                    str(runner),
-                    str(worker),
-                    str(preparation),
-                ],
-                env=env,
-                timeout=self.startup_timeout,
-            )
-            await _run_command(
-                [
-                    self.deno_executable,
-                    "run",
-                    "--quiet",
-                    "--no-check",
-                    "--no-config",
-                    "--no-lock",
-                    "--node-modules-dir=none",
-                    "--no-prompt",
-                    "--cached-only",
-                    "--deny-env",
-                    "--deny-run",
-                    "--deny-ffi",
-                    "--deny-sys",
-                    f"--allow-read={str(bootstrap_cache).replace(',', ',,')}",
-                    "--allow-write="
-                    + ",".join(
-                        str(path).replace(",", ",,") for path in (bootstrap_cache, package_cache)
-                    ),
-                    "--allow-net=cdn.jsdelivr.net",
-                    str(preparation),
-                    str(bootstrap_cache),
-                    str(package_cache),
-                ],
-                env=env,
-                timeout=self.startup_timeout,
+            await _prepare_runtime(
+                self.deno_executable, deno_dir, package_cache, self.startup_timeout
             )
             process = await asyncio.create_subprocess_exec(
                 *self._run_argv(runner, deno_dir, package_cache),
@@ -124,8 +79,9 @@ class Pyodide:
         return {
             "executor": "pyodide",
             "transport": "deno-subprocess-msgpack",
+            "fs": self.sandbox.fs,
             "enforced": {
-                "files": "allow" if self.sandbox.files == "allow" else "deno",
+                "files": "allow" if self.sandbox.fs == "real" else "deno",
                 "network": "allow" if self.sandbox.network == "allow" else "deno",
                 "commands": "allow" if self.sandbox.commands == "allow" else "deno",
                 "resources": "timeout",
@@ -149,7 +105,7 @@ class Pyodide:
             argv.append("--allow-run")
         else:
             argv.append("--deny-run")
-        if self.sandbox.files == "allow":
+        if self.sandbox.fs == "real":
             argv.extend(["--allow-read", "--allow-write"])
         else:
             source_dir = runner.parents[2]
@@ -177,8 +133,65 @@ class Pyodide:
             argv.append("--allow-net=cdn.jsdelivr.net,pypi.org,files.pythonhosted.org")
         elif self.sandbox.network == "allow":
             argv.append("--allow-net")
-        argv.extend((str(runner), str(package_cache)))
+        argv.extend((str(runner), str(package_cache), self.sandbox.fs))
+        if self.sandbox.fs == "real":
+            argv.append(str(Path.home()))
         return argv
+
+
+async def _prepare_runtime(
+    executable: str, deno_dir: Path, package_cache: Path, timeout: float
+) -> None:
+    """Populate reusable bootstrap assets without applying script permissions."""
+    runner_dir = Path(__file__).with_name("deno_runner").resolve()
+    deno_dir.mkdir(parents=True, exist_ok=True)
+    bootstrap_cache = deno_dir / "marionette-runtime"
+    if bootstrap_cache.is_symlink():
+        raise RuntimeError("Pyodide bootstrap cache must not be a symlink")
+    bootstrap_cache.mkdir(exist_ok=True)
+    env = {**os.environ, "DENO_DIR": str(deno_dir)}
+    await _run_command(
+        [
+            executable,
+            "cache",
+            "--quiet",
+            "--no-check",
+            "--no-config",
+            "--no-lock",
+            "--node-modules-dir=none",
+            str(runner_dir / "main.ts"),
+            str(runner_dir / "worker.ts"),
+            str(runner_dir / "prepare.ts"),
+        ],
+        env=env,
+        timeout=timeout,
+    )
+    await _run_command(
+        [
+            executable,
+            "run",
+            "--quiet",
+            "--no-check",
+            "--no-config",
+            "--no-lock",
+            "--node-modules-dir=none",
+            "--no-prompt",
+            "--cached-only",
+            "--deny-env",
+            "--deny-run",
+            "--deny-ffi",
+            "--deny-sys",
+            f"--allow-read={str(bootstrap_cache).replace(',', ',,')}",
+            "--allow-write="
+            + ",".join(str(path).replace(",", ",,") for path in (bootstrap_cache, package_cache)),
+            "--allow-net=cdn.jsdelivr.net",
+            str(runner_dir / "prepare.ts"),
+            str(bootstrap_cache),
+            str(package_cache),
+        ],
+        env=env,
+        timeout=timeout,
+    )
 
 
 async def _run_command(argv: list[str], *, env: dict[str, str], timeout: float) -> None:

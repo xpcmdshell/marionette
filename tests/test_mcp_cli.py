@@ -277,6 +277,8 @@ def test_mcp_cli_rejects_inapplicable_flags_for_remote_mode(tmp_path: Path) -> N
         validate_args(_parsed("--remote-url", url, "--tools", str(tmp_path)))
     with pytest.raises(ConfigError):
         validate_args(_parsed("--remote-url", url, "--microsandbox-network", "none"))
+    with pytest.raises(ConfigError):
+        validate_args(_parsed("--remote-url", url, "--sandbox-fs", "vfs"))
 
 
 def test_mcp_cli_rejects_runtime_dependency_opt_in_for_remote_host() -> None:
@@ -346,11 +348,11 @@ def test_mcp_cli_applies_runtime_dependency_policy_to_redis_storage(
     [
         ("--executor", "pyodide", "--venv-path", "worker-venv"),
         ("--executor", "local", "--deno-executable", "deno"),
+        ("--executor", "local", "--sandbox-fs", "vfs"),
         ("--executor", "local", "--microsandbox-cpus", "2"),
         ("--executor", "pyodide", "--microsandbox-network", "none"),
         ("--executor", "microsandbox", "--python", sys.executable),
         ("--executor", "microsandbox", "--venv-path", "worker-venv"),
-        ("--executor", "microsandbox", "--deno-dir", "deno-cache"),
     ],
 )
 def test_mcp_cli_rejects_flags_from_the_other_executor(argv: tuple[str, ...]) -> None:

@@ -81,6 +81,14 @@ class _ExecutionSession:
                 )
             return await self.tool(code=code)
 
+    async def call_tools(self, method: str, **arguments: Any) -> Any:
+        async with self.lock:
+            if self.tool is None:
+                raise RuntimeError(
+                    "No interpreter is available; call reset_session to start a new session"
+                )
+            return await getattr(self.session.tools, method)(**arguments)
+
     async def _close(self) -> None:
         self.tool = None
         if self.session is not None:
@@ -178,19 +186,28 @@ def create_mcp_server(
         await execution.reset()
         return {"status": "ok"}
 
-    @server.tool(name="list_tools", description="List runtime tool namespaces and callables.")
-    async def list_tools() -> list[dict[str, Any]]:
-        return encode_wire(await runtime_or_client.tools.list())
+    @server.tool(
+        name="list_tools", description="List tool namespaces and callables in the current session."
+    )
+    async def list_tools(context: Context) -> list[dict[str, Any]]:
+        execution: _ExecutionSession = context.request_context.lifespan_context["execution"]
+        return encode_wire(await execution.call_tools("list"))
 
-    @server.tool(name="search_tools", description="Search runtime tools by query.")
-    async def search_tools(query: str, limit: int = 10) -> list[dict[str, Any]]:
-        return encode_wire(await runtime_or_client.tools.search(query, limit=limit))
+    @server.tool(name="search_tools", description="Search the current session's tools by query.")
+    async def search_tools(query: str, context: Context, limit: int = 10) -> list[dict[str, Any]]:
+        execution: _ExecutionSession = context.request_context.lifespan_context["execution"]
+        return encode_wire(await execution.call_tools("search", query=query, limit=limit))
 
     @server.tool(
-        name="call_tool", description="Call a runtime tool through the host policy boundary."
+        name="call_tool", description="Call a tool on the current session's execution host."
     )
-    async def call_tool(name: str, arguments: dict[str, Any] | None = None) -> Any:
-        return encode_wire(await runtime_or_client.tools.call(name, decode_wire(arguments)))
+    async def call_tool(
+        name: str, context: Context, arguments: dict[str, Any] | None = None
+    ) -> Any:
+        execution: _ExecutionSession = context.request_context.lifespan_context["execution"]
+        return encode_wire(
+            await execution.call_tools("call", name=name, arguments=decode_wire(arguments))
+        )
 
     @server.tool(name="list_workflows", description="List persisted workflows.")
     async def list_workflows() -> list[dict[str, Any]]:

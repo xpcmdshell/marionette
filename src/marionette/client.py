@@ -12,9 +12,10 @@ import httpx
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
+from marionette.executors._process import _finish_cleanup
 from marionette.guest import decode_wire, encode_wire
 from marionette.results import RunEvent, RunResult, collect_events
-from marionette.services import make_services
+from marionette.services import Tools, make_services
 from marionette.session import SessionBusyError, SessionClosedError
 
 
@@ -96,14 +97,18 @@ class RuntimeClient:
         if self._state == "closed":
             return
         sessions = tuple(self._sessions)
-        if sessions:
-            await asyncio.gather(*(session.close() for session in sessions), return_exceptions=True)
+        results = await asyncio.gather(
+            *(session.close() for session in sessions), return_exceptions=True
+        )
         self._state = "closing"
         http = self._http
         self._http = None
         if http is not None:
             await http.aclose()
         self._state = "closed"
+        errors = [result for result in results if isinstance(result, BaseException)]
+        if errors:
+            raise BaseExceptionGroup("Failed to close remote sessions", errors)
 
     def session(self, *, timeout: float | None = None, sync_deps: bool = True) -> RemoteSession:
         return RemoteSession(self, timeout=timeout, sync_deps=sync_deps)
@@ -138,8 +143,11 @@ class RuntimeClient:
         session_id = session._session_id
         if session_id is None:
             return
-        with contextlib.suppress(RemoteRuntimeError):
+        try:
             await self._request("DELETE", f"/sessions/{quote(session_id, safe='')}", None)
+        except RemoteRuntimeError as exc:
+            if exc.kind != "not_found":
+                raise
         self._sessions.discard(session)
         session._state = "closed"
 
@@ -203,6 +211,23 @@ class RemoteSession:
     _session_id: str | None = field(default=None, init=False, repr=False)
     _state: str = field(default="new", init=False, repr=False)
     _active: bool = field(default=False, init=False, repr=False)
+    tools: Tools = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.tools = Tools(self._call_tools)
+
+    async def _call_tools(self, target: str, method: str, arguments: dict[str, Any]) -> Any:
+        if not self.is_running:
+            raise SessionClosedError("Remote session is not running; open a new session")
+        try:
+            return await self.client.call(
+                target, method, arguments, session_id=self.id, caller="sdk"
+            )
+        except (asyncio.CancelledError, httpx.RequestError):
+            # Losing the HTTP caller does not stop an already-dispatched tool.
+            # Retire its server-owned session before releasing ownership.
+            await _finish_cleanup(asyncio.create_task(self.close()))
+            raise
 
     @property
     def id(self) -> str:

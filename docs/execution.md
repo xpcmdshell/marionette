@@ -8,8 +8,8 @@ Marionette deliberately does not claim that every execution mode provides the sa
 | --- | --- |
 | `LocalPython` | Native Python subprocess for trusted automation and development. Process isolation is not an adversarial sandbox. |
 | `Pyodide` | Deno-hosted Python with the configured Deno file, network, and command restrictions. Use it when a local restricted environment is appropriate. |
-| `MicrosandboxPython` | Native Python in a local, session-owned microVM, with optional guest networking. Use it for hardware-backed local isolation. |
-| `RemotePython` | An executor that opens an authenticated worker channel to `SatelliteServer`; the initiating Runtime still owns tools, state, and policy. |
+| `MicrosandboxPython` | Deno/Pyodide scripts and native tools in a fresh local microVM per session. Deno restricts scripts; explicit tools have the VM's authority, not the application's. |
+| `RemotePython` | An authenticated worker channel to `SatelliteServer`. State stays in the initiating Runtime; tool location follows the server's selected executor. |
 | `ModalPython` | Native Python in an owned, disposable Modal CPU container. Guest networking is allowed; tools, state, and policy stay in the initiating Runtime. |
 | `SpritePython` | Native Python in an owned Sprite VM. Guest networking is allowed; tools, state, and policy stay in the initiating Runtime. |
 
@@ -61,19 +61,66 @@ A supplied venv does not need pip installed. A supplied non-venv interpreter mus
 the required MessagePack version: Marionette never installs into system Python. Guest-requested
 package installation also requires a venv.
 
-## Run Python in a local Microsandbox microVM
+## Share files with native tools
 
-Install the optional SDK integration:
+`Pyodide` and `MicrosandboxPython` use one filesystem setting, `Sandbox(fs=...)`:
+
+| Mode | Script and native-tool files |
+| --- | --- |
+| `"vfs"` (default) | Scripts use a private Pyodide filesystem. Native tools cannot read those working files, and scripts do not gain native filesystem access. |
+| `"real"` | Scripts and native tools use the same ordinary files at identical absolute POSIX paths, with the interpreter's working directory matching the native execution host's. |
+
+For example, enable sharing inside a disposable VM, or explicitly grant local-host access:
+
+```python
+from marionette import MicrosandboxPython, Pyodide, Sandbox
+
+vm = MicrosandboxPython(sandbox=Sandbox(fs="real"), network="none")
+local = Pyodide(sandbox=Sandbox(fs="real"))
+```
+
+Pass the chosen executor to `runtime.session(executor=...)`. Use `real` when a script writes a
+configuration or data file and a native tool needs to open that same path, or when the script needs
+to read a tool's output file. With local Pyodide, the execution host is the local machine, so this
+grants broad access to its ordinary files. With Microsandbox, the execution host is only the VM.
+Application-host files are not mounted into it, and a copied workspace is not synchronized back.
+On a satellite, paths refer to the satellite's execution host, not the connecting client's machine.
+
+`Sandbox.locked()` selects `vfs` and denies script network and subprocess access.
+`Sandbox.open()` selects `real` and allows those operations too. Selecting `real` alone leaves
+network and subprocess access denied. Explicit tools retain their native authority in either
+filesystem mode, so configure tool access separately.
+
+Real mode shares existing ordinary top-level directories, including `/tmp`, `/etc`, and workspace
+directories. It is intended for file handoff, not full native filesystem parity:
+
+- The execution host must be POSIX. Non-POSIX execution hosts are rejected rather than translating paths.
+- Root-level files and newly created top-level directories are not automatically shared.
+- Renaming between mounted top-level directories can raise `EXDEV`. For atomic replacement, create
+  the temporary file beside its destination and use `os.replace()`.
+- `/lib`, `/dev`, `/proc`, and `/sys` are not native mounts.
+
+In `real` mode, `artifacts.path` also provides shared working copies for native tools. Persistence
+still goes through `artifacts.save()` or `artifacts.save_file()`, not arbitrary file edits.
+See [artifact working copies](capabilities.md#work-with-artifact-files) for the handoff pattern.
+
+## Run a job in a local Microsandbox microVM
+
+Each session gets its own microVM, Deno/Pyodide interpreter, native tool processes, and writable
+disk. Tools run inside that VM, outside Deno's script restrictions. Artifacts, workflow definitions,
+and dependency configuration stay in the application's Runtime storage.
+
+Install the optional SDK integration and [Deno 2.9.6](https://github.com/denoland/deno/releases/tag/v2.9.6)
+on the application host:
 
 ```bash
 pip install 'marionette[microsandbox]'
 ```
 
 Microsandbox must be able to start local microVMs. macOS requires Apple Silicon, and Linux requires
-KVM access. Microsandbox's Windows support is a preview and this integration has not been tested on
-Windows. Marionette uses the local backend only: if the process-wide Microsandbox SDK configuration
-resolves to a cloud backend, opening a session fails before provisioning. No cloud account, cloud
-runtime installation, or host filesystem mount is required.
+KVM access. Windows support is a preview and this integration has not been tested on Windows.
+The SDK backend must resolve to local. Cloud selection fails before provisioning; no cloud account
+or host filesystem mount is required.
 
 ```python
 import asyncio
@@ -87,7 +134,6 @@ async def main() -> None:
         cpus=2,
         memory_mb=2048,
         network="none",
-        startup_timeout=120,
     )
     async with Runtime() as runtime:
         async with runtime.session(executor=executor) as session:
@@ -98,32 +144,109 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
-The default image supplies CPython 3.13. Custom images must provide a compatible CPython 3.13+
-interpreter on `PATH` and a glibc-based Linux userspace for the host's native VM architecture.
+
+`cpus` and `memory_mb` must be positive. These limit VM resources, not application memory used for
+unconsumed output. Closing the session, cancelling its execution, or reaching an execution timeout
+destroys the VM. A replacement session gets a fresh interpreter, tool host, and disk. VMs are not
+pooled across jobs or agents. Acknowledged artifact and workflow writes retain the configured
+Runtime store's durability even if the VM fails.
+
+### Configure tools on the VM
+
+Install your tools' CLI executables and native Python dependencies in the selected image.
+Marionette does not copy their installations from the application host.
+
+Use `tools=(path, ...)` to upload directories of declarative tool definitions: YAML or JSON
+describing the commands, HTTP endpoints, or MCP servers to expose. Use `workspace=path` to upload
+optional source code and data into the VM's working directory. Without a factory, definitions in
+the copied `workspace/tools` directory are also loaded. Files are copied, never mounted or
+synchronized back. Source directories must contain regular files and directories; symlinks are
+rejected rather than following them into unrelated application files.
+
+Paths in definitions refer to the VM, not the application host. Pass credentials explicitly with
+`env={"API_TOKEN": token}`. Environment substitutions in tool definitions are resolved inside the VM;
+the application's environment and credentials are not inherited.
+
+For Python providers or tool policy, `tool_factory="module:factory"` selects a module returning a
+`ToolRegistry`. The module can be installed in the image or supplied through `workspace`.
+For example, the upload option can use `job-source/backend_tools.py`:
+
+```python
+import platform
+
+from marionette import PythonToolProvider
+from marionette.tools import ToolRegistry
 
 
-`cpus` is a positive virtual CPU count, `memory_mb` is a positive guest allocation in MiB, and
-`network` is either `"public"` or `"none"`. These limits describe the guest. They do not bound host
-memory: unread SDK output events are queued and can continue to consume host memory.
-`"public"` permits public-internet egress rather than unrestricted access to the host or private
-networks. With `"none"`, guest external networking is disabled, but host tool calls remain available.
+def system_name() -> str:
+    """Identify the native tool execution environment."""
+    return platform.system()
 
-Each session owns a new ephemeral microVM and guest disk. Closing the session or its Runtime destroys
-both, so guest files and interpreter state do not persist across sessions. Artifacts, workflows, and
-other state saved through the host Runtime use its configured storage and persist independently.
-There are no host mounts into the guest.
 
-Marionette stages its worker into the guest's private environment from architecture- and
-Python-matched wheels on the host. This bootstrap does not depend on guest networking, including
-with `network="none"`. The host must have the OCI image and worker packages cached or be able to
-download them. Worker packages use uv's cache; Marionette does not maintain another persistent cache.
+def make_tools() -> ToolRegistry:
+    return ToolRegistry(
+        [PythonToolProvider(namespace="machine", functions={"system_name": system_name})],
+        middleware=[],
+    )
+```
 
-Normal dependency installation still downloads packages inside a public-network guest. With
-`network="none"`, packages must already be available. Packages inherited from the image are importable,
-but uv does not count them as installed in the private virtual environment when synchronizing
-dependencies. For image-managed dependencies, open the session with `sync_deps=False`, for example
-`runtime.session(executor=MicrosandboxPython(network="none"), sync_deps=False)`.
-Packages already installed in the private environment can be synchronized offline normally.
+Select it with:
+
+```python
+executor = MicrosandboxPython(
+    workspace="job-source",
+    tool_factory="backend_tools:make_tools",
+    network="none",
+)
+```
+
+Factories may be async. They own tool configuration, so do not also pass `tools`.
+Put tool middleware in that registry so it applies to both scripts and direct SDK/MCP tool calls.
+Application-local `Runtime(tools=...)` and `Runtime(tool_middleware=...)` are rejected for these
+sessions; functions are imported in the VM, not serialized from the calling process.
+`Runtime.middleware` continues to govern code execution and the Runtime's storage/dependency
+operations, not tool operations handled inside the VM.
+
+Use `session.tools.list()`, `session.tools.search(...)`, and `session.tools.call(...)` outside
+executing Python to address that session's tools. MCP discovery and calls use the same session.
+`runtime.tools` still addresses application-host tools and is not a substitute for `session.tools`.
+For file-backed state, construct `Runtime(storage=FileStorage(...))` rather than using
+`Runtime.from_base()` to load VM tool definitions on the application host.
+
+### Keep script permissions separate from VM networking
+
+The `sandbox` argument uses the same `Sandbox` configuration as local Pyodide:
+
+- `Sandbox.locked()` keeps script files in a private VFS and denies direct network and subprocess
+  access. Explicit tools still have native VM access.
+- `Sandbox(network="deps-only")` permits the existing package-host network allowlist for scripts
+  and package installation. It does not grant general network access.
+- `Sandbox.open()` permits direct script operations against the VM OS, not the application OS.
+  Filesystem mode, network permission, and command permission can also be selected independently.
+
+The separate `network` argument restricts the entire VM, including native tools. `"public"` permits
+public-internet egress, not unrestricted access to the application host or private networks.
+`"none"` disables external VM networking; VM-local file, subprocess, and loopback tools still work.
+Thus `Sandbox(network="deny")` with a deliberately exposed HTTP tool is useful, while
+`network="none"` prevents that tool from reaching an external service too.
+
+### Bootstrap and packages
+
+The default image provides CPython 3.13 for native tools. Custom images need CPython 3.13+ on `PATH`
+and glibc Linux for the VM's native architecture. Agent scripts run in Pyodide, not that CPython
+environment. Native image packages are available to tools but are not automatically importable
+by scripts; scripts need Pyodide-compatible packages.
+
+Marionette stages native host dependencies, a checksum-verified Linux Deno binary, and Pyodide
+bootstrap assets before running the session. Bootstrap works with `network="none"`. The application
+host must have the image and installation assets cached or be able to download them. Wheels use
+uv's cache; reusable Deno assets live under the host Deno cache, configurable through `deno_dir`.
+Every VM receives private copies, and VM changes never update these host caches.
+
+To install script dependencies, use `network="public"` together with
+`sandbox=Sandbox(network="deps-only")` or broader script network permission. `deps.sync()` installs
+into Pyodide, not the native tool environment. Opening with `sync_deps=False` skips synchronization;
+it does not make unavailable packages importable.
 
 ## Run Python in an owned Sprite
 

@@ -145,7 +145,7 @@ async def __marionette_handle_packet(packet):
             install_packages=__marionette_install_packages,
             emit=__marionette_emit,
             prepare_result=prepare_result,
-            artifact_path="/marionette/artifacts",
+            artifact_path=__MARIONETTE_ARTIFACT_PATH__,
         )
         __marionette_post({"id": request_id, "type": "ready"})
         return
@@ -173,6 +173,34 @@ async def __marionette_handle_packet(packet):
             __marionette_execution_id = ""
 `;
 
+function mountNativeDirectories(runtime: PyodideInterface): void {
+  const { FS } = runtime;
+  // Preserve Pyodide's libraries and devices. Linux /sys is also excluded:
+  // Deno requires --allow-all for it, which would bypass script restrictions.
+  const excludedRoots = new Set(["lib", "dev", "proc", "sys"]);
+  for (const entry of Deno.readDirSync("/")) {
+    if (excludedRoots.has(entry.name)) continue;
+    const mountpoint = `/${entry.name}`;
+    let nativeRoot: string;
+    try {
+      if (!Deno.statSync(mountpoint).isDirectory) continue;
+      // NODEFS requires a directory, not a symlink such as macOS's /tmp.
+      nativeRoot = Deno.realPathSync(mountpoint);
+    } catch (error) {
+      if (
+        error instanceof Deno.errors.NotFound ||
+        error instanceof Deno.errors.PermissionDenied
+      ) {
+        continue;
+      }
+      throw error;
+    }
+    FS.mkdirTree(mountpoint);
+    FS.mount(FS.filesystems.NODEFS, { root: nativeRoot }, mountpoint);
+  }
+  FS.chdir(Deno.cwd());
+}
+
 async function initialize(): Promise<PyodideInterface> {
   if (pyodide) return pyodide;
   if (initialization) return await initialization;
@@ -180,13 +208,29 @@ async function initialize(): Promise<PyodideInterface> {
     const pyodidePackageDir = packageDir();
     const packageCacheDir = Deno.args[0];
     if (!packageCacheDir) throw new Error("Missing session package cache");
+    const fsMode = Deno.args[1];
+    if (fsMode !== "vfs" && fsMode !== "real") {
+      throw new Error("Missing or unsupported filesystem mode");
+    }
+    const nativeHome = Deno.args[2];
+    if (fsMode === "real" && !nativeHome) {
+      throw new Error("Missing execution-host home directory");
+    }
     const runtime = await loadPyodide({
       indexURL: pyodidePackageDir,
+      env: fsMode === "real" ? { HOME: nativeHome } : {},
       packageBaseUrl: "https://cdn.jsdelivr.net/pyodide/v0.29.3/full/",
       packageCacheDir,
       stdout: noop,
       stderr: noop,
     });
+    if (fsMode === "real") mountNativeDirectories(runtime);
+    runtime.globals.set(
+      "__MARIONETTE_ARTIFACT_PATH__",
+      fsMode === "real"
+        ? `${packageCacheDir}/artifacts`
+        : "/marionette/artifacts",
+    );
     await runtime.loadPackage("msgpack");
     runtime.globals.set("__marionette_host_call_js", hostCall);
     runtime.globals.set("__marionette_post_packet_js", postPythonPacket);

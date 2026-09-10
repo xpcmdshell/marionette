@@ -15,6 +15,7 @@ from marionette.executors.deno import Pyodide
 from marionette.executors.local import LocalPython
 from marionette.redis_storage import RedisStorage
 from marionette.runtime import Runtime
+from marionette.sandbox import Sandbox
 from marionette.satellite import SatelliteServer
 from marionette.storage import FileStorage
 from marionette.tools import load_tool_providers
@@ -90,10 +91,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Executor startup deadline in seconds; defaults to 30 (local) or 120 (pyodide and microsandbox).",
     )
     serve.add_argument(
-        "--deno-executable", help="Pyodide executor Deno binary; defaults to 'deno'."
+        "--deno-executable",
+        help="Host Deno binary for Pyodide or Microsandbox; defaults to 'deno'.",
     )
     serve.add_argument(
-        "--deno-dir", type=Path, help="Deno cache directory for the Pyodide executor."
+        "--deno-dir", type=Path, help="Host Deno cache directory for Pyodide or Microsandbox."
+    )
+    serve.add_argument(
+        "--sandbox-fs",
+        choices=("vfs", "real"),
+        help=(
+            "Pyodide filesystem: private vfs (default) or real paths shared with native tools. "
+            "Real exposes the local host for Pyodide, only the VM for Microsandbox."
+        ),
+    )
+    serve.add_argument(
+        "--sandbox-network",
+        choices=("deny", "deps-only", "allow"),
+        help="Deno script network access; defaults to deny. Use deps-only for package downloads.",
+    )
+    serve.add_argument(
+        "--sandbox-commands",
+        choices=("deny", "allow"),
+        help="Deno script subprocess access; defaults to deny. Explicit tools are not restricted by this flag.",
     )
     serve.add_argument(
         "--microsandbox-image",
@@ -113,6 +133,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--microsandbox-network",
         choices=("public", "none"),
         help="Microsandbox guest network policy; defaults to 'public'.",
+    )
+    serve.add_argument(
+        "--microsandbox-workspace",
+        type=Path,
+        help="Source directory copied to each microVM's private tool workspace.",
+    )
+    serve.add_argument(
+        "--microsandbox-tool-factory",
+        help="Importable module:factory returning the microVM's ToolRegistry.",
+    )
+    serve.add_argument(
+        "--microsandbox-env",
+        action="append",
+        metavar="NAME",
+        help="Copy this named environment variable into each microVM. May be repeated.",
     )
     serve.add_argument("--auth-token")
     serve.add_argument("--insecure-local-dev", action="store_true")
@@ -154,25 +189,31 @@ def validate_serve_args(args: argparse.Namespace) -> None:
         raise ConfigError("--startup-timeout must be a finite positive number of seconds")
     local_flags = args.work_root is not None or args.python is not None
     deno_flags = args.deno_executable is not None or args.deno_dir is not None
+    sandbox_flags = any(
+        value is not None
+        for value in (args.sandbox_fs, args.sandbox_network, args.sandbox_commands)
+    )
     microsandbox_flags = (
         args.microsandbox_image is not None
         or args.microsandbox_cpus is not None
         or args.microsandbox_memory_mb is not None
         or args.microsandbox_network is not None
+        or args.microsandbox_workspace is not None
+        or args.microsandbox_tool_factory is not None
+        or args.microsandbox_env is not None
     )
     if args.executor == "pyodide" and local_flags:
         raise ConfigError(
             "--work-root and --python configure local Python workers and cannot be combined with --executor pyodide"
         )
-    if args.executor != "pyodide" and deno_flags:
+    if args.executor == "local" and deno_flags:
         raise ConfigError(
-            "--deno-executable and --deno-dir configure the Pyodide executor and cannot be combined with this executor"
+            "--deno-executable and --deno-dir require --executor pyodide or microsandbox"
         )
+    if args.executor == "local" and sandbox_flags:
+        raise ConfigError("--sandbox-* options require --executor pyodide or microsandbox")
     if args.executor != "microsandbox" and microsandbox_flags:
-        raise ConfigError(
-            "--microsandbox-image, --microsandbox-cpus, --microsandbox-memory-mb, and "
-            "--microsandbox-network require --executor microsandbox"
-        )
+        raise ConfigError("--microsandbox-* options require --executor microsandbox")
     if args.executor == "microsandbox":
         if local_flags:
             raise ConfigError(
@@ -182,18 +223,44 @@ def validate_serve_args(args: argparse.Namespace) -> None:
             raise ConfigError("--microsandbox-cpus must be a positive integer")
         if args.microsandbox_memory_mb is not None and args.microsandbox_memory_mb <= 0:
             raise ConfigError("--microsandbox-memory-mb must be a positive integer")
+        if args.microsandbox_tool_factory and args.tools:
+            raise ConfigError("--microsandbox-tool-factory owns tool configuration; omit --tools")
+        for name in args.microsandbox_env or ():
+            if name not in os.environ:
+                raise ConfigError(f"Guest environment variable is not set: {name}")
 
 
 def _executor_from_args(args: argparse.Namespace, work_root: Path) -> Any:
+    sandbox = Sandbox(
+        fs=args.sandbox_fs or "vfs",
+        network=args.sandbox_network or "deny",
+        commands=args.sandbox_commands or "deny",
+    )
     if args.executor == "pyodide":
         return Pyodide(
             deno_executable=args.deno_executable or "deno",
             deno_dir=args.deno_dir,
+            sandbox=sandbox,
             startup_timeout=120.0 if args.startup_timeout is None else args.startup_timeout,
         )
     if args.executor == "microsandbox":
         from marionette.executors.microsandbox import MicrosandboxPython
 
+        storage_root = args.storage_root or Path.cwd() / ".marionette-satellite"
+        base = storage_root / "workspace" if args.redis_url else storage_root
+        auto_tools = (base / "tools").expanduser().resolve()
+        tool_paths = (
+            ()
+            if args.microsandbox_tool_factory
+            else tuple(
+                dict.fromkeys(
+                    (
+                        *((auto_tools,) if auto_tools.is_dir() else ()),
+                        *(path.expanduser().resolve() for path in args.tools or ()),
+                    )
+                )
+            )
+        )
         return MicrosandboxPython(
             image=args.microsandbox_image or "python:3.13-slim",
             cpus=1 if args.microsandbox_cpus is None else args.microsandbox_cpus,
@@ -201,6 +268,13 @@ def _executor_from_args(args: argparse.Namespace, work_root: Path) -> Any:
                 1024 if args.microsandbox_memory_mb is None else args.microsandbox_memory_mb
             ),
             network=args.microsandbox_network or "public",
+            sandbox=sandbox,
+            workspace=args.microsandbox_workspace,
+            tools=tool_paths,
+            tool_factory=args.microsandbox_tool_factory,
+            env={name: os.environ[name] for name in args.microsandbox_env or ()},
+            deno_executable=args.deno_executable or "deno",
+            deno_dir=args.deno_dir,
             startup_timeout=120.0 if args.startup_timeout is None else args.startup_timeout,
         )
     return LocalPython(
@@ -221,12 +295,20 @@ async def serve(args: argparse.Namespace) -> None:
         for path in (candidate.expanduser().resolve() for candidate in (args.tools or ()))
         if path != auto_tool_path
     )
-    base_providers = tuple(load_tool_providers(auto_tool_path))
-    extra_providers = tuple(
-        provider for path in tool_paths for provider in load_tool_providers(path)
-    )
-    health_providers = base_providers + extra_providers
-    runtime = Runtime.from_base(base, storage=storage, tools=extra_providers)
+    if args.executor == "microsandbox":
+        runtime = Runtime(storage=storage)
+        tool_health = {"scope": "session"}
+    else:
+        base_providers = tuple(load_tool_providers(auto_tool_path))
+        extra_providers = tuple(
+            provider for path in tool_paths for provider in load_tool_providers(path)
+        )
+        health_providers = base_providers + extra_providers
+        runtime = Runtime.from_base(base, storage=storage, tools=extra_providers)
+        tool_health = {
+            "count": len(health_providers),
+            "namespaces": sorted({provider.namespace for provider in health_providers}),
+        }
 
     def executor_factory() -> Any:
         return _executor_from_args(args, work_root)
@@ -244,10 +326,7 @@ async def serve(args: argparse.Namespace) -> None:
             "workspace_id": args.workspace_id,
             "storage": "redis" if args.redis_url else "file",
             "executor": args.executor,
-            "tools": {
-                "count": len(health_providers),
-                "namespaces": sorted({provider.namespace for provider in health_providers}),
-            },
+            "tools": tool_health,
         },
     )
     try:

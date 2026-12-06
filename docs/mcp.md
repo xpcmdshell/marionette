@@ -6,7 +6,14 @@ Marionette exposes its Python interpreter, artifacts, workflows, and host tools 
 
 ## Connect over stdio
 
-Configure your coding agent to launch:
+Run directly with `uvx` (no local clone required):
+
+```bash
+uvx --from git+https://github.com/xpcmdshell/marionette.git \
+  marionette-mcp --executor local --base /absolute/path/to/workspace
+```
+
+Or invoke `marionette-mcp` directly when Marionette is installed in your environment:
 
 ```bash
 marionette-mcp --executor local --base /absolute/path/to/workspace
@@ -153,6 +160,8 @@ marionette-mcp \
 ```
 
 Installing packages can execute third-party code. This permission does not remove sandbox restrictions or bypass other host policies. It applies to both file and Redis storage, and cannot be set on a `--remote-url` bridge.
+
+To skip syncing pre-configured packages from `requirements.txt` on session startup (for example, when packages are already installed or when running locked Pyodide without network access), pass `--no-sync-deps`. This option applies only to local runtimes and cannot be combined with `--remote-url`.
 
 ## Start a fresh interpreter
 

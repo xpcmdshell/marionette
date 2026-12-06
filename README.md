@@ -8,8 +8,9 @@
 
 <p align="center">
   <a href="https://github.com/xpcmdshell/marionette/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/xpcmdshell/marionette/actions/workflows/ci.yml/badge.svg"></a>
-  <img alt="Python 3.13+" src="https://img.shields.io/badge/python-3.13%2B-0F766E">
-  <img alt="MCP &amp; Python SDK" src="https://img.shields.io/badge/interface-MCP%20%26%20Python%20SDK-0F766E">
+  <img alt="Python 3.13+" src="https://img.shields.io/badge/python-3.13%2B-2B5B84">
+  <img alt="MCP &amp; Python SDK" src="https://img.shields.io/badge/interface-MCP%20%26%20Python%20SDK-2B5B84">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-59636E"></a>
 </p>
 
 <p align="center">
@@ -25,6 +26,8 @@
 Marionette gives AI agents a persistent Python interpreter with top-level `await` and four built-in namespaces (`tools.*`, `artifacts.*`, `workflows.*`, `deps.*`). Instead of bouncing every intermediate tool result back through the model's context window, the agent writes Python to loop, filter, combine calls, persist outputs, and return a compact summary.
 
 Use it with any MCP-compatible coding agent or embed it directly in your own agent via the Python SDK.
+
+*Marionette is the successor to [py-code-mode](https://github.com/xpcmdshell/py-code-mode).*
 
 ## Why code mode
 
@@ -86,12 +89,11 @@ See the [Python getting-started guide](docs/getting-started.md) for installation
 
 ## Connect a coding agent (MCP)
 
-Point your coding agent at Marionette's stdio MCP server:
+Launch Marionette's stdio MCP server directly with `uvx` (no clone required):
 
 ```bash
-uv run --directory /absolute/path/to/marionette marionette-mcp \
-  --executor local \
-  --base /absolute/path/to/workspace
+uvx --from git+https://github.com/xpcmdshell/marionette.git \
+  marionette-mcp --executor local --base /absolute/path/to/workspace
 ```
 
 The agent receives `run_code`, `reset_session`, tool/artifact/workflow/dependency MCP tools, and a discoverable `marionette://docs/getting-started` resource. Streamable HTTP transport and `--executor pyodide` / `--executor microsandbox` are also supported.

@@ -496,3 +496,45 @@ def test_mcp_cli_rejects_retired_backend_factory_option() -> None:
             "cli_factory:create",
         )
     assert error.value.code == 2
+
+
+def test_mcp_cli_rejects_no_sync_deps_with_remote_url() -> None:
+    with pytest.raises(ConfigError, match="--no-sync-deps"):
+        validate_args(_parsed("--remote-url", "http://127.0.0.1:8080", "--no-sync-deps"))
+
+
+@pytest.mark.asyncio
+async def test_mcp_cli_no_sync_deps_skips_startup_package_sync(
+    tmp_path: Path, deno_cache_dir: Path
+) -> None:
+    base = tmp_path / "workspace"
+    base.mkdir()
+    # A locked Pyodide session cannot download packages; --no-sync-deps must let it start.
+    (base / "requirements.txt").write_text("packaging\n")
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[
+            "-m",
+            "marionette.cli.mcp",
+            "--executor",
+            "pyodide",
+            "--base",
+            str(base),
+            "--deno-executable",
+            os.environ.get("MARIONETTE_DENO", "deno"),
+            "--deno-dir",
+            str(deno_cache_dir),
+            "--no-sync-deps",
+        ],
+    )
+    async with (
+        stdio_client(params) as (reader, writer),
+        ClientSession(reader, writer) as client,
+    ):
+        await client.initialize()
+        executed = await client.call_tool("run_code", {"code": "6 * 7"})
+        listed = await client.call_tool("list_deps", {})
+
+    assert not executed.isError
+    assert _value(executed)["value"] == 42
+    assert _value(listed) == ["packaging"]

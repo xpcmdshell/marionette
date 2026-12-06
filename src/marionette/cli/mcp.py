@@ -37,6 +37,7 @@ REMOTE_INAPPLICABLE_FLAGS = (
     ("--venv-path", "venv_path"),
     ("--python", "python"),
     ("--startup-timeout", "startup_timeout"),
+    ("--no-sync-deps", "no_sync_deps"),
     ("--dangerously-allow-runtime-deps", "dangerously_allow_runtime_deps"),
     ("--deno-executable", "deno_executable"),
     ("--deno-dir", "deno_dir"),
@@ -117,6 +118,12 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Host-side code execution deadline in seconds; defaults to {TOOL_TIMEOUT_SECONDS:g}.",
     )
     add_executor_options(parser)
+    parser.add_argument(
+        "--no-sync-deps",
+        action="store_true",
+        default=None,
+        help="Skip syncing pre-configured dependencies when a local session starts.",
+    )
     parser.add_argument(
         "--dangerously-allow-runtime-deps",
         action="store_true",
@@ -294,7 +301,10 @@ async def _serve(args: argparse.Namespace) -> None:
         await runtime.start()
         executor = executor_from_args(args)
         server = create_mcp_server(
-            runtime, executor=executor, execution_timeout=args.execution_timeout
+            runtime,
+            executor=executor,
+            execution_timeout=args.execution_timeout,
+            sync_deps=args.no_sync_deps is not True,
         )
         await _serve_transport(server, args)
     finally:

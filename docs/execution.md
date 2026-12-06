@@ -2,7 +2,15 @@
 
 [Documentation](README.md)
 
-Marionette deliberately does not claim that every execution mode provides the same security boundary.
+Marionette deliberately does not claim that every execution mode provides the same security boundary. Your host `Runtime` owns durable storage (`artifacts`, `workflows`, `deps`) and policy middleware. On isolated VM and cloud backends (`MicrosandboxPython`, `ModalPython`, `SpritePython`), agent scripts run in Pyodide alongside a native tool host inside the same sandbox, while state calls return to your host `Runtime`. On local backends (`LocalPython`, `Pyodide`), tools run in the application process.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg">
+    <img alt="Marionette architecture: Host Runtime owns durable Storage while each isolated Session runs Pyodide scripts alongside a native Tool Host" src="assets/architecture-light.svg" width="100%">
+  </picture>
+</p>
 
 | Executor | Boundary and intended use |
 | --- | --- |
@@ -13,53 +21,11 @@ Marionette deliberately does not claim that every execution mode provides the sa
 | `ModalPython` | Deno/Pyodide scripts and native tools in an owned, disposable Modal CPU container. Deno restricts scripts; explicit tools have container authority. |
 | `SpritePython` | Deno/Pyodide scripts and native tools in an owned Sprite VM. Deno restricts scripts; explicit tools have VM authority. |
 
-A container around `SatelliteServer` can add deployment-level process and filesystem isolation. A deployment may choose gVisor or another container runtime, but Marionette does not ship a separate gVisor adapter. Choose `ModalPython` or `SpritePython` for a managed cloud sandbox rather than operating a satellite deployment yourself.
-
 Configure tools once with `Runtime(tools=ToolConfig.local(...))` for inline local providers,
 or use `ToolConfig.directory(...)` and `ToolConfig.factory(...)` for portable sources.
 Discover and call them through the open session's `session.tools` facade. The
 [tool configuration guide](capabilities.md#configure-tools) covers these choices, and
 [hosted runtimes](deployment.md) explains tool configuration when using `RemotePython`.
-
-## Custom executors
-
-An `Executor` supplies `startup_timeout`, `capabilities()`, and
-`open(*, tools: ToolConfig | None = None)`. Declare its `tool_host` to identify how
-Marionette should initialize tools:
-
-- `"application"`: Marionette loads the configuration in its own process and forwards
-  guest tool calls there, as with `LocalPython` and `Pyodide`.
-- `"executor"`: Marionette passes the portable configuration to `open(tools=...)`.
-  The executor provisions its native tool host and reports `"tool_host": "executor"`
-  in the worker's ready response.
-- `"remote"`: the endpoint is already configured by its operator, as with `RemotePython`.
-  An initiating Runtime cannot supply a second tool configuration.
-
-This declaration lets session construction reject local-only providers before opening
-a backend connection. Applications still supply their configuration only to `Runtime`.
-
-## Worker messages
-
-Internal worker messages use a MessagePack envelope containing only `type`, `id`, and a binary
-`payload`. The shared Python codec serializes request and response bodies into that payload.
-Executor transports and the satellite worker relay transfer packets unchanged. Deno reads the
-inbound envelope's routing fields, never the Python payload.
-
-`WorkerConnection.send(packet)` and `receive()` exchange complete, unframed `bytes`, not Python
-message dictionaries. Custom connections own transport framing and delivery, not value encoding.
-
-Custom connections must close if a send is interrupted: a stream containing an incomplete frame
-cannot safely carry the next request.
-
-Already-serialized data, including pickle, remains opaque bytes. Guest code may serialize and
-deserialize its own objects inside the interpreter; Marionette does not unpickle them on the host.
-
-## Large values
-
-Executors transfer binary values directly, without base64 overhead. Each serialized message body
-must fit in MessagePack's binary field (at most `2**32 - 1` bytes) and in memory at both endpoints.
-Retaining large results or leaving output events unconsumed also retains their data.
-Output events may contain partial lines or combine multiple writes.
 
 ## Local Python environment ownership
 
@@ -142,10 +108,9 @@ on the application host:
 pip install 'marionette[microsandbox]'
 ```
 
-Microsandbox must be able to start local microVMs. macOS requires Apple Silicon, and Linux requires
-KVM access. Windows support is a preview and this integration has not been tested on Windows.
-The SDK backend must resolve to local. Cloud selection fails before provisioning; no cloud account
-or host filesystem mount is required.
+Microsandbox runs local microVMs on macOS (Apple Silicon) and Linux (KVM). The SDK backend must
+resolve to local; cloud selection fails before provisioning, and no cloud account or host
+filesystem mount is required.
 
 ```python
 import asyncio
@@ -225,6 +190,7 @@ def system_name() -> str:
 def make_tools() -> ToolRegistry:
     return ToolRegistry(
         [PythonToolProvider(namespace="machine", functions={"system_name": system_name})],
+        (),
     )
 ```
 
@@ -397,16 +363,6 @@ account connectivity can prevent destruction. In that case, use the Sprite provi
 SDK to find Sprites with the `marionette-` name prefix and destroy only the affected Sprite.
 Cleanup errors include its name. An open worker connection may keep its Sprite active between calls.
 
-Live verification is opt-in and creates billable Sprites:
-
-```bash
-MARIONETTE_RUN_SPRITE_E2E=1 uv run --extra sprites --extra testing pytest -q \
-  tests/test_sprite_executor.py tests/test_cloud_frontends.py
-```
-
-`SPRITE_TOKEN` must be set for this command. Tests exercise execution, backend-local tools,
-frontend/session isolation, and resource cleanup against the real service.
-
 ## Choose native or restricted local execution
 
 Native trusted execution and Pyodide are intentionally separate choices:
@@ -428,6 +384,39 @@ async with restricted:
 
 Package downloads require separate network permission. For a Pyodide session that needs approved dependencies, use `Sandbox(network="deps-only")`; `Sandbox.locked()` does not allow package downloads. An unsuccessful installation is reported as a failure, not as an installed package.
 
-Pyodide shares its runtime cache across sessions when `deno_dir` is supplied, but restricted guests
-cannot modify it. Downloaded guest packages use a private cache removed when the session closes.
-Only reuse runtime caches you trust; discard caches exposed to untrusted code by older versions.
+Pyodide shares its runtime cache across sessions when `deno_dir` is supplied, while keeping
+restricted guests from modifying it. Downloaded guest packages use a private per-session cache
+removed when the session closes. Only reuse runtime caches you trust.
+
+## Extending Marionette: custom executors and wire transport
+
+An `Executor` supplies `startup_timeout`, `capabilities()`, and
+`open(*, tools: ToolConfig | None = None)`. Declare its `tool_host` to identify how
+Marionette should initialize tools:
+
+- `"application"`: Marionette loads the configuration in its own process and forwards
+  guest tool calls there, as with `LocalPython` and `Pyodide`.
+- `"executor"`: Marionette passes the portable configuration to `open(tools=...)`.
+  The executor provisions its native tool host and reports `"tool_host": "executor"`
+  in the worker's ready response.
+- `"remote"`: the endpoint is already configured by its operator, as with `RemotePython`.
+  An initiating Runtime cannot supply a second tool configuration.
+
+This declaration lets session construction reject local-only providers before opening
+a backend connection. Applications still supply their configuration only to `Runtime`.
+
+### Worker messages and large values
+
+Internal worker messages use a MessagePack envelope containing only `type`, `id`, and a binary
+`payload`. Executor transports and the satellite worker relay transfer packets unchanged, and
+Deno reads only `type` and `id` for routing. Already-serialized data, including pickle, remains
+opaque bytes and is never unpickled on the host.
+
+`WorkerConnection.send(packet)` and `receive()` exchange complete, unframed `bytes`. Custom
+connections own transport framing and delivery, and must close if a send is interrupted so an
+incomplete frame cannot corrupt a later request.
+
+Binary values transfer directly without base64 overhead. Each serialized message body must fit
+in MessagePack's binary field (at most `2**32 - 1` bytes) and in memory at both endpoints.
+Retaining large results or leaving output events unconsumed also retains their data.
+Output events may contain partial lines or combine multiple writes.

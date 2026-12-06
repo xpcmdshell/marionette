@@ -15,6 +15,20 @@ Inside a session, agent code can call configured CLI, HTTP, MCP, or Python tools
 
 Each execution host mediates its capabilities. Applications can add Runtime middleware for code and storage operations, and configure providers together with tool policy through `ToolConfig`. See [execution environments](execution.md) before choosing a boundary.
 
+## Install
+
+Marionette requires Python 3.13 or newer. Install the core package plus any optional extras you need:
+
+| Extra | Adds |
+| --- | --- |
+| `marionette` | Core runtime, `LocalPython`, `Pyodide`, MCP server, `SatelliteServer`, `RuntimeClient`, CLI tools |
+| `marionette[redis]` | Shared `RedisStorage` for artifacts, workflows, dependencies, and vector indexes |
+| `marionette[microsandbox]` | Local per-session microVMs via `MicrosandboxPython` (also requires Deno 2.9.6) |
+| `marionette[modal]` | Managed Modal CPU sandboxes via `ModalPython` |
+| `marionette[sprites]` | Ephemeral Sprite VMs via `SpritePython` |
+| `marionette[semantic]` | Local sentence-transformer embeddings for `EmbeddingWorkflowSearch` |
+| `marionette[copilot]` | GitHub Copilot SDK agent example (`examples/copilot_sdk_agent/`) |
+
 ## Run the quickstart
 
 The executable quickstart creates a declarative tool and uses the public Runtime and Session API. Run this command from the repository root:
@@ -23,12 +37,7 @@ The executable quickstart creates a declarative tool and uses the public Runtime
 uv run python examples/quickstart.py --workspace .marionette
 ```
 
-Every session names its executor explicitly.
-
-For an ephemeral VM with restricted Python scripts and native tools, install `marionette[sprites]`, set
-`SPRITE_TOKEN`, then choose `SpritePython()` for the session. Sprite CLI login does not configure
-the SDK environment automatically. See [execution environments](execution.md#run-python-in-an-owned-sprite)
-for setup, client injection, lifecycle, and network boundaries.
+Every session names its executor explicitly. To run the same patterns inside a local microVM, Modal sandbox, or Sprite VM instead of `LocalPython`, see [execution environments](execution.md) and [Modal sandboxes](modal.md).
 
 ## Reuse one interpreter across executions
 

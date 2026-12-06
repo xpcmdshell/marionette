@@ -83,7 +83,7 @@ intend to disclose.
 Explicit `env` values are injected at sandbox startup, not baked into image layers.
 Application middleware still governs code and storage operations, but not container-local tools.
 
-## Dependencies and migration from native scripts
+## Script packages vs. image packages
 
 Agent code runs in Pyodide, not native CPython. Native extension and threading limitations apply
 to scripts, but not to native tools. Image-installed Python packages are for tools, not script
@@ -93,21 +93,12 @@ imports. See [thread behavior](runtime.md#thread-behavior-by-executor).
 need `Sandbox(network="deps-only")` or `"allow"`. `sync_deps=False` skips synchronization; it does
 not expose the image's native packages to scripts.
 
-Marionette builds its pinned Deno/Pyodide runtime and native host dependencies into the image.
-Builds need package-download access, independently of script permissions. Deno is not required
-on the application machine.
+Marionette builds its pinned Deno/Pyodide runtime and native host dependencies into a cached base
+image layer ahead of session workspace and tool files. Image builds need package-download access,
+independently of script permissions. Deno is not required on the application machine.
 
 ## Authentication and persistent state
 
 Authentication uses the host's standard Modal SDK configuration. You can pass a caller-owned `modal.Client` through `client=`; Marionette does not close that client or forward host credentials into the guest. Sandbox-local files disappear with the sandbox; use `artifacts.*` and `workflows.*` for state that must survive replacing it.
 
 The host connects to the worker over an authenticated WebSocket using a Modal Connect Token. The channel carries the same framed MessagePack packets as other remote workers, without routing bulk data through Modal's execution logs. The worker relay accepts one owner connection and exits when that connection closes; the host remains responsible for confirming sandbox termination.
-
-## Live acceptance tests
-
-Live acceptance tests use billable CPU sandboxes and are opt-in. Run this command from the repository root:
-
-```bash
-MARIONETTE_RUN_MODAL_E2E=1 uv run --extra modal --extra testing pytest -q \
-  tests/test_modal_executor.py tests/test_cloud_frontends.py
-```

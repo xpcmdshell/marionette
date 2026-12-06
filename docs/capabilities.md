@@ -144,6 +144,8 @@ marionette-tools validate .marionette/tools
 marionette-tools inspect .marionette/tools
 ```
 
+See [declarative tool definitions](tool-definitions.md) for the complete YAML/JSON schema for CLI, HTTP, and MCP tools.
+
 ## Manage dependencies
 
 Opening a session provisions configured dependencies automatically. With the default `sync_deps=True`, Marionette runs `deps.sync()` in the interpreter, bounded by the executor's startup deadline. Pass `sync_deps=False` when packages are already installed or the executor has no package egress.
@@ -232,9 +234,53 @@ storage = RedisStorage(
 runtime = Runtime(storage=storage)
 ```
 
-Artifacts, workflows, dependency state, and vector indexes then use the configured storage backend. State promotion remains available through `marionette-store`.
+Artifacts, workflows, dependency state, and vector indexes then use the configured storage backend.
+
+### Promote and inspect workspaces with `marionette-store`
+
+Use `marionette-store` to copy, diff, inspect, or pull workflows, artifacts, dependencies, and tool definitions between local file workspaces and Redis:
+
+```bash
+# Promote a local workspace into Redis
+marionette-store bootstrap \
+  --source .marionette \
+  --target redis://localhost:6379/0 \
+  --redis-prefix marionette \
+  --workspace-id team-a \
+  --type all
+
+# Inspect or compare state
+marionette-store list --target redis://localhost:6379/0 --redis-prefix marionette --workspace-id team-a
+marionette-store diff --source .marionette --target redis://localhost:6379/0 --redis-prefix marionette --workspace-id team-a
+```
 
 See [deployment](deployment.md) for hosted and shared-runtime guidance.
+
+## Semantic workflow search
+
+By default, `WorkflowLibrary` uses keyword search (`KeywordWorkflowSearch`). For semantic retrieval over workflow descriptions and metadata, install `marionette[semantic]` and pass `EmbeddingWorkflowSearch`:
+
+```python
+from marionette import (
+    EmbeddingWorkflowSearch,
+    MemoryVectorStore,
+    MemoryWorkflowStore,
+    Runtime,
+    SentenceTransformerEmbedder,
+    WorkflowLibrary,
+)
+
+library = WorkflowLibrary(
+    store=MemoryWorkflowStore(),
+    search=EmbeddingWorkflowSearch(
+        embedder=SentenceTransformerEmbedder("bge-small"),
+        vector_store=MemoryVectorStore(),
+    ),
+)
+runtime = Runtime(workflows=library)
+```
+
+`FileStorage` and `RedisStorage` also provide durable vector stores via `storage.vector_store()`.
 
 ## Apply policy and audit middleware
 
@@ -242,10 +288,35 @@ Use Runtime `middleware` for code execution and application-host operations such
 storage. Configure local tool policy alongside providers with
 `ToolConfig.local(providers, middleware=[...])`. For a portable Python factory, put the tool
 middleware on its returned `ToolRegistry`, so it runs with the providers and covers both
-script calls and direct `session.tools` calls.
+script calls and direct `session.tools` calls:
+
+```python
+from marionette import (
+    AuditLog,
+    PolicyDecision,
+    PythonToolProvider,
+    Runtime,
+    ToolConfig,
+    policy_middleware,
+)
+
+audit = AuditLog()
+
+def evaluate(request, context):
+    if request.name == "ops.secret":
+        return PolicyDecision.deny("Restricted tool", rule="no-secrets")
+    return PolicyDecision.allow(rule="allow-ops")
+
+runtime = Runtime(
+    tools=ToolConfig.local(
+        [PythonToolProvider(namespace="ops", functions={"status": status, "secret": secret})],
+        middleware=[policy_middleware(evaluate, audit_log=audit)],
+    )
+)
+```
 
 Runtime middleware also covers application-local tool operations, but it does not intercept
 tools inside a VM/container. A denial is returned as structured
 `ErrorInfo(kind="policy_denied", ...)` rather than hidden behind a transport-specific exception.
 
-Run [`examples/production_policy.py`](../examples/production_policy.py) from the repository root for an example of tool policy, explicit session lifetime, and audit evidence.
+Run [`examples/production_policy.py`](../examples/production_policy.py) from the repository root for a complete runnable policy and audit example.

@@ -1,25 +1,44 @@
-# Marionette
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.svg">
+    <img alt="Marionette: Python code mode for agents" src="docs/assets/hero-light.svg" width="100%">
+  </picture>
+</p>
 
-**Python code mode for agents.**
+<p align="center">
+  <a href="https://github.com/xpcmdshell/marionette/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/xpcmdshell/marionette/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="Python 3.13+" src="https://img.shields.io/badge/python-3.13%2B-0F766E">
+  <img alt="MCP &amp; Python SDK" src="https://img.shields.io/badge/interface-MCP%20%26%20Python%20SDK-0F766E">
+</p>
 
-Marionette gives agents Python code mode: write Python to orchestrate tools,
-explore results in a persistent interpreter, and save workflows that encode
-repeatable processes.
+<p align="center">
+  <a href="docs/README.md">Documentation</a> |
+  <a href="#quickstart">Quickstart</a> |
+  <a href="#connect-a-coding-agent-mcp">MCP Setup</a> |
+  <a href="#use-the-python-sdk">Python SDK</a> |
+  <a href="examples/">Examples</a>
+</p>
 
-Use it with your coding agent over MCP or integrate it with your custom agent
-through the Python SDK.
+---
 
-[Documentation](docs/README.md) · [Try it](#try-it) · [Connect your agent](#connect-your-agent) · [Examples](examples/)
+Marionette gives AI agents a persistent Python interpreter with top-level `await` and four built-in namespaces (`tools.*`, `artifacts.*`, `workflows.*`, `deps.*`). Instead of bouncing every intermediate tool result back through the model's context window, the agent writes Python to loop, filter, combine calls, persist outputs, and return a compact summary.
 
-## Tools become code
+Use it with any MCP-compatible coding agent or embed it directly in your own agent via the Python SDK.
 
-An agent can combine tool calls, loops, and data processing in one execution,
-then return a useful result instead of passing every intermediate step back to
-the model.
+## Why code mode
 
-For example, an agent investigating a failed build could collect logs and related
-issues across your CI and issue tracker. With those tools configured, the code
-might look like this:
+Calling one tool per model turn multiplies round trips and copies every intermediate payload into the context window, raising both latency and token usage. In Marionette, the model writes one async Python block that calls tools, loops and collates outputs in a persistent interpreter, saves full results as artifacts, and returns only the final summary.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/code-mode-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/code-mode-light.svg">
+    <img alt="Shape comparison: multi-turn tool-call loop versus single-turn Marionette code mode" src="docs/assets/code-mode-light.svg" width="100%">
+  </picture>
+</p>
+
+For example, with CI and issue-tracker tools configured (illustrative), an agent investigating failed builds writes one script:
 
 ```python
 jobs = await tools.ci.failed_jobs(project="checkout")
@@ -33,15 +52,13 @@ await artifacts.save("ci/investigation.json", report)
 {"failed_jobs": len(report), "report": "ci/investigation.json"}
 ```
 
-The CI and issue-tracker tools here are illustrative. Marionette exposes your
-Python functions, CLI commands, HTTP endpoints, and MCP tools as async bindings.
-The agent can keep the full investigation in an artifact and return just the
-summary it needs.
+Full logs and intermediate payloads stay in interpreter memory or durable artifacts; only the final summary returns to the model.
 
-## Try it
+---
 
-The quickstart uses the unsandboxed Python subprocess backend.
-With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed:
+## Quickstart
+
+Requires Python 3.13+ and [uv](https://docs.astral.sh/uv/getting-started/installation/). Run the local quickstart from a clone:
 
 ```bash
 git clone https://github.com/xpcmdshell/marionette.git
@@ -49,27 +66,27 @@ cd marionette
 uv run python examples/quickstart.py --workspace .marionette
 ```
 
-It calls a tool, creates and invokes a workflow, and saves an artifact. The result
-includes:
+It runs an unsandboxed local Python session that calls a declarative CLI tool, creates and invokes a workflow, and saves an artifact:
 
 ```json
 {
-  "slug": "hello-docs",
-  "workflow": "quickstart:hello-docs",
   "artifact": {
     "slug": "hello-docs",
     "workflow": "quickstart:hello-docs"
   },
-  "deps": ["packaging"]
+  "deps": ["packaging"],
+  "slug": "hello-docs",
+  "workflow": "quickstart:hello-docs"
 }
 ```
 
-The workspace is yours to keep. See the [Python getting-started guide](docs/getting-started.md)
-for a walkthrough of the runtime and session APIs.
+See the [Python getting-started guide](docs/getting-started.md) for installation extras and full SDK walkthroughs.
 
-## Connect your agent
+---
 
-Configure your coding agent to launch this MCP server over stdio:
+## Connect a coding agent (MCP)
+
+Point your coding agent at Marionette's stdio MCP server:
 
 ```bash
 uv run --directory /absolute/path/to/marionette marionette-mcp \
@@ -77,32 +94,59 @@ uv run --directory /absolute/path/to/marionette marionette-mcp \
   --base /absolute/path/to/workspace
 ```
 
-The agent gets `run_code`, a persistent Python interpreter with top-level `await`,
-and a discoverable guide to the available namespaces.
+The agent receives `run_code`, `reset_session`, tool/artifact/workflow/dependency MCP tools, and a discoverable `marionette://docs/getting-started` resource. Streamable HTTP transport and `--executor pyodide` / `--executor microsandbox` are also supported.
 
-[Agent setup and MCP configuration →](docs/mcp.md)
+See [MCP setup and flags](docs/mcp.md).
 
-## Keep results, not just interpreter state
+## Use the Python SDK
 
-The interpreter is persistent, much like IPython. Artifacts keep results across
-sessions and give agents a place to store data, reports, and generated files.
+Open a `Runtime` for durable state and tool configuration, then open an explicit `Session` on your chosen executor. Borrow the session as a callable agent tool with `session.as_tool()`:
+
+```python
+import asyncio
+from marionette import LocalPython, Runtime
+
+
+async def main() -> None:
+    async with Runtime() as runtime:
+        async with runtime.session(executor=LocalPython()) as session:
+            python_tool = session.as_tool()
+            await python_tool(code="values = [10, 20, 30]")
+            result = await python_tool(code="sum(values)")
+            print(result["value"])  # 60
+
+
+asyncio.run(main())
+```
+
+See the [Python SDK guide](docs/getting-started.md) and the [Copilot SDK example](examples/copilot_sdk_agent/).
+
+---
+
+## Core capabilities
+
+### Configure tools once (`ToolConfig`)
+
+Expose Python functions, CLI commands, HTTP endpoints, or external MCP servers as async `tools.*` bindings. Choose the source matching where your sessions run:
+
+- **`ToolConfig.local(providers, middleware=...)`** for inline Python callables on local executors.
+- **`ToolConfig.directory("./tools")`** for declarative YAML/JSON tool definitions (portable across local, VM, and cloud executors).
+- **`ToolConfig.factory("module:make_tools")`** for a Python factory returning a `ToolRegistry` inside the execution host.
+
+See [Tool configuration](docs/capabilities.md#configure-tools) and the [Declarative tool schema](docs/tool-definitions.md).
+
+### Persist results as artifacts
+
+Interpreter globals live for one session. Save structured data, text, or files to durable storage (local files or Redis) and search metadata with glob patterns without loading full contents into context:
 
 ```python
 await artifacts.save("reports/investigation.json", report)
 await artifacts.search(pattern="reports/**/*.json")
 ```
 
-Artifacts can hold structured data, text, or file bytes. Search returns metadata,
-so the agent can choose what to load rather than pull every saved result into
-context.
+### Turn working scripts into versioned workflows
 
-[Artifacts, tools, and storage →](docs/capabilities.md)
-
-## Turn a working process into a workflow
-
-Save a multi-step operation once, then invoke it with new inputs. For example,
-a deployment check could combine release information and monitoring data using
-your own tool bindings:
+Save repeatable multi-step operations as named, parameterized workflows that any later session can search and invoke:
 
 ```python
 await workflows.create(
@@ -120,48 +164,45 @@ await workflows.create(
 await workflows.invoke("check_release", service="checkout")
 ```
 
-Workflows are discoverable and versioned, and can call other workflows. The agent
-can find and reuse a process instead of reconstructing it from conversation history.
+See [Artifacts, workflows, storage, and policy](docs/capabilities.md).
 
-[Workflow and namespace reference →](docs/capabilities.md)
+---
 
-## Bring your own agent framework
+## Architecture and execution environments
 
-The Python SDK exposes an open session as a callable tool. Your application owns
-its lifetime; the adapter uses the same persistent interpreter.
+Your application's `Runtime` owns durable storage (`artifacts`, `workflows`, `deps`) and policy middleware. On isolated VM and cloud executors (`MicrosandboxPython`, `ModalPython`, `SpritePython`), each session runs agent scripts in Pyodide and executes explicit tools natively inside that same sandbox, while state calls return to your host `Runtime` so committed outputs survive when a session ends. On local executors (`LocalPython`, `Pyodide`), tools run in your host process instead.
 
-```python
-import asyncio
-from marionette import LocalPython, Runtime
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
+    <img alt="Marionette architecture: Host Runtime owns durable Storage while each isolated Session runs Pyodide scripts alongside a native Tool Host" src="docs/assets/architecture-light.svg" width="100%">
+  </picture>
+</p>
 
-async def main():
-    async with Runtime() as runtime:
-        async with runtime.session(executor=LocalPython()) as session:
-            python_tool = session.as_tool()
-            await python_tool(code="values = [10, 20, 30]")
-            result = await python_tool(code="sum(values)")
-            print(result["value"])  # 60
+| Executor | Where scripts run | Where tools run | Best for |
+| --- | --- | --- | --- |
+| `LocalPython` | Native Python subprocess | Application process | Trusted local automation and development |
+| `Pyodide` | Local Deno/Pyodide sandbox | Application process | Local script restrictions without VM overhead |
+| `MicrosandboxPython` | Deno/Pyodide in a fresh local microVM | Native `tool_host` inside the microVM | Strong local per-session isolation (Apple Silicon / Linux KVM) |
+| `ModalPython` | Deno/Pyodide in an owned Modal container | Native `tool_host` inside the container | Managed cloud sandboxes with custom images |
+| `SpritePython` | Deno/Pyodide in an owned Sprite VM | Native `tool_host` inside the Sprite | Ephemeral cloud VMs with explicit setup commands |
+| `RemotePython` / `RuntimeClient` | Hosted `SatelliteServer` worker | Satellite operator's configured backend | Shared multi-session or containerized deployments |
 
-asyncio.run(main())
-```
+See [Execution environments](docs/execution.md), [Modal sandboxes](docs/modal.md), and [Hosted runtimes](docs/deployment.md).
 
-[SDK guide](docs/getting-started.md) · [Copilot SDK example](examples/copilot_sdk_agent/)
+---
 
-## Choose where code runs
+## Documentation
 
-Choose the backend that fits your setup: an unsandboxed Python subprocess,
-Deno/Pyodide for restricted local execution, Microsandbox for a fresh local microVM
-containing each job's scripts and native tools, or managed cloud and satellite executors.
-
-Tool composition, artifacts, and workflows use the same APIs across backends.
-The execution guides explain where tools run, package support, and each backend's isolation model.
-
-[Execution environments](docs/execution.md) · [Modal](docs/modal.md) · [Hosted runtimes](docs/deployment.md)
-
-## Learn more
-
-- [Getting started](docs/getting-started.md) — build an application with the Python SDK.
-- [Coding-agent setup](docs/mcp.md) — MCP connections, dependency permissions, and session controls.
-- [Runtime lifecycle](docs/runtime.md) — streaming, results, errors, and concurrency.
-- [Capabilities and storage](docs/capabilities.md) — tools, workflows, artifacts, dependencies, and policy.
-- [Examples](examples/) — runnable SDK, agent integration, policy, and deployment examples.
+| Guide | Covers |
+| --- | --- |
+| [Getting started](docs/getting-started.md) | Installation extras, `Runtime`, `Session`, inline tools, artifacts, `as_tool()` |
+| [MCP setup](docs/mcp.md) | Coding-agent stdio/HTTP setup, timeouts, runtime dependency opt-in, session resets |
+| [Capabilities & storage](docs/capabilities.md) | `ToolConfig`, artifacts, workflows, dependencies, Redis, policy middleware, `marionette-store` |
+| [Declarative tool definitions](docs/tool-definitions.md) | YAML/JSON schemas for CLI, HTTP, and MCP tools plus `marionette-tools` |
+| [Runtime lifecycle](docs/runtime.md) | Streaming, `RunError`, cancellation, concurrency, Pyodide thread behavior, logging |
+| [Execution environments](docs/execution.md) | `LocalPython`, `Pyodide`, `MicrosandboxPython`, `SpritePython`, `Sandbox(fs=...)`, custom executors |
+| [Modal sandboxes](docs/modal.md) | Modal setup, custom images, secrets, and lifecycle cleanup |
+| [Hosted runtimes](docs/deployment.md) | `SatelliteServer`, `RuntimeClient`, `RemotePython`, and container deployment |
+| [Examples](examples/) | Runnable quickstart, policy/audit, Copilot SDK agent, and Docker Compose + Redis |

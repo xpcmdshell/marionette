@@ -97,4 +97,14 @@ By contrast, `session.cancel()` and host-enforced execution deadlines terminate 
 
 Choose native Python, locally or in a remote native worker, for workflows or libraries that require real threading. Marionette does not emulate threads in Pyodide. See [Pyodide's platform limitations](https://pyodide.org/en/0.29.3/usage/wasm-constraints.html).
 
+## Logging
+
+Marionette attaches a `logging.NullHandler()` to the `marionette` logger so it produces no log output unless your application configures logging. To capture diagnostic records (for example, `SatelliteServer` worker startup failures under `marionette.satellite`), configure a handler and level on the `marionette` logger:
+
+```python
+import logging
+
+logging.getLogger("marionette").setLevel(logging.INFO)
+```
+
 See [execution environments and capability boundaries](execution.md) when choosing an executor.

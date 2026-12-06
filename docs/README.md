@@ -21,6 +21,8 @@ configuration behind the examples on the project landing page.
   results, failures, cancellation, and concurrency.
 - [Capabilities and storage](capabilities.md): tool providers, workflows, artifacts,
   dependencies, Redis storage, policy, and audit.
+- [Declarative tool definitions](tool-definitions.md): YAML/JSON schemas for CLI, HTTP,
+  and MCP tools plus `marionette-tools` validation.
 - [Agent integrations](integrations.md): the Copilot SDK example and its supported
   execution modes.
 

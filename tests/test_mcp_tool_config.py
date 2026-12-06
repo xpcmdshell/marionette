@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from marionette import LocalPython, MCPToolProvider, Runtime, load_tool_providers
+from marionette import LocalPython, MCPToolProvider, Runtime, ToolConfig, load_tool_providers
 
 
 def _free_port() -> int:
@@ -100,7 +100,7 @@ tags: [web, search]
 """.strip()
     )
 
-    runtime = Runtime(tools=load_tool_providers(tools_path))
+    runtime = Runtime(tools=ToolConfig.directory(tools_path))
 
     async with runtime:
         async with runtime.session(
@@ -193,7 +193,7 @@ tags: [remote]
 """.strip()
         )
 
-        runtime = Runtime(tools=load_tool_providers(tools_path))
+        runtime = Runtime(tools=ToolConfig.directory(tools_path))
 
         async with runtime:
             async with runtime.session(
@@ -268,7 +268,7 @@ if __name__ == "__main__":
 """.strip()
     )
     provider = MCPToolProvider.stdio("math", sys.executable, [str(server)], timeout=15)
-    runtime = Runtime(tools=[provider])
+    runtime = Runtime(tools=ToolConfig.local([provider]))
 
     async with runtime:
         async with runtime.session(
@@ -332,7 +332,7 @@ if __name__ == "__main__":
             headers={"x-test": "marionette"},
             timeout=15,
         )
-        runtime = Runtime(tools=[provider])
+        runtime = Runtime(tools=ToolConfig.local([provider]))
 
         async with runtime:
             async with runtime.session(

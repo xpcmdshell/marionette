@@ -26,6 +26,10 @@ The task exercises real capabilities:
 - scoped streaming and serialized `RunResult` events; and
 - explicit runtime, session, worker, and provider cleanup.
 
+The Runtime uses `ToolConfig.local` to keep its inline Python function, CLI and HTTP providers,
+and audit middleware together. The first session initializes the shared registry; the Runtime
+closes its providers after its sessions have closed.
+
 Startup order is validate-first: arguments are checked before the runbook server,
 storage, or Runtime are allocated, and any failure tears down what was already
 started. When Copilot reports a terminal session event — `SessionErrorData`,
@@ -65,17 +69,13 @@ The agent is instructed to use only `marionette_python`; it must fetch incidents
 a runbook, call the CLI slugifier, save artifacts, create and invoke a workflow, and
 report the resulting evidence.
 
-## Remote worker versus hosted Runtime
+## Use a hosted Runtime
 
-The example keeps these choices separate:
-
-- `--worker-url` constructs a local `Runtime` with local tools, storage, and policy,
-  then gives each Runtime session a `RemotePython` executor. Only the interpreter
-  runs through the authenticated worker channel; host capabilities remain owned by
-the initiating process.
-- `--remote-url` uses `RuntimeClient.connect` and opens a session on a hosted Runtime.
-  The hosted process owns tools, storage, policy, and worker creation. No local
-  providers or storage are silently mixed into this mode.
+Local mode creates a `Runtime` with the example's tools, storage, and audit middleware.
+For remote execution, `--remote-url` uses `RuntimeClient.connect` and opens a session on a
+hosted Runtime. The server owns the incident providers, runbook server, storage, policy,
+and interpreter creation. Host-side tool discovery and calls use the open session's
+`session.tools` facade.
 
 Start the example's authenticated server in one terminal:
 
@@ -97,19 +97,12 @@ uv run --extra copilot python examples/copilot_sdk_agent/agent.py \
   --smoke
 ```
 
-To exercise only the remote worker boundary while retaining local host ownership,
-keep the server running and use its worker channel:
+Hosted operations require the bearer token. Session cancellation, timeout, and process cleanup
+happen through the explicit session lifetime; a timed-out session is not silently reset and reused.
 
-```bash
-uv run --extra copilot python examples/copilot_sdk_agent/agent.py \
-  --worker-url http://127.0.0.1:8765 \
-  --auth-token "$MARIONETTE_AUTH_TOKEN" \
-  --smoke
-```
-
-The worker endpoint is authenticated. Session cancellation, timeout, and process
-cleanup happen when the explicit session context exits; a timed-out session is not
-silently reset and reused.
+The separate raw `RemotePython` API is for worker deployments where the satellite operator
+configures backend-native tools. See [remote worker configuration](../../docs/deployment.md#configure-tools-for-remote-workers).
+This example's inline callables and local runbook server use the hosted Runtime path.
 
 ## Container satellite + Redis persistence
 
@@ -132,7 +125,6 @@ uv run --extra copilot --extra redis \
 ```
 
 For Docker Compose and a ready Redis service, see
-`examples/hosted_deployment/`. `/health` is the public health probe; Runtime and
-worker operations require the bearer token. No vendor-specific executor is implied:
-container or gVisor isolation is a deployment decision around the server, not an
-adapter supplied by this example.
+`examples/hosted_deployment/`. `/health` is the public health probe; Runtime operations
+require the bearer token. No vendor-specific executor is implied: container or gVisor
+isolation is a deployment decision around the server, not an adapter supplied by this example.

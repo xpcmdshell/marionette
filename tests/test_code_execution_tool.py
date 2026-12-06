@@ -12,6 +12,7 @@ from marionette import (
     PythonToolProvider,
     Runtime,
     SessionClosedError,
+    ToolConfig,
 )
 from marionette.agent_tool import serialize_run_result
 
@@ -31,8 +32,10 @@ async def test_runtime_as_tool_exposes_framework_neutral_callable_with_persisten
         return await call_next(request, context)
 
     runtime = Runtime(
-        tools=[PythonToolProvider(namespace="math", functions={"double": double})],
-        tool_middleware=[audit_middleware],
+        tools=ToolConfig.local(
+            [PythonToolProvider(namespace="math", functions={"double": double})],
+            middleware=[audit_middleware],
+        ),
     )
 
     async with runtime:

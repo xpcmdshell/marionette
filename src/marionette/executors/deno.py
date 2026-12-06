@@ -7,7 +7,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar, Literal
 
 from marionette.executors._process import _terminate_process
 from marionette.executors.base import (
@@ -15,18 +15,23 @@ from marionette.executors.base import (
     WorkerConnection,
 )
 from marionette.sandbox import Sandbox
+from marionette.tool_config import ToolConfig
 
 
 @dataclass(frozen=True, slots=True)
 class Pyodide:
     """Open a Deno/Pyodide worker; host operations stay in Runtime."""
 
+    tool_host: ClassVar[Literal["application"]] = "application"
+
     deno_executable: str = "deno"
     deno_dir: Path | None = None
     sandbox: Sandbox = Sandbox.locked()
     startup_timeout: float = 120.0
 
-    async def open(self) -> WorkerConnection:
+    async def open(self, *, tools: ToolConfig | None = None) -> WorkerConnection:
+        if tools is not None:
+            raise ValueError("Pyodide tools must be configured on Runtime, not executor.open()")
         if self.sandbox.fs == "real" and os.name == "nt":
             raise RuntimeError("Pyodide's real filesystem mode requires a POSIX execution host")
         executable = Path(self.deno_executable)

@@ -21,10 +21,10 @@ from marionette import (
     LocalPython,
     PythonToolProvider,
     RedisStorage,
-    RemotePython,
     Runtime,
     RuntimeClient,
     SatelliteServer,
+    ToolConfig,
 )
 from marionette.results import collect_events
 
@@ -202,17 +202,10 @@ class RunbookServer:
 async def build_resources(
     *,
     workspace: Path,
-    auth_token: str | None,
     redis_url: str | None,
     redis_prefix: str,
     workspace_id: str,
-    worker_url: str | None = None,
 ) -> ExampleResources:
-    # Validate configuration before allocating any server or storage so an
-    # invalid combination cannot leave partial startup behind.
-    if worker_url is not None and auth_token is None:
-        raise ValueError("--auth-token or MARIONETTE_AUTH_TOKEN is required with --worker-url")
-
     audit_log: list[dict[str, Any]] = []
     runbooks = RunbookServer()
     storage: Any = None
@@ -230,8 +223,10 @@ async def build_resources(
 
         runtime = Runtime(
             storage=storage,
-            tools=make_tool_providers(runbooks.url),
-            tool_middleware=[make_audit_middleware(audit_log)],
+            tools=ToolConfig.local(
+                make_tool_providers(runbooks.url),
+                middleware=[make_audit_middleware(audit_log)],
+            ),
         )
     except BaseException:
         await runbooks.close()
@@ -240,14 +235,8 @@ async def build_resources(
             close()
         raise
 
-    if worker_url is None:
-
-        def executor_factory():
-            return LocalPython(workdir=workspace / "work", python=sys.executable)
-    else:
-
-        def executor_factory():
-            return RemotePython(worker_url, token=auth_token)
+    def executor_factory():
+        return LocalPython(workdir=workspace / "work", python=sys.executable)
 
     return ExampleResources(
         runtime=runtime,
@@ -273,7 +262,6 @@ async def serve_example_satellite(
 
     resources = await build_resources(
         workspace=workspace,
-        auth_token=auth_token,
         redis_url=redis_url,
         redis_prefix=redis_prefix,
         workspace_id=workspace_id,
@@ -516,14 +504,11 @@ async def async_main() -> None:
     parser.add_argument("--workspace", type=Path, default=Path(".marionette-copilot-example"))
     parser.add_argument("--model", default="gpt-5")
     parser.add_argument("--remote-url", help="Connect to a hosted RuntimeClient.")
-    parser.add_argument("--worker-url", help="Use RemotePython against a SatelliteServer worker.")
-    parser.add_argument(
-        "--auth-token", help="Bearer token for --remote-url, --worker-url, or --serve-satellite."
-    )
+    parser.add_argument("--auth-token", help="Bearer token for --remote-url or --serve-satellite.")
     parser.add_argument(
         "--serve-satellite",
         action="store_true",
-        help="Serve this example's Runtime and worker endpoints.",
+        help="Serve this example's hosted Runtime.",
     )
     parser.add_argument("--host", default="127.0.0.1", help="Host for --serve-satellite.")
     parser.add_argument("--port", type=int, default=8765, help="Port for --serve-satellite.")
@@ -537,12 +522,8 @@ async def async_main() -> None:
     )
     args = parser.parse_args()
 
-    if (
-        sum(value is not None for value in (args.remote_url, args.worker_url))
-        + int(args.serve_satellite)
-        > 1
-    ):
-        parser.error("--remote-url, --worker-url, and --serve-satellite are mutually exclusive")
+    if args.remote_url is not None and args.serve_satellite:
+        parser.error("--remote-url and --serve-satellite are mutually exclusive")
 
     auth_token = args.auth_token or _env("MARIONETTE_AUTH_TOKEN")
     redis_url = args.redis_url or _env("MARIONETTE_REDIS_URL")
@@ -570,11 +551,9 @@ async def async_main() -> None:
 
     resources = await build_resources(
         workspace=args.workspace,
-        auth_token=auth_token,
         redis_url=redis_url,
         redis_prefix=redis_prefix,
         workspace_id=workspace_id,
-        worker_url=args.worker_url,
     )
     try:
         async with resources.runtime:

@@ -15,8 +15,7 @@ from marionette.mcp_server import create_mcp_server, streamable_http_app
 from marionette.redis_storage import RedisStorage
 from marionette.runtime import Runtime
 from marionette.sandbox import Sandbox
-from marionette.storage import FileStorage
-from marionette.tools import ToolProvider, load_tool_providers
+from marionette.tool_config import ToolConfig
 
 LOCAL_STARTUP_TIMEOUT = 30.0
 PYODIDE_STARTUP_TIMEOUT = 120.0
@@ -30,6 +29,7 @@ REMOTE_INAPPLICABLE_FLAGS = (
     ("--redis-prefix", "redis_prefix"),
     ("--workspace-id", "workspace_id"),
     ("--tools", "tools"),
+    ("--tool-factory", "tool_factory"),
     ("--executor", "executor"),
     ("--venv-path", "venv_path"),
     ("--python", "python"),
@@ -45,7 +45,6 @@ REMOTE_INAPPLICABLE_FLAGS = (
     ("--microsandbox-memory-mb", "microsandbox_memory_mb"),
     ("--microsandbox-network", "microsandbox_network"),
     ("--microsandbox-workspace", "microsandbox_workspace"),
-    ("--microsandbox-tool-factory", "microsandbox_tool_factory"),
     ("--microsandbox-env", "microsandbox_env"),
 )
 
@@ -83,6 +82,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         type=Path,
         help="Additional YAML/JSON tool definition directory. May be provided multiple times.",
+    )
+    parser.add_argument(
+        "--tool-factory",
+        help="Importable module:factory returning the session ToolRegistry; replaces workspace tools.",
     )
     parser.add_argument(
         "--executor",
@@ -163,10 +166,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--microsandbox-workspace",
         type=Path,
         help="Source directory copied to each microVM's private tool workspace.",
-    )
-    parser.add_argument(
-        "--microsandbox-tool-factory",
-        help="Importable module:factory returning the microVM's ToolRegistry.",
     )
     parser.add_argument(
         "--microsandbox-env",
@@ -251,6 +250,8 @@ def validate_args(args: argparse.Namespace) -> None:
             "an explicit executor is required: pass --executor local, pyodide, or microsandbox, "
             "or connect to a hosted satellite with --remote-url URL"
         )
+    if args.tool_factory is not None and args.tools:
+        raise ConfigError("--tool-factory and --tools are mutually exclusive")
     local_python_flags = args.venv_path is not None or args.python is not None
     deno_flags = args.deno_executable is not None or args.deno_dir is not None
     sandbox_flags = any(
@@ -263,7 +264,6 @@ def validate_args(args: argparse.Namespace) -> None:
         or args.microsandbox_memory_mb is not None
         or args.microsandbox_network is not None
         or args.microsandbox_workspace is not None
-        or args.microsandbox_tool_factory is not None
         or args.microsandbox_env is not None
     )
     if args.executor == "pyodide" and local_python_flags:
@@ -287,8 +287,6 @@ def validate_args(args: argparse.Namespace) -> None:
             raise ConfigError("--microsandbox-cpus must be a positive integer")
         if args.microsandbox_memory_mb is not None and args.microsandbox_memory_mb <= 0:
             raise ConfigError("--microsandbox-memory-mb must be a positive integer")
-        if args.microsandbox_tool_factory and args.tools:
-            raise ConfigError("--microsandbox-tool-factory owns tool configuration; omit --tools")
         for name in args.microsandbox_env or ():
             if name not in os.environ:
                 raise ConfigError(f"Guest environment variable is not set: {name}")
@@ -307,22 +305,23 @@ def runtime_from_args(args: argparse.Namespace) -> Runtime | RuntimeClient:
             raise ConfigError(str(exc)) from exc
 
     base = (args.base or Path.cwd() / ".marionette").expanduser().resolve()
-    storage = _storage_from_args(args)
-    if args.executor == "microsandbox":
-        return Runtime(
-            storage=storage
-            if storage is not None
-            else FileStorage(
-                base, layout="flat", allow_runtime_deps=args.dangerously_allow_runtime_deps is True
+    try:
+        if args.tool_factory is not None:
+            tools = ToolConfig.factory(args.tool_factory)
+        else:
+            auto_tools = base / "tools"
+            auto_tools.mkdir(parents=True, exist_ok=True)
+            tool_paths = dict.fromkeys(
+                (auto_tools, *(path.expanduser().resolve() for path in args.tools or ()))
             )
-        )
-    providers: list[ToolProvider] = []
-    for path in args.tools or ():
-        providers.extend(load_tool_providers(path.expanduser().resolve()))
+            tools = ToolConfig.directory(*tool_paths)
+    except (OSError, ValueError) as exc:
+        raise ConfigError(str(exc)) from exc
+    storage = _storage_from_args(args)
     return Runtime.from_base(
         base,
         storage=storage,
-        tools=tuple(providers),
+        tools=tools,
         allow_runtime_deps=args.dangerously_allow_runtime_deps is True,
     )
 
@@ -357,19 +356,6 @@ def executor_from_args(args: argparse.Namespace) -> Any:
     if args.executor == "microsandbox":
         from marionette.executors.microsandbox import MicrosandboxPython
 
-        auto_tools = ((args.base or Path.cwd() / ".marionette") / "tools").expanduser().resolve()
-        tool_paths = (
-            ()
-            if args.microsandbox_tool_factory
-            else tuple(
-                dict.fromkeys(
-                    (
-                        *((auto_tools,) if auto_tools.is_dir() else ()),
-                        *(path.expanduser().resolve() for path in args.tools or ()),
-                    )
-                )
-            )
-        )
         return MicrosandboxPython(
             image=args.microsandbox_image or "python:3.13-slim",
             cpus=1 if args.microsandbox_cpus is None else args.microsandbox_cpus,
@@ -379,8 +365,6 @@ def executor_from_args(args: argparse.Namespace) -> Any:
             network=args.microsandbox_network or "public",
             sandbox=sandbox,
             workspace=args.microsandbox_workspace,
-            tools=tool_paths,
-            tool_factory=args.microsandbox_tool_factory,
             env={name: os.environ[name] for name in args.microsandbox_env or ()},
             deno_executable=args.deno_executable or "deno",
             deno_dir=args.deno_dir,

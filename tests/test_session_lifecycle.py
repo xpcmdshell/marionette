@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from contextlib import AsyncExitStack
 from pathlib import Path
 from tempfile import TemporaryFile
 
@@ -16,6 +17,7 @@ from marionette import (
     Runtime,
     SessionBusyError,
     SessionClosedError,
+    ToolConfig,
 )
 from marionette.executors.base import SubprocessWorkerConnection, WorkerConnection
 from marionette.wire import encode_message
@@ -164,7 +166,7 @@ async def test_cancellation_terminates_the_active_host_cli_tool(tmp_path: Path) 
             "wait": CLICommand(argv=[sys.executable, "-c", code], parameters=()),
         },
     )
-    async with Runtime(tools=[provider]) as runtime:
+    async with Runtime(tools=ToolConfig.local([provider])) as runtime:
         async with runtime.session(executor=LocalPython(python=sys.executable)) as session:
             running = asyncio.create_task(session.run("await tools.process.wait()"))
             async with asyncio.timeout(10):
@@ -196,8 +198,8 @@ async def test_startup_shutdown_reclaims_a_late_acquired_interpreter(
     environment = tmp_path / "interpreter"
 
     class DelayedLocalPython(LocalPython):
-        async def open(self) -> WorkerConnection:
-            connection = await super().open()
+        async def open(self, *, tools: ToolConfig | None = None) -> WorkerConnection:
+            connection = await super().open(tools=tools)
             acquired.set()
             try:
                 await release.wait()
@@ -254,11 +256,12 @@ async def test_startup_shutdown_reclaims_a_late_acquired_interpreter(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("caller", ["sdk", "interpreter"])
 @pytest.mark.parametrize(
     ("scope", "operation"), [("session", "close"), ("session", "cancel"), ("runtime", "close")]
 )
 async def test_host_cannot_await_its_own_shutdown_but_external_owner_can(
-    tmp_path: Path, scope: str, operation: str
+    tmp_path: Path, scope: str, operation: str, caller: str
 ) -> None:
     async def stop() -> None:
         owner = runtime if scope == "runtime" else session
@@ -266,12 +269,18 @@ async def test_host_cannot_await_its_own_shutdown_but_external_owner_can(
         await asyncio.create_task(getattr(owner, operation)())
 
     provider = PythonToolProvider(namespace="control", functions={"stop": stop})
-    async with Runtime(tools=[provider]) as runtime:
+    async with Runtime(tools=ToolConfig.local([provider])) as runtime:
         async with runtime.session(
             executor=LocalPython(workdir=tmp_path, python=sys.executable)
         ) as session:
-            failed = await session.run("saved = 41\nawait tools.control.stop()", timeout=5)
-            assert failed.status == "error"
+            initialized = await session.run("saved = 41")
+            initialized.raise_for_status()
+            if caller == "sdk":
+                with pytest.raises(RuntimeError):
+                    await session.tools.call("control.stop")
+            else:
+                failed = await session.run("await tools.control.stop()", timeout=5)
+                assert failed.status == "error"
             continued = await session.run("saved + 1", timeout=5)
             assert continued.status == "ok"
             assert continued.value == 42
@@ -300,7 +309,7 @@ async def test_repeated_runtime_close_cancellation_finishes_host_and_provider_cl
                 resource.close()
 
         provider = ResourceProvider(namespace="control", functions={"wait": wait})
-        async with Runtime(tools=[provider]) as runtime:
+        async with Runtime(tools=ToolConfig.local([provider])) as runtime:
             session = runtime.session(executor=LocalPython(workdir=tmp_path, python=sys.executable))
             await session.start()
             running = asyncio.create_task(session.run("await tools.control.wait()", timeout=30))
@@ -370,9 +379,12 @@ time.sleep(30)
                 raise RuntimeError("simulated cleanup failure")
 
     class Executor:
+        tool_host = "application"
         startup_timeout = 10.0
 
-        async def open(self) -> WorkerConnection:
+        async def open(self, *, tools: ToolConfig | None = None) -> WorkerConnection:
+            if tools is not None:
+                raise ValueError("application tools belong to Runtime")
             self.process = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-u",
@@ -414,3 +426,202 @@ time.sleep(30)
                     await session.close()
             else:
                 await session.close()
+
+
+@pytest.mark.asyncio
+async def test_local_tool_calls_belong_to_sessions_but_provider_lifetime_belongs_to_runtime(
+    tmp_path: Path,
+) -> None:
+    entered, cleaning, release, cleaned = (asyncio.Event() for _ in range(4))
+    resource = tmp_path / "provider-resource"
+    observed: list[tuple[str, str, str]] = []
+
+    async def wait_for_close() -> None:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            cleaned.set()
+
+    def echo(value: int) -> int:
+        return value
+
+    class ResourceProvider(PythonToolProvider):
+        async def specs(self):
+            resource.touch(exist_ok=False)
+            await asyncio.sleep(0)
+            return await super().specs()
+
+        async def close(self) -> None:
+            resource.unlink()
+
+    async def observe(request, context, call_next):
+        observed.append((request.name, context.caller, context.session_id))
+        return await call_next(request, context)
+
+    provider = ResourceProvider(
+        namespace="control", functions={"wait": wait_for_close, "echo": echo}
+    )
+    async with Runtime(tools=ToolConfig.local([provider], middleware=[observe])) as runtime:
+        assert not resource.exists()
+        async with AsyncExitStack() as sessions:
+            first, second = await asyncio.gather(
+                sessions.enter_async_context(
+                    runtime.session(executor=LocalPython(python=sys.executable))
+                ),
+                sessions.enter_async_context(
+                    runtime.session(executor=LocalPython(python=sys.executable))
+                ),
+            )
+            assert resource.exists()
+            with pytest.raises(ValueError):
+                await runtime.call(
+                    "tools", "call", {"name": "control.echo", "arguments": {"value": 0}}
+                )
+            pending = asyncio.create_task(first.tools.call("control.wait"))
+            closing = None
+            try:
+                async with asyncio.timeout(10):
+                    await entered.wait()
+                    closing = asyncio.create_task(first.close())
+                    await cleaning.wait()
+                    assert not closing.done()
+                    release.set()
+                    await closing
+                    with pytest.raises(SessionClosedError):
+                        await pending
+                assert cleaned.is_set()
+                assert resource.exists()
+                with pytest.raises(SessionClosedError):
+                    await first.tools.call("control.echo", {"value": 0})
+                assert await second.tools.call("control.echo", {"value": 42}) == 42
+                recovered = await second.run("await tools.control.echo(value=43)")
+                recovered.raise_for_status()
+                assert recovered.value == 43
+                assert observed == [
+                    ("control.wait", "sdk", first.id),
+                    ("control.echo", "sdk", second.id),
+                    ("control.echo", "interpreter", second.id),
+                ]
+            finally:
+                release.set()
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+                if closing is not None:
+                    await closing
+        assert resource.exists()
+    assert not resource.exists()
+
+
+@pytest.mark.asyncio
+async def test_lazy_provider_discovery_obeys_session_startup_deadline(tmp_path: Path) -> None:
+    entered, closed = asyncio.Event(), asyncio.Event()
+
+    class BlockedProvider(PythonToolProvider):
+        async def specs(self):
+            entered.set()
+            await asyncio.Event().wait()
+            return await super().specs()
+
+        async def close(self) -> None:
+            closed.set()
+
+    provider = BlockedProvider(namespace="blocked", functions={"echo": lambda: "unused"})
+    workdir = tmp_path / "worker"
+    async with asyncio.timeout(5):
+        async with Runtime(tools=ToolConfig.local([provider])) as runtime:
+            assert not entered.is_set()
+            with pytest.raises(TimeoutError):
+                async with runtime.session(
+                    executor=LocalPython(
+                        workdir=workdir, python=sys.executable, startup_timeout=0.05
+                    )
+                ):
+                    pytest.fail("an undiscovered provider allowed interpreter startup")
+            assert entered.is_set()
+            assert not workdir.exists()
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_session_starts_overlap_without_serializing_on_runtime_lock(
+    tmp_path: Path,
+) -> None:
+    both_entered = asyncio.Event()
+    entered = 0
+
+    class BarrierLocalPython(LocalPython):
+        async def open(self, *, tools: ToolConfig | None = None) -> WorkerConnection:
+            nonlocal entered
+            entered += 1
+            if entered == 2:
+                both_entered.set()
+            await asyncio.wait_for(both_entered.wait(), timeout=5)
+            return await super().open(tools=tools)
+
+    executor = BarrierLocalPython(workdir=tmp_path, python=sys.executable)
+    async with Runtime() as runtime:
+        async with AsyncExitStack() as sessions:
+            first, second = await asyncio.gather(
+                sessions.enter_async_context(runtime.session(executor=executor)),
+                sessions.enter_async_context(runtime.session(executor=executor)),
+            )
+            r1 = await first.run("20 + 1")
+            r2 = await second.run("40 + 2")
+            r1.raise_for_status()
+            r2.raise_for_status()
+            assert (r1.value, r2.value) == (21, 42)
+
+
+@pytest.mark.asyncio
+async def test_runtime_close_cancels_in_flight_session_startup_and_reclaims_connection(
+    tmp_path: Path,
+) -> None:
+    acquired = asyncio.Event()
+    release = asyncio.Event()
+    closed = asyncio.Event()
+
+    class TrackedConnection:
+        def __init__(self, inner: WorkerConnection) -> None:
+            self._inner = inner
+
+        async def send(self, packet: bytes) -> None:
+            await self._inner.send(packet)
+
+        async def receive(self) -> bytes:
+            return await self._inner.receive()
+
+        async def close(self) -> None:
+            try:
+                await self._inner.close()
+            finally:
+                closed.set()
+
+    class BlockingLocalPython(LocalPython):
+        async def open(self, *, tools: ToolConfig | None = None) -> WorkerConnection:
+            connection = TrackedConnection(await super().open(tools=tools))
+            acquired.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                return connection
+            return connection
+
+    runtime = Runtime()
+    await runtime.start()
+    session = runtime.session(executor=BlockingLocalPython(workdir=tmp_path, python=sys.executable))
+    starting = asyncio.create_task(session.start())
+    try:
+        async with asyncio.timeout(5):
+            await acquired.wait()
+            await runtime.close()
+            with pytest.raises(SessionClosedError):
+                await starting
+        assert closed.is_set()
+    finally:
+        release.set()
+        starting.cancel()
+        await asyncio.gather(starting, return_exceptions=True)
+        await runtime.close()

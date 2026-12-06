@@ -3,13 +3,14 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
 from marionette.executors._process import _finish_cleanup
+from marionette.tool_config import ToolConfig
 from marionette.wire import CHUNK_BYTES, FrameDecoder, frame_header
 
 
@@ -127,6 +128,8 @@ class RemoteWorkerConnection:
 class RemotePython:
     """Execute guest code through a satellite raw worker WebSocket."""
 
+    tool_host: ClassVar[Literal["remote"]] = "remote"
+
     url: str
     token: str | None
     startup_timeout: float = 30.0
@@ -139,7 +142,9 @@ class RemotePython:
         if self.startup_timeout <= 0:
             raise ValueError("startup_timeout must be positive")
 
-    async def open(self) -> RemoteWorkerConnection:
+    async def open(self, *, tools: ToolConfig | None = None) -> RemoteWorkerConnection:
+        if tools is not None:
+            raise ValueError("RemotePython tools must be configured on the satellite Runtime")
         endpoint = _worker_url(self.url)
         headers = {"Authorization": f"Bearer {self.token}"}
         try:

@@ -9,11 +9,34 @@ Marionette deliberately does not claim that every execution mode provides the sa
 | `LocalPython` | Native Python subprocess for trusted automation and development. Process isolation is not an adversarial sandbox. |
 | `Pyodide` | Deno-hosted Python with the configured Deno file, network, and command restrictions. Use it when a local restricted environment is appropriate. |
 | `MicrosandboxPython` | Deno/Pyodide scripts and native tools in a fresh local microVM per session. Deno restricts scripts; explicit tools have the VM's authority, not the application's. |
-| `RemotePython` | An authenticated worker channel to `SatelliteServer`. State stays in the initiating Runtime; tool location follows the server's selected executor. |
-| `ModalPython` | Native Python in an owned, disposable Modal CPU container. Guest networking is allowed; tools, state, and policy stay in the initiating Runtime. |
-| `SpritePython` | Native Python in an owned Sprite VM. Guest networking is allowed; tools, state, and policy stay in the initiating Runtime. |
+| `RemotePython` | An authenticated worker channel to `SatelliteServer`. State stays in the initiating Runtime; the satellite operator configures any backend-native tools. |
+| `ModalPython` | Deno/Pyodide scripts and native tools in an owned, disposable Modal CPU container. Deno restricts scripts; explicit tools have container authority. |
+| `SpritePython` | Deno/Pyodide scripts and native tools in an owned Sprite VM. Deno restricts scripts; explicit tools have VM authority. |
 
 A container around `SatelliteServer` can add deployment-level process and filesystem isolation. A deployment may choose gVisor or another container runtime, but Marionette does not ship a separate gVisor adapter. Choose `ModalPython` or `SpritePython` for a managed cloud sandbox rather than operating a satellite deployment yourself.
+
+Configure tools once with `Runtime(tools=ToolConfig.local(...))` for inline local providers,
+or use `ToolConfig.directory(...)` and `ToolConfig.factory(...)` for portable sources.
+Discover and call them through the open session's `session.tools` facade. The
+[tool configuration guide](capabilities.md#configure-tools) covers these choices, and
+[hosted runtimes](deployment.md) explains tool configuration when using `RemotePython`.
+
+## Custom executors
+
+An `Executor` supplies `startup_timeout`, `capabilities()`, and
+`open(*, tools: ToolConfig | None = None)`. Declare its `tool_host` to identify how
+Marionette should initialize tools:
+
+- `"application"`: Marionette loads the configuration in its own process and forwards
+  guest tool calls there, as with `LocalPython` and `Pyodide`.
+- `"executor"`: Marionette passes the portable configuration to `open(tools=...)`.
+  The executor provisions its native tool host and reports `"tool_host": "executor"`
+  in the worker's ready response.
+- `"remote"`: the endpoint is already configured by its operator, as with `RemotePython`.
+  An initiating Runtime cannot supply a second tool configuration.
+
+This declaration lets session construction reject local-only providers before opening
+a backend connection. Applications still supply their configuration only to `Runtime`.
 
 ## Worker messages
 
@@ -63,7 +86,8 @@ package installation also requires a venv.
 
 ## Share files with native tools
 
-`Pyodide` and `MicrosandboxPython` use one filesystem setting, `Sandbox(fs=...)`:
+`Pyodide`, `MicrosandboxPython`, `ModalPython`, and `SpritePython` use one filesystem setting,
+`Sandbox(fs=...)`:
 
 | Mode | Script and native-tool files |
 | --- | --- |
@@ -82,8 +106,9 @@ local = Pyodide(sandbox=Sandbox(fs="real"))
 Pass the chosen executor to `runtime.session(executor=...)`. Use `real` when a script writes a
 configuration or data file and a native tool needs to open that same path, or when the script needs
 to read a tool's output file. With local Pyodide, the execution host is the local machine, so this
-grants broad access to its ordinary files. With Microsandbox, the execution host is only the VM.
-Application-host files are not mounted into it, and a copied workspace is not synchronized back.
+grants broad access to its ordinary files. With Microsandbox, Modal, or Sprite, the execution
+host is only the selected VM or container. Application-host files are not mounted into it,
+and a copied workspace is not synchronized back.
 On a satellite, paths refer to the satellite's execution host, not the connecting client's machine.
 
 `Sandbox.locked()` selects `vfs` and denies script network and subprocess access.
@@ -153,23 +178,37 @@ Runtime store's durability even if the VM fails.
 
 ### Configure tools on the VM
 
-Install your tools' CLI executables and native Python dependencies in the selected image.
-Marionette does not copy their installations from the application host.
+Select declarative tool definitions on the Runtime:
 
-Use `tools=(path, ...)` to upload directories of declarative tool definitions: YAML or JSON
-describing the commands, HTTP endpoints, or MCP servers to expose. Use `workspace=path` to upload
-optional source code and data into the VM's working directory. Without a factory, definitions in
-the copied `workspace/tools` directory are also loaded. Files are copied, never mounted or
-synchronized back. Source directories must contain regular files and directories; symlinks are
-rejected rather than following them into unrelated application files.
+```python
+from marionette import MicrosandboxPython, Runtime, ToolConfig
+
+runtime = Runtime(tools=ToolConfig.directory("./tool-definitions"))
+executor = MicrosandboxPython(network="none")
+
+async with runtime:
+    async with runtime.session(executor=executor) as session:
+        print(await session.tools.list())
+```
+
+The directory contains YAML or JSON describing the commands, HTTP endpoints, or MCP servers to
+expose. Marionette copies those definitions into each VM and loads them there. Install the tools'
+CLI executables and native Python dependencies in the selected image.
+
+Use `workspace=path` on `MicrosandboxPython` to upload optional source code and data into the
+VM's working directory. Select any definitions inside that workspace explicitly with
+`ToolConfig.directory(...)`; copying a `workspace/tools` directory alone does not load it.
+Files are copied, never mounted or synchronized back. Entries inside source directories must be
+regular files and directories; symlinks inside those trees are rejected rather than following them
+into unrelated application files.
 
 Paths in definitions refer to the VM, not the application host. Pass credentials explicitly with
 `env={"API_TOKEN": token}`. Environment substitutions in tool definitions are resolved inside the VM;
 the application's environment and credentials are not inherited.
 
-For Python providers or tool policy, `tool_factory="module:factory"` selects a module returning a
-`ToolRegistry`. The module can be installed in the image or supplied through `workspace`.
-For example, the upload option can use `job-source/backend_tools.py`:
+For Python providers or tool policy, select `ToolConfig.factory("module:factory")` on the
+Runtime. The factory returns a `ToolRegistry`. Its module must be installed in the image or
+supplied through `workspace`. For example, put this module in `job-source/backend_tools.py`:
 
 ```python
 import platform
@@ -186,32 +225,30 @@ def system_name() -> str:
 def make_tools() -> ToolRegistry:
     return ToolRegistry(
         [PythonToolProvider(namespace="machine", functions={"system_name": system_name})],
-        middleware=[],
     )
 ```
 
 Select it with:
 
 ```python
+runtime = Runtime(tools=ToolConfig.factory("backend_tools:make_tools"))
 executor = MicrosandboxPython(
     workspace="job-source",
-    tool_factory="backend_tools:make_tools",
     network="none",
 )
+async with runtime:
+    async with runtime.session(executor=executor) as session:
+        print(await session.tools.call("machine.system_name"))
 ```
 
-Factories may be async. They own tool configuration, so do not also pass `tools`.
-Put tool middleware in that registry so it applies to both scripts and direct SDK/MCP tool calls.
-Application-local `Runtime(tools=...)` and `Runtime(tool_middleware=...)` are rejected for these
-sessions; functions are imported in the VM, not serialized from the calling process.
-`Runtime.middleware` continues to govern code execution and the Runtime's storage/dependency
-operations, not tool operations handled inside the VM.
+Factories may be async. The module is imported when the session starts inside the VM, not in
+the initiating process. Put tool middleware in the returned registry so it applies to both
+scripts and direct SDK/MCP tool calls. `Runtime.middleware` continues to govern code execution
+and the Runtime's storage/dependency operations.
 
-Use `session.tools.list()`, `session.tools.search(...)`, and `session.tools.call(...)` outside
-executing Python to address that session's tools. MCP discovery and calls use the same session.
-`runtime.tools` still addresses application-host tools and is not a substitute for `session.tools`.
-For file-backed state, construct `Runtime(storage=FileStorage(...))` rather than using
-`Runtime.from_base()` to load VM tool definitions on the application host.
+`Runtime.from_base(".marionette")` also works here: it selects `.marionette/tools` and keeps
+artifacts and workflows in file-backed storage. An explicit `tools=` selects a replacement
+configuration rather than merging with that directory.
 
 ### Keep script permissions separate from VM networking
 
@@ -294,10 +331,54 @@ Supplying both `token` and `client` is an error. Marionette borrows an injected 
 closes it; the caller remains responsible for that client's lifetime. When Marionette creates the
 client from a token, it owns and closes that client with the connection.
 
-The synchronous SDK handles finite provisioning, worker upload, and destruction operations off the
-host event loop. The long-lived authenticated worker stream uses the standard `websockets` library.
-The remote process runs the same portable `guest.py`, `wire.py`, and `local_worker.py` bridge used by
-other native executors, with the usual `Runtime` and `Session` machinery on the host.
+### Configure Sprite tools and script permissions
+
+The Sprite contains Deno/Pyodide for agent scripts and a native tool host beside it.
+The default `Sandbox.locked()` denies scripts direct native-file, network, and subprocess access.
+Explicit tools retain the VM's native authority, including network access.
+
+Use the same Runtime [tool configuration](#configure-tools-on-the-vm) as Microsandbox.
+`SpritePython` supplies `sandbox`, `workspace`, and `env`; a tool factory creates providers
+and tool middleware inside each Sprite.
+
+Unlike Modal, the current Sprite API does not accept custom images. Fresh Sprites provide their
+own installed software. Use trusted `setup_commands` to install additional native tools or packages
+before the interpreter starts:
+
+```python
+from marionette import Runtime, Sandbox, SpritePython, ToolConfig
+
+runtime = Runtime(tools=ToolConfig.factory("backend_tools:make_tools"))
+executor = SpritePython(
+    workspace="./job-source",
+    sandbox=Sandbox(fs="real"),
+    setup_commands=(("python", "-m", "pip", "install", "Pillow"),),
+)
+async with runtime:
+    async with runtime.session(executor=executor) as session:
+        print(await session.tools.call("machine.system_name"))
+```
+
+Each command is an argv sequence, not a shell string. Commands run in the copied workspace with
+the native tool-host venv on `PATH`. `env` supplies explicit variables to setup commands and tools.
+Setup commands and environment values are uploaded as configuration contents, not exec URL
+arguments. Do not print credentials from your setup commands or tools.
+
+Marionette does not copy executables or implicitly inherit credentials from your application
+machine. Supplied workspace and tool-definition directories are copied, including hidden regular
+files; symlinks and special files inside those directories are rejected. They are not synchronized
+back.
+
+Each fresh Sprite installs Marionette's native dependencies and checksum-pinned Deno/Pyodide
+runtime. This setup requires VM network access and contributes to cold startup, independently of
+script network permissions. No application-local Deno installation is needed.
+
+Agent Python is Pyodide rather than native CPython. `deps.sync()` installs Pyodide-compatible
+script packages and requires `Sandbox(network="deps-only")` or `"allow"` for downloads.
+Native packages installed by setup commands remain for tools, not script imports.
+See [thread and package limitations](runtime.md#thread-behavior-by-executor).
+
+### Session ownership
 
 The worker's binary records travel over the provider's stdin/stdout channels, with the framing and
 memory behavior described above. Sprite's own connection-control messages remain part of the
@@ -316,10 +397,15 @@ account connectivity can prevent destruction. In that case, use the Sprite provi
 SDK to find Sprites with the `marionette-` name prefix and destroy only the affected Sprite.
 Cleanup errors include its name. An open worker connection may keep its Sprite active between calls.
 
-`SpritePython` allows direct network access from guest code, as does `ModalPython`. Host tools remain
-mediated by the initiating Runtime, but direct guest networking does not pass through that middleware.
-Use the executor when an ephemeral remote VM with native Python and network access is the intended
-boundary, not when guest network isolation or persistence across sessions is required.
+Live verification is opt-in and creates billable Sprites:
+
+```bash
+MARIONETTE_RUN_SPRITE_E2E=1 uv run --extra sprites --extra testing pytest -q \
+  tests/test_sprite_executor.py tests/test_cloud_frontends.py
+```
+
+`SPRITE_TOKEN` must be set for this command. Tests exercise execution, backend-local tools,
+frontend/session isolation, and resource cleanup against the real service.
 
 ## Choose native or restricted local execution
 

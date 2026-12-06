@@ -21,13 +21,11 @@ from marionette.executors._process import _finish_cleanup
 from marionette.guest import search_tools, tool_groups
 from marionette.services import make_services
 from marionette.storage import FileStorage, Storage
+from marionette.tool_config import ToolConfig
 from marionette.tools import (
     ToolContext,
-    ToolMiddleware,
-    ToolProvider,
     ToolRegistry,
     ToolRequest,
-    load_tool_providers,
 )
 from marionette.workflows import MemoryWorkflowStore, WorkflowLibrary
 
@@ -42,14 +40,18 @@ class Runtime:
     def __init__(
         self,
         *,
-        tools: Sequence[ToolProvider] = (),
+        tools: ToolConfig | None = None,
         storage: Storage | None = None,
         artifacts: ArtifactStore | None = None,
         workflows: WorkflowLibrary | None = None,
         deps: DependencyManager | Sequence[str] | None = None,
         middleware: Sequence[BoundaryMiddleware] = (),
-        tool_middleware: Sequence[ToolMiddleware] = (),
     ) -> None:
+        if tools is not None and not isinstance(tools, ToolConfig):
+            raise TypeError(
+                "tools must be a ToolConfig: use ToolConfig.local(providers), "
+                "ToolConfig.directory(path), or ToolConfig.factory('module:factory')"
+            )
         self.storage = storage
         self._artifacts = (
             artifacts
@@ -77,11 +79,13 @@ class Runtime:
             raise TypeError(
                 "deps must be a sequence of package requirements or a DependencyManager"
             )
-        self._registry = ToolRegistry(tools, tool_middleware)
+        self._tool_config = tools
+        self._registry: ToolRegistry | None = None
         self.middleware = tuple(middleware)
-        self.tools, self.artifacts, self.workflows, self.deps = make_services(self.call)
+        self.artifacts, self.workflows, self.deps = make_services(self.call)
         self._sessions: set[Session] = set()
         self._lock = asyncio.Lock()
+        self._tools_lock = asyncio.Lock()
         self._state = "new"
         self._close_task: asyncio.Task[None] | None = None
         self._tool_manifest: list[dict[str, Any]] = []
@@ -92,20 +96,26 @@ class Runtime:
         base: str | Path,
         *,
         allow_runtime_deps: bool = False,
-        tools: Sequence[ToolProvider] = (),
+        tools: ToolConfig | None = None,
         storage: Storage | None = None,
         middleware: Sequence[BoundaryMiddleware] = (),
-        tool_middleware: Sequence[ToolMiddleware] = (),
     ) -> Self:
+        """Open durable storage and discover tools beneath ``base/tools``.
+
+        An explicit ``tools`` configuration replaces discovery. Providers are
+        constructed only when a session starts, where its tools will execute.
+        """
         base = Path(base).expanduser().resolve()
-        (base / "tools").mkdir(parents=True, exist_ok=True)
+        if tools is None:
+            tools_dir = base / "tools"
+            tools_dir.mkdir(parents=True, exist_ok=True)
+            tools = ToolConfig.directory(tools_dir)
         return cls(
-            tools=(*load_tool_providers(base / "tools"), *tools),
+            tools=tools,
             storage=storage
             if storage is not None
             else FileStorage(base, layout="flat", allow_runtime_deps=allow_runtime_deps),
             middleware=middleware,
-            tool_middleware=tool_middleware,
         )
 
     @property
@@ -124,12 +134,6 @@ class Runtime:
                 return self
             if self._state != "new":
                 raise RuntimeError("A closed runtime cannot be reopened")
-            try:
-                self._tool_manifest = list((await self._registry.manifest())["tools"])
-            except BaseException:
-                self._state = "closed"
-                await self._registry.close()
-                raise
             self._state = "open"
         return self
 
@@ -145,16 +149,19 @@ class Runtime:
     async def _close(self) -> None:
         async with self._lock:
             self._state = "closing"
-            results = await asyncio.gather(
-                *(session.close() for session in tuple(self._sessions)), return_exceptions=True
-            )
-            try:
-                await self._registry.close()
-            finally:
-                self._state = "closed"
-            errors = [result for result in results if isinstance(result, BaseException)]
-            if errors:
-                raise BaseExceptionGroup("Failed to close runtime sessions", errors)
+            sessions = tuple(self._sessions)
+        results = await asyncio.gather(
+            *(session.close() for session in sessions), return_exceptions=True
+        )
+        try:
+            async with self._tools_lock:
+                if self._registry is not None:
+                    await self._registry.close()
+        finally:
+            self._state = "closed"
+        errors = [result for result in results if isinstance(result, BaseException)]
+        if errors:
+            raise BaseExceptionGroup("Failed to close runtime sessions", errors)
 
     def session(
         self, *, executor: Executor, timeout: float | None = None, sync_deps: bool = True
@@ -173,6 +180,53 @@ class Runtime:
             )
         return Session(self, executor=executor, timeout=timeout, sync_deps=sync_deps)
 
+    def _validate_executor(self, executor: Executor) -> None:
+        tool_host = getattr(executor, "tool_host", None)
+        if tool_host not in {"application", "executor", "remote"}:
+            raise TypeError(
+                "Executors must declare tool_host as 'application', 'executor', or 'remote'"
+            )
+        config = self._tool_config
+        if config is None:
+            return
+        if config.local_only and tool_host != "application":
+            raise ValueError(
+                "ToolConfig.local() requires a local executor (LocalPython or Pyodide). "
+                "Use a directory or importable factory for tools in a backend environment."
+            )
+        if tool_host == "remote":
+            raise ValueError(
+                "RemotePython connects to an already configured worker. Configure tools on "
+                "the satellite's Runtime, not the Runtime connecting through RemotePython."
+            )
+
+    async def _prepare_local_tools(self) -> list[dict[str, Any]]:
+        # Serialize lazy local registry initialization across concurrent sessions
+        # without blocking unrelated backend startups or runtime shutdown.
+        async with self._tools_lock:
+            self._require_open()
+            if self._registry is None:
+                self._registry = (
+                    ToolRegistry((), ())
+                    if self._tool_config is None
+                    else await self._tool_config._create_registry()
+                )
+            self._tool_manifest = list((await self._registry.manifest())["tools"])
+            return self._tool_manifest
+
+    async def _call_local_tools(
+        self,
+        method: str,
+        arguments: dict[str, Any],
+        *,
+        session_id: str,
+        caller: str,
+    ) -> Any:
+        self._require_open()
+        request = BoundaryRequest("tools", method, dict(arguments), request_id=str(uuid4()))
+        context = BoundaryContext(caller=caller, session_id=session_id)
+        return (await call_boundary(self.middleware, request, context, self._dispatch)).value
+
     def _require_open(self) -> None:
         if not self.is_running:
             raise RuntimeError(
@@ -189,6 +243,8 @@ class Runtime:
         caller: str = "sdk",
     ) -> Any:
         self._require_open()
+        if target == "tools":
+            raise ValueError("Tool operations require a session; use session.tools")
         request = BoundaryRequest(target, method, dict(arguments), request_id=str(uuid4()))
         context = BoundaryContext(caller=caller, session_id=session_id or "workspace")
         return (await call_boundary(self.middleware, request, context, self._dispatch)).value
@@ -205,7 +261,10 @@ class Runtime:
                     )
                 )
             if method == "call":
-                value = await self._registry.call(
+                registry = self._registry
+                if registry is None:
+                    raise LookupError(f"Tool not found: {args['name']}")
+                value = await registry.call(
                     ToolRequest(
                         str(args["name"]),
                         dict(args.get("arguments") or {}),

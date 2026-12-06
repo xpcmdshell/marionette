@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
-import math
 import os
-from collections.abc import Callable
+import tarfile
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -15,8 +17,17 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from marionette.executors._process import _finish_cleanup
-from marionette.executors.python_env import UV_PACKAGE, WORKER_PACKAGES
+from marionette.executors.host_assets import (
+    bootstrap_config,
+    require_portable_tools,
+    stage_host_sources,
+    tool_host_config,
+    validate_env,
+    validate_positive_timeout,
+)
 from marionette.executors.remote import RemoteError, RemoteUnauthorizedError
+from marionette.sandbox import Sandbox
+from marionette.tool_config import ToolConfig
 from marionette.wire import FrameDecoder, frame_header
 
 if TYPE_CHECKING:
@@ -24,6 +35,20 @@ if TYPE_CHECKING:
 
 _STDERR_BYTES = 65536
 _STDIN_CHUNK_BYTES = 32768
+_GUEST_ROOT = "/opt/marionette"
+_EXTRACT_ARCHIVE = f"""
+from pathlib import Path
+import tarfile
+
+root = Path({_GUEST_ROOT!r})
+root.chmod(0o700)
+archive = root / "sources.tar"
+try:
+    with tarfile.open(archive) as bundle:
+        bundle.extractall(root, filter="data")
+finally:
+    archive.unlink()
+"""
 
 
 def _sdk():
@@ -237,12 +262,14 @@ async def _connect(sprite: sprites.Sprite, timeout: float) -> ClientConnection:
     if base.scheme not in {"http", "https"} or not base.netloc:
         raise ValueError("Sprite client base_url must be an HTTP or HTTPS URL")
     args = (
-        "/tmp/marionette/venv/bin/python",
+        f"{_GUEST_ROOT}/venv/bin/python",
         "-u",
-        "/tmp/marionette/executors/local_worker.py",
+        "-m",
+        "marionette.executors.tool_host",
+        f"{_GUEST_ROOT}/tool-host.json",
     )
     query = [("cmd", arg) for arg in args]
-    query.extend([("path", args[0]), ("stdin", "true"), ("dir", "/tmp/marionette")])
+    query.extend([("path", args[0]), ("stdin", "true"), ("dir", f"{_GUEST_ROOT}/workspace")])
     endpoint = urlunsplit(
         (
             "wss" if base.scheme == "https" else "ws",
@@ -277,74 +304,119 @@ async def _connect(sprite: sprites.Sprite, timeout: float) -> ClientConnection:
         raise RemoteError(f"Unable to connect to Sprite worker: {exc}") from exc
 
 
-async def _prepare(sprite: sprites.Sprite, deadline: float) -> None:
-    source = Path(__file__).resolve().parent
-    filesystem = sprite.filesystem("/tmp/marionette")
-    uploads = (
-        ("guest.py", source.parent / "guest.py"),
-        ("wire.py", source.parent / "wire.py"),
-        ("executors/local_worker.py", source / "local_worker.py"),
-        ("executors/native_stdio.py", source / "native_stdio.py"),
-    )
-    for destination, local_path in uploads:
-        remote_path = filesystem / destination
-        await _call_before(deadline, remote_path.write_bytes, local_path.read_bytes())
+def _stage_archive(executor: SpritePython, timeout: float, tools: ToolConfig | None) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="marionette-sprite-") as directory:
+        target = Path(directory)
+        stage_host_sources(target, target / "lib", None, executor.workspace, tools)
+        configs = {
+            "tool-host.json": tool_host_config(
+                _GUEST_ROOT,
+                sandbox=executor.sandbox,
+                startup_timeout=executor.startup_timeout,
+                tools=tools,
+                env=executor.env,
+            ),
+            "bootstrap.json": bootstrap_config(
+                _GUEST_ROOT,
+                timeout=timeout,
+                setup_commands=executor.setup_commands,
+                env=executor.env,
+            ),
+        }
+        for name, config in configs.items():
+            path = target / name
+            path.touch(mode=0o600)
+            path.write_text(json.dumps(config))
+        with io.BytesIO() as archive:
+            with tarfile.open(fileobj=archive, mode="w", dereference=False) as bundle:
+                for path in sorted(target.iterdir(), key=lambda item: item.name):
+                    bundle.add(path, arcname=path.name, recursive=True)
+            return archive.getvalue()
 
-    bootstrap = "/tmp/marionette/bootstrap"
-    # Fresh Sprites don't include uv. Install only its official distribution
-    # into our private directory, leaving the provider Python environment alone.
+
+async def _prepare(
+    sprite: sprites.Sprite, deadline: float, executor: SpritePython, tools: ToolConfig | None
+) -> None:
+    from sprites import ExecError
+
+    archive = await _call_before(
+        deadline, _stage_archive, executor, _remaining_startup_time(deadline), tools
+    )
+    destination = sprite.filesystem(_GUEST_ROOT) / "sources.tar"
+    await _call_before(deadline, destination.write_bytes, archive, mode=0o600)
+    del archive
+
+    # Sprite serializes exec argv and env into URLs. Only fixed bootstrap paths
+    # may travel there. Explicit environment and setup argv stay in uploaded JSON.
     commands = (
-        ("python", "-m", "pip", "install", "--target", bootstrap, UV_PACKAGE),
+        ("python", "-c", _EXTRACT_ARCHIVE),
         (
-            f"{bootstrap}/bin/uv",
-            "venv",
-            "--no-config",
-            "--no-python-downloads",
-            "--python",
             "python",
-            "/tmp/marionette/venv",
-        ),
-        (
-            f"{bootstrap}/bin/uv",
-            "pip",
-            "install",
-            "--no-config",
-            "--no-python-downloads",
-            "--python",
-            "/tmp/marionette/venv/bin/python",
-            *WORKER_PACKAGES,
+            f"{_GUEST_ROOT}/lib/marionette/executors/host_bootstrap.py",
+            f"{_GUEST_ROOT}/bootstrap.json",
         ),
     )
     for args in commands:
         timeout = _remaining_startup_time(deadline)
         command = sprite.command(*args, timeout=timeout)
-        await _call_before(deadline, command.run)
+        try:
+            await _call_before(deadline, command.combined_output)
+        except ExecError as exc:
+            diagnostics = exc.stdout[-_STDERR_BYTES:].decode("utf-8", errors="replace").strip()
+            raise RemoteError(f"Sprite provisioning failed ({exc}): {diagnostics}") from exc
 
 
 @dataclass(frozen=True, slots=True)
 class SpritePython:
-    """Native Python in one owned Sprite per session using ``marionette[sprites]``.
+    """Run Deno/Pyodide and explicit native tools in one owned Sprite per session.
 
     Credentials come from ``token`` or SPRITE_TOKEN, or a borrowed SDK ``client``.
     Borrowed clients are never closed. Closing the session destroys its Sprite
-    and guest filesystem. Guest networking is allowed; host capabilities remain
-    in the Runtime. CLI authentication is not read automatically.
+    and guest filesystem. ``sandbox`` restricts scripts, not explicit native tools.
+    The provider's default image supplies Python and native tools. Trusted
+    ``setup_commands`` run as argv in the guest workspace before tools initialize.
+    CLI authentication and application-installed binaries are not copied.
     """
+
+    tool_host: ClassVar[Literal["executor"]] = "executor"
 
     token: str | None = field(default=None, repr=False, compare=False)
     client: sprites.SpritesClient | None = field(default=None, repr=False, compare=False)
-    startup_timeout: float = 120.0
+    startup_timeout: float = 300.0
+    sandbox: Sandbox = Sandbox.locked()
+    workspace: Path | str | None = None
+    env: Mapping[str, str] = field(default_factory=dict, repr=False)
+    setup_commands: tuple[tuple[str, ...], ...] = field(default=(), repr=False)
 
     def __post_init__(self) -> None:
         if self.token is not None and self.client is not None:
             raise ValueError("Pass token or client, not both")
-        if self.token is not None and not self.token.strip():
+        if self.token is not None and (not isinstance(self.token, str) or not self.token.strip()):
             raise ValueError("token must not be empty")
-        if not math.isfinite(self.startup_timeout) or self.startup_timeout <= 0:
-            raise ValueError("startup_timeout must be finite and positive")
+        validate_positive_timeout(self.startup_timeout, "startup_timeout")
+        if self.workspace is not None:
+            object.__setattr__(self, "workspace", Path(self.workspace).expanduser().resolve())
+        object.__setattr__(self, "env", validate_env(self.env))
+        if isinstance(self.setup_commands, (str, bytes)) or not isinstance(
+            self.setup_commands, Sequence
+        ):
+            raise TypeError("setup_commands must be a sequence of argv sequences")
+        commands = []
+        for command in self.setup_commands:
+            if isinstance(command, (str, bytes)) or not isinstance(command, Sequence):
+                raise TypeError("each setup command must be an argv sequence")
+            if not command or any(not isinstance(arg, str) or "\0" in arg for arg in command):
+                raise ValueError("setup commands must contain nonempty argv with string arguments")
+            if not command[0].strip():
+                raise ValueError("setup commands must name an executable")
+            commands.append(tuple(command))
+        object.__setattr__(self, "setup_commands", tuple(commands))
 
-    async def open(self) -> _SpriteConnection:
+    async def open(self, *, tools: ToolConfig | None = None) -> _SpriteConnection:
+        require_portable_tools(tools)
         sdk = _sdk()
+        if self.workspace is not None and not self.workspace.is_dir():
+            raise ValueError(f"Backend source directory does not exist: {self.workspace}")
         client = self.client
         owns_client = client is None
         if client is None:
@@ -359,7 +431,7 @@ class SpritePython:
         sprite = None
         try:
             sprite = await _call_before(deadline, client.create_sprite, name)
-            await _prepare(sprite, deadline)
+            await _prepare(sprite, deadline, self, tools)
             remaining = _remaining_startup_time(deadline)
             async with asyncio.timeout(remaining):
                 websocket = await _connect(sprite, remaining)
@@ -382,10 +454,14 @@ class SpritePython:
         return {
             "executor": "sprite-python",
             "transport": "sprite-websocket-messagepack",
+            "python_runtime": "pyodide",
+            "tool_host": "executor",
+            "fs": self.sandbox.fs,
             "enforced": {
-                "files": "vm",
-                "commands": "vm",
-                "network": "allowed",
-                "dependencies": "managed-venv",
+                "files": "allow" if self.sandbox.fs == "real" else "deno",
+                "commands": "allow" if self.sandbox.commands == "allow" else "deno",
+                "network": "allow" if self.sandbox.network == "allow" else "deno",
+                "sprite_network": "allowed",
+                "dependencies": "pyodide",
             },
         }

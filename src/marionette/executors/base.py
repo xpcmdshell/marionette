@@ -5,9 +5,10 @@ import contextlib
 import os
 import shutil
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 
 from marionette.executors._process import _finish_cleanup, _terminate_process
+from marionette.tool_config import ToolConfig
 from marionette.wire import CHUNK_BYTES, FrameDecoder, frame_header
 
 
@@ -31,8 +32,9 @@ class WorkerConnection(Protocol):
 @runtime_checkable
 class Executor(Protocol):
     startup_timeout: float
+    tool_host: ClassVar[Literal["application", "executor", "remote"]]
 
-    async def open(self) -> WorkerConnection: ...
+    async def open(self, *, tools: ToolConfig | None = None) -> WorkerConnection: ...
 
     def capabilities(self) -> dict[str, Any]: ...
 

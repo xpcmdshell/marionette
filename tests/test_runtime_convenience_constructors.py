@@ -5,7 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from marionette import FileArtifactStore, FileStorage, LocalPython, Runtime, load_tool_providers
+from marionette import (
+    FileArtifactStore,
+    FileStorage,
+    LocalPython,
+    PythonToolProvider,
+    Runtime,
+    ToolConfig,
+)
 
 
 def write_workspace(base: Path) -> None:
@@ -100,21 +107,12 @@ await artifacts.save("reports/summary.json", {"slug": slug, "greeting": greeting
 
 
 @pytest.mark.asyncio
-async def test_runtime_sdk_facades_mirror_agent_namespaces(tmp_path: Path) -> None:
+async def test_sdk_facades_mirror_agent_namespaces(tmp_path: Path) -> None:
     base = tmp_path / ".marionette"
     write_workspace(base)
 
     runtime = Runtime.from_base(base, allow_runtime_deps=True)
     async with runtime:
-        tools = await runtime.tools.list()
-        matching_tools = await runtime.tools.search("slug", limit=1)
-        discovered = [
-            await runtime.tools.call(
-                f"{group['name']}.{binding['name']}", {"text": "Discovered tool"}
-            )
-            for group in matching_tools
-            for binding in group["callables"]
-        ]
         created_workflow = await runtime.workflows.create(
             name="farewell",
             source='''"""Say goodbye."""
@@ -129,6 +127,15 @@ async def run(name: str) -> str:
             executor=LocalPython(workdir=tmp_path / "work", python=sys.executable),
             sync_deps=True,
         ) as session:
+            tools = await session.tools.list()
+            matching_tools = await session.tools.search("slug", limit=1)
+            discovered = [
+                await session.tools.call(
+                    f"{group['name']}.{binding['name']}", {"text": "Discovered tool"}
+                )
+                for group in matching_tools
+                for binding in group["callables"]
+            ]
             workflow_result = await session.run(
                 'await workflows.farewell(name="Ada")', timeout=30.0
             )
@@ -172,7 +179,7 @@ async def test_runtime_explicit_stores_override_loaded_tool_workspace(tmp_path: 
     artifact_override = FileArtifactStore(tmp_path / "explicit-artifacts")
 
     runtime = Runtime(
-        tools=load_tool_providers(base / "tools"),
+        tools=ToolConfig.directory(base / "tools"),
         storage=storage_override,
         artifacts=artifact_override,
     )
@@ -194,3 +201,26 @@ await artifacts.save("override.txt", slug)
     assert result.value == {"slug": "override-store", "deps": []}
     assert (tmp_path / "explicit-artifacts" / "override.txt").exists()
     assert not (base / "artifacts" / "override.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_from_base_explicit_tools_replace_discovered_definitions(tmp_path: Path) -> None:
+    base = tmp_path / "workspace"
+    write_workspace(base)
+    configured = ToolConfig.local(
+        [PythonToolProvider(namespace="explicit", functions={"echo": lambda text: text.upper()})]
+    )
+
+    async with Runtime.from_base(base, tools=configured) as runtime:
+        async with runtime.session(executor=LocalPython(python=sys.executable)) as session:
+            assert [group["name"] for group in await session.tools.list()] == ["explicit"]
+            assert (
+                await session.tools.call("explicit.echo", {"text": "replacement"}) == "REPLACEMENT"
+            )
+            executed = await session.run(
+                'await tools.explicit.echo(text="agent"), await workflows.greet(name="Ada")'
+            )
+            executed.raise_for_status()
+            assert executed.value == ["AGENT", "hello Ada"]
+            with pytest.raises(LookupError):
+                await session.tools.call("text.slugify", {"text": "not discovered"})

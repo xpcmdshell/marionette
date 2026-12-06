@@ -2,25 +2,30 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import shutil
 import tarfile
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 from uuid import uuid4
 
 from marionette.executors._process import _finish_cleanup
 from marionette.executors.host_assets import (
     prepare_deno_cache,
     prepare_host_packages,
+    require_portable_tools,
     stage_deno,
     stage_host_sources,
+    tool_host_config,
+    validate_env,
+    validate_positive_int,
+    validate_positive_timeout,
 )
 from marionette.executors.remote import RemoteError
 from marionette.sandbox import Sandbox
+from marionette.tool_config import ToolConfig
 from marionette.wire import CHUNK_BYTES, FrameDecoder, frame_header
 
 if TYPE_CHECKING:
@@ -281,7 +286,9 @@ async def _remove_staging(path: Path) -> None:
     await _finish_cleanup(task)
 
 
-async def _prepare(sandbox: Any, deadline: float, executor: MicrosandboxPython) -> str:
+async def _prepare(
+    sandbox: Any, deadline: float, executor: MicrosandboxPython, tools: ToolConfig | None
+) -> str:
     inspect_script = (
         "import json, platform, sys\n"
         "print(json.dumps({'version': list(sys.version_info[:2]), "
@@ -354,22 +361,15 @@ async def _prepare(sandbox: Any, deadline: float, executor: MicrosandboxPython) 
             library,
             cache,
             executor.workspace,
-            executor.tools,
+            tools,
         )
-        config = {
-            "deno_executable": f"{_GUEST_ROOT}/bin/deno",
-            "deno_dir": f"{_GUEST_ROOT}/deno-cache",
-            "sandbox": asdict(executor.sandbox),
-            "startup_timeout": executor.startup_timeout,
-            "tools": [
-                f"{_GUEST_ROOT}/workspace/tools",
-                *(
-                    f"{_GUEST_ROOT}/tool-definitions/{index}"
-                    for index in range(len(executor.tools))
-                ),
-            ],
-            "tool_factory": executor.tool_factory,
-        }
+        config = tool_host_config(
+            _GUEST_ROOT,
+            sandbox=executor.sandbox,
+            startup_timeout=executor.startup_timeout,
+            tools=tools,
+            env={},
+        )
         (target / "tool-host.json").write_text(json.dumps(config), encoding="utf-8")
         archive = staging / "host.tar"
         await _thread_before(deadline, _build_archive, target, archive)
@@ -406,6 +406,8 @@ async def _destroy_sandbox(sandbox: Any) -> None:
 class MicrosandboxPython:
     """Run a Deno/Pyodide session and its explicit tools in a fresh local microVM."""
 
+    tool_host: ClassVar[Literal["executor"]] = "executor"
+
     image: str = "python:3.13-slim"
     cpus: int = 1
     memory_mb: int = 1024
@@ -413,8 +415,6 @@ class MicrosandboxPython:
     startup_timeout: float = 120.0
     sandbox: Sandbox = Sandbox.locked()
     workspace: Path | str | None = None
-    tools: tuple[Path | str, ...] = ()
-    tool_factory: str | None = None
     env: Mapping[str, str] = field(default_factory=dict, repr=False)
     deno_executable: str = "deno"
     deno_dir: Path | None = None
@@ -422,38 +422,17 @@ class MicrosandboxPython:
     def __post_init__(self) -> None:
         if not isinstance(self.image, str) or not self.image.strip():
             raise ValueError("image must not be empty")
-        if isinstance(self.cpus, bool) or not isinstance(self.cpus, int) or self.cpus <= 0:
-            raise ValueError("cpus must be a positive integer")
-        if (
-            isinstance(self.memory_mb, bool)
-            or not isinstance(self.memory_mb, int)
-            or self.memory_mb <= 0
-        ):
-            raise ValueError("memory_mb must be a positive integer")
+        validate_positive_int(self.cpus, "cpus")
+        validate_positive_int(self.memory_mb, "memory_mb")
         if self.network not in {"public", "none"}:
             raise ValueError("network must be 'public' or 'none'")
-        if not math.isfinite(self.startup_timeout) or self.startup_timeout <= 0:
-            raise ValueError("startup_timeout must be finite and positive")
-        if self.tool_factory is not None:
-            module, separator, factory = self.tool_factory.partition(":")
-            if (
-                not separator
-                or not all(part.isidentifier() for part in module.split("."))
-                or not factory.isidentifier()
-            ):
-                raise ValueError("tool_factory must name an importable module:factory")
-            if self.tools:
-                raise ValueError("tool_factory owns tool configuration; do not also pass tools")
-        if isinstance(self.tools, (str, Path)):
-            raise TypeError("tools must be a sequence of tool directories")
-        object.__setattr__(
-            self, "tools", tuple(Path(path).expanduser().resolve() for path in self.tools)
-        )
+        validate_positive_timeout(self.startup_timeout, "startup_timeout")
         if self.workspace is not None:
             object.__setattr__(self, "workspace", Path(self.workspace).expanduser().resolve())
-        object.__setattr__(self, "env", dict(self.env))
+        object.__setattr__(self, "env", validate_env(self.env))
 
-    async def open(self) -> _MicrosandboxConnection:
+    async def open(self, *, tools: ToolConfig | None = None) -> _MicrosandboxConnection:
+        require_portable_tools(tools)
         sdk = _sdk()
         backend = sdk.default_backend_kind()
         if backend != sdk.BackendKind.LOCAL:
@@ -463,9 +442,8 @@ class MicrosandboxPython:
             )
         if shutil.which(self.deno_executable) is None:
             raise RuntimeError(f"Deno executable not found: {self.deno_executable}")
-        for path in (*self.tools, *((self.workspace,) if self.workspace is not None else ())):
-            if not path.is_dir():
-                raise ValueError(f"Backend source directory does not exist: {path}")
+        if self.workspace is not None and not self.workspace.is_dir():
+            raise ValueError(f"Backend source directory does not exist: {self.workspace}")
 
         deadline = asyncio.get_running_loop().time() + self.startup_timeout
         name = f"marionette-{uuid4().hex}"
@@ -501,17 +479,19 @@ class MicrosandboxPython:
                     sandbox = late_sandbox
                 raise
 
-            guest_python = await _prepare(sandbox, deadline, self)
+            guest_python = await _prepare(sandbox, deadline, self, tools)
             execution = await _call_before(
                 deadline,
                 lambda: sandbox.exec_stream(
                     guest_python,
-                    ["-u", "-m", "marionette.executors.tool_host"],
+                    [
+                        "-u",
+                        "-m",
+                        "marionette.executors.tool_host",
+                        f"{_GUEST_ROOT}/tool-host.json",
+                    ],
                     cwd=f"{_GUEST_ROOT}/workspace",
-                    env={
-                        "PYTHONUNBUFFERED": "1",
-                        "MARIONETTE_TOOL_HOST_CONFIG": f"{_GUEST_ROOT}/tool-host.json",
-                    },
+                    env={"PYTHONUNBUFFERED": "1"},
                     stdin=sdk.Stdin.pipe(),
                     tty=False,
                 ),
@@ -538,7 +518,7 @@ class MicrosandboxPython:
             "executor": "microsandbox-python",
             "transport": "microsandbox-exec-messagepack",
             "python_runtime": "pyodide",
-            "tool_host": "microvm",
+            "tool_host": "executor",
             "fs": self.sandbox.fs,
             "enforced": {
                 "files": "allow" if self.sandbox.fs == "real" else "deno",

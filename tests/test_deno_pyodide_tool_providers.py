@@ -16,6 +16,7 @@ from marionette import (
     HTTPToolProvider,
     Pyodide,
     Runtime,
+    ToolConfig,
     load_tool_providers,
 )
 
@@ -38,35 +39,37 @@ print("CLI:" + args.text.upper())
     server = _JsonServer()
     try:
         runtime = Runtime(
-            tools=[
-                CLIToolProvider(
-                    namespace="shell",
-                    description="Shell command tools",
-                    commands={
-                        "echo": CLICommand(
-                            argv=[sys.executable, str(script)],
-                            description="Echo text through a CLI command",
-                            parameters=("text",),
-                            tags=("cli", "text"),
-                        )
-                    },
-                ),
-                HTTPToolProvider(
-                    namespace="api",
-                    description="HTTP API tools",
-                    base_url=server.url,
-                    endpoints=[
-                        HTTPEndpoint(
-                            name="get_user",
-                            method="GET",
-                            path="/users/{user_id}",
-                            description="Fetch a user over HTTP",
-                            parameters=("user_id",),
-                            tags=("http", "users"),
-                        )
-                    ],
-                ),
-            ],
+            tools=ToolConfig.local(
+                [
+                    CLIToolProvider(
+                        namespace="shell",
+                        description="Shell command tools",
+                        commands={
+                            "echo": CLICommand(
+                                argv=[sys.executable, str(script)],
+                                description="Echo text through a CLI command",
+                                parameters=("text",),
+                                tags=("cli", "text"),
+                            )
+                        },
+                    ),
+                    HTTPToolProvider(
+                        namespace="api",
+                        description="HTTP API tools",
+                        base_url=server.url,
+                        endpoints=[
+                            HTTPEndpoint(
+                                name="get_user",
+                                method="GET",
+                                path="/users/{user_id}",
+                                description="Fetch a user over HTTP",
+                                parameters=("user_id",),
+                                tags=("http", "users"),
+                            )
+                        ],
+                    ),
+                ]
+            )
         )
 
         async with runtime:
@@ -163,7 +166,7 @@ recipes:
 """.strip()
     )
 
-    runtime = Runtime(tools=load_tool_providers(tools_path))
+    runtime = Runtime(tools=ToolConfig.directory(tools_path))
 
     async with runtime:
         async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
@@ -230,7 +233,7 @@ endpoints:
 """.strip()
         )
 
-        runtime = Runtime(tools=load_tool_providers(tools_path))
+        runtime = Runtime(tools=ToolConfig.directory(tools_path))
 
         async with runtime:
             async with runtime.session(
@@ -310,7 +313,7 @@ async def test_json_http_tool_definitions_load_post_endpoints(tmp_path: Path) ->
             )
         )
 
-        runtime = Runtime(tools=load_tool_providers(tools_path))
+        runtime = Runtime(tools=ToolConfig.directory(tools_path))
 
         async with runtime:
             async with runtime.session(

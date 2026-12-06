@@ -4,8 +4,8 @@
 
 `SatelliteServer` supports two related but distinct deployment models:
 
-1. **Remote worker execution.** Keep an initiating `Runtime` in the application and pass `RemotePython(server.url, token=...)` to `runtime.session()`. State stays in that initiating Runtime. Native worker executors also use its tools; a Microsandbox worker instead owns its tools inside the job's VM. Use `session.tools` for either arrangement.
-2. **A hosted Runtime.** Use `RuntimeClient.connect(server.url, token=...)` when the server owns the tools, storage, policy, and sessions. The client has the same session, run, scoped-stream, cancel, and `as_tool` contract, but it does not accept local providers or storage.
+1. **Remote worker execution.** Keep an initiating `Runtime` in the application and pass `RemotePython(server.url, token=...)` to `runtime.session()`. Artifacts, workflows, dependency configuration, and their policy stay in that Runtime. The satellite operator configures any native tools inside a Microsandbox, Modal, or Sprite worker. Use `session.tools` to discover and call them.
+2. **A hosted Runtime.** Use `RuntimeClient.connect(server.url, token=...)` when the server owns the tools, storage, policy, and sessions. The client has the same session, run, scoped-stream, cancel, `session.tools`, and `as_tool` contract, but it does not accept local providers or storage.
 
 ## Configure a server explicitly
 
@@ -26,11 +26,58 @@ async with server_runtime:
     async with RuntimeClient.connect(server.url, token="change-me") as client:
         async with client.session(timeout=30) as session:
             result = await session.run("42")
+            available_tools = await session.tools.list()
             result.raise_for_status()
     await server.close()
 ```
 
 `RemotePython` uses the authenticated `/worker` WebSocket channel. Hosted Runtime operations and client sessions use the server's authenticated HTTP/WebSocket API; `/health` is the public health probe. The server generates session IDs and never maps an untrusted ID directly to a filesystem path.
+
+### Configure tools for remote workers
+
+With `RemotePython`, tool configuration belongs to the satellite operator. For example, the
+server can load definitions from `/var/lib/marionette/tools` inside each microVM:
+
+```python
+from marionette import MicrosandboxPython, Runtime, SatelliteServer
+
+server_runtime = Runtime.from_base("/var/lib/marionette")
+server = SatelliteServer(
+    server_runtime,
+    executor_factory=lambda: MicrosandboxPython(
+        image="python:3.13-slim",
+        network="none",
+    ),
+    auth_token="change-me",
+)
+```
+
+The operator can instead pass `tools=ToolConfig.factory("backend_tools:make_tools")` to that
+Runtime, with the factory module installed in the image or supplied through the executor's
+workspace. Tool providers and middleware are created inside each backend session.
+
+The initiating application opens its own Runtime without tool configuration:
+
+```python
+from marionette import FileStorage, RemotePython, Runtime
+
+async with Runtime(storage=FileStorage("./client-state")) as runtime:
+    async with runtime.session(
+        executor=RemotePython("https://worker.example.com", token="change-me")
+    ) as session:
+        available_tools = await session.tools.list()
+        result = await session.run("6 * 7")
+        result.raise_for_status()
+```
+
+`RemotePython` transports worker messages; it does not deploy the initiating application's
+providers, directories, or factories. Configure storage directly, as above, when retaining
+client-side state without `from_base`'s automatic tool-directory selection.
+
+Raw `LocalPython` and local `Pyodide` workers require a satellite Runtime without tool
+configuration. To use tools hosted in the satellite's application process, connect with
+`RuntimeClient` instead. Those tools are exposed through an open client session's `session.tools`;
+remote tool calls always require a session.
 
 ## Run the satellite service
 
@@ -72,7 +119,8 @@ The executor factory equivalent is
 Each client session gets its own Deno/Pyodide interpreter, native tools, ephemeral VM, and disk.
 The CLI copies tool definitions into that VM; artifacts and workflow definitions remain in the
 satellite's configured storage. Discover and call backend tools through `RemoteSession.tools`.
-For this mode `/health` reports tool scope as `session`, since no shared tool process is started.
+`/health` reports static server metadata with tool scope `"session"` without opening a session.
+Use `check_runtime_health` when you want an active probe session that also lists tools.
 The SDK backend must resolve to local; cloud selection is rejected before provisioning.
 The [MCP configuration options](mcp.md) for script permissions, source, factories, and explicit
 environment variables also apply here. See [execution environments](execution.md) for prerequisites,

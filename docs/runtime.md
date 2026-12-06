@@ -4,6 +4,13 @@
 
 A `Runtime` must be entered before a session is created. A session must be closed; the async context manager is the recommended form. Executions can never overlap within the same session.
 
+Entering the Runtime opens its shared state, not its tools. The first `LocalPython` or local
+`Pyodide` session initializes the application-local tool registry under the session's startup
+deadline. That registry is shared by local sessions and closes with the Runtime. Microsandbox,
+Modal, and Sprite sessions each load their own tools inside the VM/container and close them with
+the session. See [tool configuration](capabilities.md#configure-tools) for `ToolConfig.local`,
+`.directory`, and `.factory`.
+
 ## Stream one execution
 
 ```python
@@ -27,9 +34,17 @@ async def stream_once(runtime: Runtime) -> str:
 
 A timeout retires the session and its worker. Create a new session rather than assuming the interpreter was reset. Closing a `SpritePython` session also destroys its owned Sprite and guest filesystem, so neither Python state nor guest-local files survive that session. Host artifacts and workflows remain separate and follow the Runtime's storage lifetime. An injected Sprite SDK client is borrowed and remains the caller's responsibility; Marionette closes only clients it creates.
 
-Use `session.tools` to discover or call tools belonging to an open session without executing a
-Python script. The same facade is available on `RemoteSession`. For local executors it delegates
-to Runtime tools; for Microsandbox it addresses that job's native tools inside its VM.
+Use `session.tools` to discover or call tools without executing a Python script. This is the
+SDK tool facade for every executor, and the same facade is available on `RemoteSession`.
+It addresses the application-local registry for local executors or the native tools inside
+the selected VM/container for Microsandbox, Modal, and Sprite.
+
+```python
+async with runtime.session(executor=LocalPython()) as session:
+    available = await session.tools.list()
+    matches = await session.tools.search("release")
+```
+
 Cancelling an in-flight backend SDK tool call retires its session because the tool may still be
 performing side effects. Completed tool calls are not rolled back.
 
@@ -77,8 +92,8 @@ By contrast, `session.cancel()` and host-enforced execution deadlines terminate 
 
 ## Thread behavior by executor
 
-- **LocalPython, ModalPython, and SpritePython:** `asyncio.to_thread` and `ThreadPoolExecutor` use real threads. A thread can call back into the interpreter's loop with `asyncio.run_coroutine_threadsafe`. Await or join thread work before returning; cancelling its asyncio awaiter does not stop a running thread.
-- **Pyodide 0.29.3, including Microsandbox scripts:** OS threads are unavailable. Submitting work directly to a `ThreadPoolExecutor` raises `RuntimeError`. Pyodide's `run_in_executor` runs the function inline, so `asyncio.to_thread` can complete synchronous work but does not offload it or keep the event loop responsive. Blocking on a callback to that same loop can deadlock. Microsandbox's native Python tools can use real threads independently of the script interpreter.
+- **LocalPython:** `asyncio.to_thread` and `ThreadPoolExecutor` use real threads. A thread can call back into the interpreter's loop with `asyncio.run_coroutine_threadsafe`. Await or join thread work before returning; cancelling its asyncio awaiter does not stop a running thread.
+- **Pyodide 0.29.3, including Microsandbox, Modal, and Sprite scripts:** OS threads are unavailable. Submitting work directly to a `ThreadPoolExecutor` raises `RuntimeError`. Pyodide's `run_in_executor` runs the function inline, so `asyncio.to_thread` can complete synchronous work but does not offload it or keep the event loop responsive. Blocking on a callback to that same loop can deadlock. Native Python tools in the VM or container can use real threads independently of the script interpreter.
 
 Choose native Python, locally or in a remote native worker, for workflows or libraries that require real threading. Marionette does not emulate threads in Pyodide. See [Pyodide's platform limitations](https://pyodide.org/en/0.29.3/usage/wasm-constraints.html).
 

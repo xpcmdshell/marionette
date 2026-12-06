@@ -13,7 +13,7 @@ Agent code receives generated namespaces backed by the host's typed service faca
 | `workflows.*` | Search, create, update, invoke, export, import, and delete workflows. |
 | `deps.*` | Inspect configured dependencies and request environment-specific synchronization. |
 
-These guest-side facades do not expose raw stores or provider objects to the interpreter. Host applications can use `session.tools` for the selected session's tools and `runtime.artifacts`, `runtime.workflows`, and `runtime.deps` for shared state. `runtime.tools` addresses application-host tools; Microsandbox tools instead belong to individual sessions.
+These guest-side facades do not expose raw stores or provider objects to the interpreter. Host applications use `session.tools` for tool discovery and calls, and `runtime.artifacts`, `runtime.workflows`, and `runtime.deps` for shared state.
 
 Example guest code:
 
@@ -26,49 +26,123 @@ for service in services:
 
 ## Configure tools
 
-Tools are application capabilities, not ambient imports. The [Python tool example](getting-started.md#add-a-python-tool-and-dependencies) wires a `PythonToolProvider`; the same `tools=[...]` list accepts `CLIToolProvider`, `HTTPToolProvider`, and MCP providers.
+Pass a `ToolConfig` to `Runtime(tools=...)`. For ordinary local code, keep Python callables
+inline and wrap their providers with `ToolConfig.local`:
 
-`Runtime.from_base()` also loads declarative CLI, HTTP, and MCP definitions from `base/tools`. From the repository root, validate and inspect those definitions with:
+```python
+from marionette import LocalPython, PythonToolProvider, Runtime, ToolConfig
 
-```bash
-marionette-tools validate .marionette/tools
-marionette-tools inspect .marionette/tools
+
+async def current_status(service: str) -> dict:
+    return {"service": service, "state": "healthy"}
+
+
+runtime = Runtime(
+    tools=ToolConfig.local(
+        [PythonToolProvider(namespace="ops", functions={"current_status": current_status})]
+    )
+)
+async with runtime:
+    async with runtime.session(executor=LocalPython()) as session:
+        status = await session.tools.call("ops.current_status", {"service": "checkout"})
 ```
 
-For Microsandbox, configure tool bindings on `MicrosandboxPython`, not `Runtime`. Install CLI
-executables and your tools' native Python dependencies in the VM image. Marionette uploads the
-tool-definition directories and optional workspace files you explicitly supply, not your host's
-installed tools. Providers and their policy run inside the VM. See
-[VM tool configuration](execution.md#configure-tools-on-the-vm) for tool definitions,
-Python factories, native dependencies, and explicit credentials.
+`ToolConfig.local` accepts Python, CLI, HTTP, and MCP providers together with optional
+`middleware=[...]`. It keeps these Python objects in the application process and works with
+`LocalPython` and local `Pyodide`. See the [Python tool example](getting-started.md#add-a-python-tool-and-dependencies)
+for calling the same tool from an agent script.
 
 ### Connect MCP providers from Python
 
-`MCPToolProvider` provides stdio and streamable HTTP factories. Each owns its MCP connection, connects on first use, and closes when the runtime closes.
+`MCPToolProvider` provides stdio and streamable HTTP factories. Each owns its MCP connection
+and connects on first use. With `ToolConfig.local`, these connections are shared by the
+Runtime's local sessions and close when the Runtime closes.
 
 ```python
-from marionette import MCPToolProvider, Runtime
+from marionette import MCPToolProvider, Runtime, ToolConfig
 
 runtime = Runtime(
-    tools=[
-        MCPToolProvider.stdio(
-            "exa",
-            "npx",
-            ["-y", "exa-mcp-server"],
-            env={"EXA_API_KEY": api_key},
-        ),
-        MCPToolProvider.streamable_http(
-            "weather",
-            "https://mcp.example.com/mcp",
-            headers={"Authorization": f"Bearer {token}"},
-        ),
-    ]
+    tools=ToolConfig.local(
+        [
+            MCPToolProvider.stdio(
+                "exa",
+                "npx",
+                ["-y", "exa-mcp-server"],
+                env={"EXA_API_KEY": api_key},
+            ),
+            MCPToolProvider.streamable_http(
+                "weather",
+                "https://mcp.example.com/mcp",
+                headers={"Authorization": f"Bearer {token}"},
+            ),
+        ]
+    )
 )
 ```
 
 Both factories accept request and stream-idle deadlines. A tool requires parameters only when the MCP schema's `required` list says so. To manage the connection yourself, construct `MCPToolProvider(namespace=..., session=...)` around an already-connected MCP session.
 
 See [MCP server and provider configuration](mcp.md) for the full flag and configuration reference.
+
+### Load portable tool definitions or a factory
+
+Use a directory of declarative CLI, HTTP, or MCP definitions when tool configuration lives
+outside your application code:
+
+```python
+from marionette import Runtime, ToolConfig
+
+runtime = Runtime(tools=ToolConfig.directory("./tool-definitions", "./shared-tools"))
+```
+
+The directories must exist. Their paths are normalized and validated when the configuration
+is constructed, and definitions are loaded in argument order when tools start.
+`Runtime.from_base(".marionette")` creates `.marionette/tools` and selects that directory
+automatically, alongside file-backed storage. An explicit `tools=` replaces that selection:
+
+```python
+# Keep the automatic workspace layout, but select only these tool definitions.
+runtime = Runtime.from_base(
+    ".marionette",
+    tools=ToolConfig.directory("./tool-definitions"),
+)
+```
+
+To include both directories, select both explicitly with
+`ToolConfig.directory(".marionette/tools", "./tool-definitions")` after creating them.
+An explicit `ToolConfig.local(...)` likewise replaces the automatic directory.
+
+For Python providers and tool middleware that should be created where a session runs,
+select an importable factory:
+
+```python
+runtime = Runtime(tools=ToolConfig.factory("backend_tools:make_tools"))
+```
+
+The factory takes no arguments and returns a `ToolRegistry`, either directly or through an
+awaitable. It owns the providers and tool middleware. See the
+[factory example](execution.md#configure-tools-on-the-vm) for a complete module.
+
+Directory and factory configurations work with local executors, Microsandbox, Modal, and
+Sprite. Opening a Runtime does not load definitions or import factories. The first local
+session initializes the Runtime's shared registry, which lives until `Runtime.close()`.
+Each VM/container session instead loads its own definitions or imports its factory inside
+that backend, and closes its providers with the session.
+
+For VM/container sessions, install CLI executables and native Python dependencies in the
+image, or through Sprite's setup commands. A factory module must be installed there or
+included in the executor's `workspace`. Marionette copies explicitly selected directories
+and workspace files, not the application's installed tools. Copying a workspace does not
+automatically select a `workspace/tools` directory. See
+[Microsandbox](execution.md#configure-tools-on-the-vm), [Modal](modal.md#script-permissions-and-native-tools),
+and [Sprite](execution.md#configure-sprite-tools-and-script-permissions) for packaging and credentials.
+
+Validate and inspect declarative definitions with:
+
+```bash
+marionette-tools validate .marionette/tools
+marionette-tools inspect .marionette/tools
+```
 
 ## Manage dependencies
 
@@ -164,6 +238,14 @@ See [deployment](deployment.md) for hosted and shared-runtime guidance.
 
 ## Apply policy and audit middleware
 
-Use `middleware` for the boundary covering code execution and every host operation. Use `tool_middleware` for provider-specific tool middleware. A denial is returned as structured `ErrorInfo(kind="policy_denied", ...)` rather than hidden behind a transport-specific exception.
+Use Runtime `middleware` for code execution and application-host operations such as artifact
+storage. Configure local tool policy alongside providers with
+`ToolConfig.local(providers, middleware=[...])`. For a portable Python factory, put the tool
+middleware on its returned `ToolRegistry`, so it runs with the providers and covers both
+script calls and direct `session.tools` calls.
+
+Runtime middleware also covers application-local tool operations, but it does not intercept
+tools inside a VM/container. A denial is returned as structured
+`ErrorInfo(kind="policy_denied", ...)` rather than hidden behind a transport-specific exception.
 
 Run [`examples/production_policy.py`](../examples/production_policy.py) from the repository root for an example of tool policy, explicit session lifetime, and audit evidence.

@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from marionette import Executor, PythonToolProvider, Runtime
+from marionette import Executor, PythonToolProvider, Runtime, ToolConfig
 
 
 @pytest.mark.asyncio
@@ -28,7 +28,9 @@ async def test_guest_gather_correlates_out_of_order_host_tool_replies(
             second_completed.set()
         return {"label": label, "reply": f"reply:{label}"}
 
-    runtime = Runtime(tools=[PythonToolProvider(namespace="coord", functions={"gate": gate})])
+    runtime = Runtime(
+        tools=ToolConfig.local([PythonToolProvider(namespace="coord", functions={"gate": gate})])
+    )
     async with runtime:
         async with runtime.session(executor=interpreter_executor) as session:
             run = asyncio.create_task(
@@ -88,7 +90,9 @@ async def test_guest_gather_return_exceptions_preserves_host_error_and_continues
         return f"echo:{label}"
 
     runtime = Runtime(
-        tools=[PythonToolProvider(namespace="coord", functions={"outcome": outcome, "echo": echo})]
+        tools=ToolConfig.local(
+            [PythonToolProvider(namespace="coord", functions={"outcome": outcome, "echo": echo})]
+        )
     )
     async with runtime:
         async with runtime.session(executor=interpreter_executor) as session:
@@ -142,7 +146,11 @@ async def test_guest_task_group_runs_sibling_finally_and_catches_failure(
         side_effects.append(label)
         return {"label": label, "count": len(side_effects)}
 
-    runtime = Runtime(tools=[PythonToolProvider(namespace="coord", functions={"record": record})])
+    runtime = Runtime(
+        tools=ToolConfig.local(
+            [PythonToolProvider(namespace="coord", functions={"record": record})]
+        )
+    )
     async with runtime:
         async with runtime.session(executor=interpreter_executor) as session:
             result = await session.run(
@@ -263,7 +271,7 @@ async def test_cancelled_guest_awaiter_does_not_misroute_late_host_reply(
     provider = PythonToolProvider(
         namespace="coord", functions={"slow": slow, "ready": ready, "finish": finish}
     )
-    async with Runtime(tools=[provider]) as runtime:
+    async with Runtime(tools=ToolConfig.local([provider])) as runtime:
         async with runtime.session(executor=interpreter_executor) as session:
             result = await session.run(
                 """

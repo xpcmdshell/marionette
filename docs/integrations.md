@@ -8,8 +8,7 @@
 
 The integration supports:
 
-- local `Runtime` with `LocalPython`, where the executor is always explicit;
-- an authenticated `RemotePython` worker (`--worker-url`), while local host policy remains authoritative;
+- local `Runtime` with `LocalPython` and inline providers grouped with audit middleware in `ToolConfig.local`;
 - an authenticated hosted `RuntimeClient` (`--remote-url`);
 - file or Redis-backed state; and
 - the deterministic `--smoke` path without calling Copilot.

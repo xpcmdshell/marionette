@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from websockets.asyncio.server import ServerConnection, serve
 
+from marionette import ToolConfig
 from marionette.executors.remote import RemoteError
 from marionette.executors.sprite import SpritePython
 
@@ -14,37 +15,24 @@ sprites = pytest.importorskip("sprites")
 
 
 class _RemotePath:
-    def __init__(self, uploads: list[str], path: str = "") -> None:
-        self._uploads = uploads
-        self._path = path
+    def __init__(self, sprite: _PreparationSprite) -> None:
+        self._sprite = sprite
 
-    def __truediv__(self, child: str) -> _RemotePath:
-        return _RemotePath(self._uploads, f"{self._path}/{child}")
+    def __truediv__(self, _child: str) -> _RemotePath:
+        return self
 
-    def write_bytes(self, _content: bytes) -> None:
-        self._uploads.append(self._path)
+    def write_bytes(self, _content: bytes, *, mode: int) -> None:
+        self._sprite.run_stage("upload")
 
 
 class _BlockingCommand:
-    def __init__(
-        self,
-        events: list[str],
-        started: threading.Event,
-        release: threading.Event,
-        number: int,
-    ) -> None:
-        self._events = events
-        self._started = started
-        self._release = release
-        self._number = number
+    def __init__(self, sprite: _PreparationSprite, stage: str) -> None:
+        self._sprite = sprite
+        self._stage = stage
 
-    def run(self) -> None:
-        self._events.append(f"command-{self._number}-start")
-        if self._number == 1:
-            self._started.set()
-            if not self._release.wait(5):
-                raise TimeoutError("test did not release first command")
-        self._events.append(f"command-{self._number}-finish")
+    def combined_output(self) -> bytes:
+        self._sprite.run_stage(self._stage)
+        return b""
 
 
 class _PreparationSprite:
@@ -54,29 +42,43 @@ class _PreparationSprite:
         events: list[str],
         started: threading.Event,
         release: threading.Event,
+        block_at: str,
     ) -> None:
         self.client = client
         self.name = "assigned-by-client"
         self.events = events
         self.started = started
         self.release = release
-        self.uploads: list[str] = []
-        self.command_timeouts: list[float] = []
+        self.block_at = block_at
 
     def filesystem(self, _path: str) -> _RemotePath:
-        return _RemotePath(self.uploads)
+        return _RemotePath(self)
 
-    def command(self, *_args: str, timeout: float) -> _BlockingCommand:
-        self.command_timeouts.append(timeout)
-        return _BlockingCommand(self.events, self.started, self.release, len(self.command_timeouts))
+    def command(self, *args: str, timeout: float) -> _BlockingCommand:
+        stage = "extract" if args[1] == "-c" else "bootstrap"
+        return _BlockingCommand(self, stage)
+
+    def run_stage(self, stage: str) -> None:
+        self.events.append(f"{stage}-start")
+        if stage == self.block_at:
+            self.started.set()
+            if not self.release.wait(5):
+                raise TimeoutError("test did not release setup")
+        self.events.append(f"{stage}-finish")
 
 
 class _ProviderClient:
     control_mode = False
 
-    def __init__(self, events: list[str], started: threading.Event, release: threading.Event):
+    def __init__(
+        self,
+        events: list[str],
+        started: threading.Event,
+        release: threading.Event,
+        block_at: str = "bootstrap",
+    ):
         self.events = events
-        self.sprite = _PreparationSprite(self, events, started, release)
+        self.sprite = _PreparationSprite(self, events, started, release, block_at)
         self.closed = False
 
     def create_sprite(self, name: str) -> _PreparationSprite:
@@ -100,14 +102,16 @@ async def _wait_for_thread_event(event: threading.Event) -> None:
 
 
 @pytest.mark.asyncio
-async def test_cancelling_preparation_settles_active_command_before_deletion(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("stage", ["upload", "extract", "bootstrap"])
+async def test_cancelling_preparation_settles_active_stage_before_deletion(
+    monkeypatch: pytest.MonkeyPatch, stage: str
 ) -> None:
     events: list[str] = []
     started = threading.Event()
     release = threading.Event()
-    client = _ProviderClient(events, started, release)
+    client = _ProviderClient(events, started, release, stage)
     monkeypatch.setattr("marionette.executors.sprite._connect", _never_connect)
+    monkeypatch.setattr("marionette.executors.sprite._stage_archive", lambda *_: b"archive")
 
     opening = asyncio.create_task(SpritePython(client=client).open())
     await _wait_for_thread_event(started)
@@ -117,20 +121,22 @@ async def test_cancelling_preparation_settles_active_command_before_deletion(
 
     with pytest.raises(asyncio.CancelledError):
         await opening
-    assert events == ["create", "command-1-start", "command-1-finish", "destroy"]
-    assert len(client.sprite.command_timeouts) == 1
+    assert events.index(f"{stage}-start") < events.index(f"{stage}-finish")
+    assert events[events.index(f"{stage}-finish") + 1 :] == ["destroy"]
     assert not client.closed
 
 
 @pytest.mark.asyncio
-async def test_startup_deadline_settles_active_command_without_starting_next_stage(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("stage", ["upload", "extract", "bootstrap"])
+async def test_startup_deadline_settles_active_stage_without_starting_next_stage(
+    monkeypatch: pytest.MonkeyPatch, stage: str
 ) -> None:
     events: list[str] = []
     started = threading.Event()
     release = threading.Event()
-    client = _ProviderClient(events, started, release)
+    client = _ProviderClient(events, started, release, stage)
     monkeypatch.setattr("marionette.executors.sprite._connect", _never_connect)
+    monkeypatch.setattr("marionette.executors.sprite._stage_archive", lambda *_: b"archive")
 
     opening = asyncio.create_task(SpritePython(client=client, startup_timeout=0.2).open())
     await _wait_for_thread_event(started)
@@ -139,9 +145,9 @@ async def test_startup_deadline_settles_active_command_without_starting_next_sta
 
     with pytest.raises(TimeoutError):
         await opening
-    assert events == ["create", "command-1-start", "command-1-finish", "destroy"]
-    assert len(client.sprite.command_timeouts) == 1
-    assert client.sprite.command_timeouts[0] <= 0.2
+    assert events.index(f"{stage}-start") < events.index(f"{stage}-finish")
+    assert events[events.index(f"{stage}-finish") + 1 :] == ["destroy"]
+    assert not client.closed
 
 
 async def _open_real_control_pool(sprite: Any) -> None:
@@ -189,7 +195,9 @@ async def test_close_reclaims_real_control_pool_without_closing_borrowed_client(
         def destroy_sprite(name: str) -> None:
             destroyed.append((name, created[0].has_control_connection()))
 
-        async def prepare(sprite: Any, _deadline: float) -> None:
+        async def prepare(
+            sprite: Any, _deadline: float, _executor: SpritePython, _tools: ToolConfig | None
+        ) -> None:
             await _open_real_control_pool(sprite)
 
         monkeypatch.setattr(client, "create_sprite", create_sprite)
@@ -237,7 +245,9 @@ async def test_startup_failure_reclaims_real_control_pool_before_deletion(
         def destroy_sprite(_name: str) -> None:
             destroyed.append(created[0].has_control_connection())
 
-        async def fail_after_control_setup(sprite: Any, _deadline: float) -> None:
+        async def fail_after_control_setup(
+            sprite: Any, _deadline: float, _executor: SpritePython, _tools: ToolConfig | None
+        ) -> None:
             await _open_real_control_pool(sprite)
             raise RuntimeError("bootstrap rejected")
 
@@ -267,7 +277,9 @@ async def test_control_cleanup_failure_does_not_skip_sprite_deletion(
     release = threading.Event()
     client = _ProviderClient(events, started, release)
 
-    async def preparation_failure(_sprite: Any, _deadline: float) -> None:
+    async def preparation_failure(
+        _sprite: Any, _deadline: float, _executor: SpritePython, _tools: ToolConfig | None
+    ) -> None:
         raise RuntimeError("bootstrap rejected")
 
     def control_cleanup_failure(_sprite: Any) -> None:

@@ -7,7 +7,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar, Literal
 
 import uv
 
@@ -17,6 +17,7 @@ from marionette.executors.base import (
     WorkerConnection,
 )
 from marionette.executors.python_env import MSGPACK_PACKAGE, WORKER_PACKAGES
+from marionette.tool_config import ToolConfig
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,12 +29,16 @@ class LocalPython:
     environment interpreter is only inspected and is never modified.
     """
 
+    tool_host: ClassVar[Literal["application"]] = "application"
+
     workdir: Path | str | None = None
     python: Path | str | None = None
     venv_path: Path | str | None = None
     startup_timeout: float = 30.0
 
-    async def open(self) -> WorkerConnection:
+    async def open(self, *, tools: ToolConfig | None = None) -> WorkerConnection:
+        if tools is not None:
+            raise ValueError("LocalPython tools must be configured on Runtime, not executor.open()")
         if self.python is not None and self.venv_path is not None:
             raise ValueError("python and venv_path are mutually exclusive")
 

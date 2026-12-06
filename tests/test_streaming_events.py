@@ -13,6 +13,7 @@ from marionette import (
     RunError,
     Runtime,
     SessionClosedError,
+    ToolConfig,
 )
 
 
@@ -90,7 +91,7 @@ async def test_output_without_newline_arrives_before_execution_finishes(
         await release.wait()
 
     provider = PythonToolProvider(namespace="control", functions={"wait": wait_for_reader})
-    async with Runtime(tools=[provider]) as runtime:
+    async with Runtime(tools=ToolConfig.local([provider])) as runtime:
         async with runtime.session(executor=interpreter_executor) as session:
             output = ""
             async with session.stream(
@@ -113,7 +114,9 @@ async def test_output_without_newline_arrives_before_execution_finishes(
 async def test_runtime_stream_emits_host_call_lifecycle_events(tmp_path: Path) -> None:
     runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="events", allow_runtime_deps=True),
-        tools=[PythonToolProvider(namespace="math", functions={"multiply": multiply})],
+        tools=ToolConfig.local(
+            [PythonToolProvider(namespace="math", functions={"multiply": multiply})]
+        ),
     )
 
     async with runtime:

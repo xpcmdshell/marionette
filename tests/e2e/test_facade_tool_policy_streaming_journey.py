@@ -9,7 +9,15 @@ from pathlib import Path
 
 import pytest
 
-from marionette import AuditLog, LocalPython, PolicyDecision, Runtime, policy_middleware
+from marionette import (
+    AuditLog,
+    LocalPython,
+    PolicyDecision,
+    Runtime,
+    ToolConfig,
+    load_tool_providers,
+    policy_middleware,
+)
 
 from .conftest import free_port, terminate_process, wait_for_port
 
@@ -37,7 +45,10 @@ async def test_public_runtime_facade_drives_real_cli_http_mcp_tools_policy_and_s
         _write_tool_configs(tools, rg=rg, http_port=http_port, mcp_server=mcp_server)
         runtime = Runtime.from_base(
             base,
-            tool_middleware=[policy_middleware(_tool_policy, audit_log=audit)],
+            tools=ToolConfig.local(
+                load_tool_providers(tools),
+                middleware=[policy_middleware(_tool_policy, audit_log=audit)],
+            ),
         )
 
         async with runtime:

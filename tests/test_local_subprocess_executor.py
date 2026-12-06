@@ -12,7 +12,14 @@ from typing import Any
 import pytest
 import uv
 
-from marionette import FileStorage, LocalPython, PythonToolProvider, Runtime, SessionClosedError
+from marionette import (
+    FileStorage,
+    LocalPython,
+    PythonToolProvider,
+    Runtime,
+    SessionClosedError,
+    ToolConfig,
+)
 
 
 def uppercase(text: str) -> str:
@@ -77,8 +84,10 @@ async def test_local_python_keeps_state_and_uses_host_mediated_services(tmp_path
 
     runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="local"),
-        tools=[PythonToolProvider(namespace="text", functions={"uppercase": uppercase})],
-        tool_middleware=[audit_middleware],
+        tools=ToolConfig.local(
+            [PythonToolProvider(namespace="text", functions={"uppercase": uppercase})],
+            middleware=[audit_middleware],
+        ),
     )
 
     async with runtime:

@@ -14,6 +14,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from marionette.executors.base import Executor, WorkerConnection
 from marionette.guest import decode_wire, encode_wire
 from marionette.runtime import Runtime
 from marionette.session import SessionBusyError
@@ -25,7 +26,7 @@ class SatelliteServer:
     """HTTP and WebSocket frontend for a hosted :class:`Runtime`."""
 
     runtime: Runtime
-    executor_factory: Callable[[], Any]
+    executor_factory: Callable[[], Executor]
     auth_token: str | None
     insecure: bool = False
     host: str = "127.0.0.1"
@@ -36,7 +37,8 @@ class SatelliteServer:
     _serve_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _sessions: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
     _session_lock: asyncio.Lock = field(init=False, repr=False)
-    _workers: set[Any] = field(default_factory=set, init=False, repr=False)
+    # Connections need not be hashable or use identity-based equality.
+    _workers: dict[int, WorkerConnection] = field(default_factory=dict, init=False, repr=False)
     _runtime_owned: bool = field(default=False, init=False, repr=False)
     app: Starlette = field(init=False)
 
@@ -51,7 +53,7 @@ class SatelliteServer:
         self._serve_task: asyncio.Task[None] | None = None
         self._sessions: dict[str, Any] = {}
         self._session_lock = asyncio.Lock()
-        self._workers: set[Any] = set()
+        self._workers = {}
         self._runtime_owned = False
         self.app = Starlette(routes=self._routes(), lifespan=self._lifespan)
 
@@ -107,7 +109,7 @@ class SatelliteServer:
     async def close(self) -> None:
         sessions = list(self._sessions.values())
         self._sessions.clear()
-        workers = tuple(self._workers)
+        workers = tuple(self._workers.values())
         results = await asyncio.gather(
             *(session.close() for session in sessions),
             *(worker.close() for worker in workers),
@@ -173,7 +175,9 @@ class SatelliteServer:
             method = str(payload["method"])
             arguments = dict(payload.get("arguments") or {})
             session_id = payload.get("session_id")
-            if target == "tools" and session_id is not None:
+            if target == "tools":
+                if session_id is None:
+                    raise ValueError("Tool operations require a session; use session.tools")
                 session = self._sessions.get(str(session_id))
                 if session is None:
                     raise LookupError("Session not found")
@@ -249,10 +253,20 @@ class SatelliteServer:
         connection = None
         try:
             executor = self.executor_factory()
+            self.runtime._validate_executor(executor)
+            if executor.tool_host == "application" and self.runtime._tool_config is not None:
+                await websocket.close(
+                    code=1008,
+                    reason="Server-local tools require a hosted RuntimeClient session",
+                )
+                return
             connection = await asyncio.wait_for(
-                executor.open(), timeout=float(getattr(executor, "startup_timeout", 30.0))
+                executor.open(tools=self.runtime._tool_config)
+                if executor.tool_host == "executor"
+                else executor.open(),
+                timeout=executor.startup_timeout,
             )
-            self._workers.add(connection)
+            self._workers[id(connection)] = connection
             await self._relay_worker(websocket, connection)
         except (WebSocketDisconnect, EOFError, asyncio.CancelledError):
             pass
@@ -264,7 +278,7 @@ class SatelliteServer:
                 try:
                     await connection.close()
                 finally:
-                    self._workers.discard(connection)
+                    self._workers.pop(id(connection), None)
 
     async def _relay_worker(self, websocket: WebSocket, connection: Any) -> None:
         async def to_worker() -> None:

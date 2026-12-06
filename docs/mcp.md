@@ -40,14 +40,33 @@ Microsandbox runs on the local backend only. A cloud-selected SDK backend is rej
 is provisioned, and no cloud account is needed. Executor-specific options are rejected with another
 executor, and all local executor options are rejected when `--remote-url` selects a hosted Runtime.
 
+### Configure tools
+
+Tool selection uses the same flags for `local`, `pyodide`, and `microsandbox`.
+By default, the CLI creates and selects `base/tools`. Repeat `--tools PATH` to include
+additional definition directories in order; repeated paths are included only once:
+
+```bash
+marionette-mcp \
+  --executor local \
+  --base /absolute/path/to/workspace \
+  --tools /absolute/path/to/shared-tools
+```
+
+Use `--tool-factory module:factory` to select a Python factory returning a `ToolRegistry`,
+including any tool middleware. The factory may be async. It replaces the automatic
+`base/tools` selection and cannot be combined with `--tools`. For `local` and `pyodide`,
+install the factory module in the application Python environment. It is imported when
+the first session starts, and the providers remain shared until the Runtime closes.
+
 For Microsandbox, install CLI executables and your tools' native Python dependencies in the image.
 The `base/tools` and additional `--tools` directories contain Marionette tool definitions, not
 installations of those tools. These directories are copied into each VM and loaded there.
 Use `--microsandbox-workspace PATH` for optional source code and data.
-`--microsandbox-tool-factory module:factory` instead selects a Python factory installed in the
-image or supplied workspace that returns a `ToolRegistry`; it cannot be combined with `--tools`. Repeat
-`--microsandbox-env NAME` to copy explicitly named environment variables into the VM. Unset names
-are errors; other application environment variables are not inherited.
+With `--tool-factory`, install the factory module in the image or include it in the supplied
+workspace; it is imported separately inside each VM when its session starts. Repeat
+`--microsandbox-env NAME` to copy explicitly named environment variables into the VM. Unset
+names are errors; other application environment variables are not inherited.
 
 ### Share files and select script permissions
 

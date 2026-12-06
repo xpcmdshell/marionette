@@ -43,7 +43,6 @@ class RuntimeClient:
     _http: httpx.AsyncClient | None = field(default=None, init=False, repr=False)
     _state: str = field(default="new", init=False, repr=False)
     _sessions: set[RemoteSession] = field(default_factory=set, init=False, repr=False)
-    tools: Any = field(init=False)
     artifacts: Any = field(init=False)
     workflows: Any = field(init=False)
     deps: Any = field(init=False)
@@ -54,7 +53,7 @@ class RuntimeClient:
             raise ValueError("RuntimeClient token is required unless insecure=True")
         if self.request_timeout <= 0:
             raise ValueError("request_timeout must be positive")
-        self.tools, self.artifacts, self.workflows, self.deps = make_services(self.call)
+        self.artifacts, self.workflows, self.deps = make_services(self.call)
 
     @classmethod
     def connect(
@@ -122,6 +121,8 @@ class RuntimeClient:
         session_id: str | None = None,
         caller: str = "sdk",
     ) -> Any:
+        if target == "tools" and session_id is None:
+            raise ValueError("Tool operations require a session; use session.tools")
         payload = {
             "target": target,
             "method": method,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -58,8 +59,9 @@ async def _wait_for_health(url: str, process: subprocess.Popen[str]) -> dict[str
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("frontend", ["mcp-stdio", "satellite"])
+@pytest.mark.parametrize("tool_source", ["directory", "factory"])
 async def test_cli_provisions_vm_tools_and_explicit_script_permissions(
-    frontend: str, tmp_path: Path
+    frontend: str, tool_source: str, tmp_path: Path
 ) -> None:
     before = await _inventory()
     base = tmp_path / "base"
@@ -89,6 +91,45 @@ async def test_cli_provisions_vm_tools_and_explicit_script_permissions(
                 }
             )
         )
+    tool_flags = [
+        "--tools",
+        str(extra),
+        "--tools",
+        str(tools),
+        "--tools",
+        str(extra),
+    ]
+    if tool_source == "factory":
+        workspace = tmp_path / "factory-workspace"
+        workspace.mkdir()
+        shutil.copytree(tools, workspace / "tools")
+        shutil.copytree(extra, workspace / "extra-tools")
+        (workspace / "cli_factory.py").write_text(
+            f"""
+from pathlib import Path
+from marionette.tools import ToolRegistry, load_tool_providers
+
+if Path({str(caller_only)!r}).exists():
+    raise RuntimeError("Tool factories must run inside the microVM")
+
+async def create():
+    root = Path(__file__).parent
+    return ToolRegistry(
+        [
+            *load_tool_providers(root / "tools"),
+            *load_tool_providers(root / "extra-tools"),
+        ],
+        (),
+    )
+""".lstrip()
+        )
+        (tools / "unused.json").write_text("not valid JSON")
+        tool_flags = [
+            "--tool-factory",
+            "cli_factory:create",
+            "--microsandbox-workspace",
+            str(workspace),
+        ]
     environment = {
         **os.environ,
         "MARIONETTE_TEST_GUEST_VALUE": "explicit",
@@ -97,8 +138,7 @@ async def test_cli_provisions_vm_tools_and_explicit_script_permissions(
     flags = [
         "--executor",
         "microsandbox",
-        "--tools",
-        str(extra),
+        *tool_flags,
         "--microsandbox-env",
         "MARIONETTE_TEST_GUEST_VALUE",
         "--microsandbox-network",

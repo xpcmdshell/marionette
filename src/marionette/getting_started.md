@@ -37,9 +37,9 @@ releases = await tools.call("releases.list", {"project": "example"})
 
 Generated bindings also support calls such as `await tools.releases.list(project="example")`. Availability and names depend on the host configuration.
 
-Tools belong to the current session's execution host. With Microsandbox, native tools run inside
-that job's microVM and can have broader permissions than Python scripts. A denied direct file,
-network, or subprocess operation does not imply that an explicitly exposed tool is unavailable.
+Tools belong to the current session's execution host. With Microsandbox, Modal, or Sprite,
+native tools run inside that job's VM/container and can have broader permissions than Python scripts.
+A denied direct file, network, or subprocess operation does not imply that an explicitly exposed tool is unavailable.
 Use discovered tools rather than assuming access to the application machine.
 
 ## Save and retrieve artifacts
@@ -117,7 +117,7 @@ not a sandbox. A remote host controls whether dependency changes are permitted.
 - Host-enforced timeouts retire the session. Do not assume its variables survive or that
   retrying restores them. MCP clients can call `reset_session` after a timeout, or for a
   deliberate reset, to close the old session and start a fresh interpreter; variables
-  and imports are lost, while persisted artifacts and workflows remain. Microsandbox reset also
-  replaces the job's VM, native tool processes, and guest disk.
+  and imports are lost, while persisted artifacts and workflows remain. For Microsandbox, Modal,
+  and Sprite, reset also replaces the VM/container, native tool processes, and guest disk.
 - Await asynchronous work before finishing a call. Do not rely on background tasks continuing between executions.
 - Tool calls and artifact writes are not rolled back when later code fails. Check existing state before retrying operations with side effects.

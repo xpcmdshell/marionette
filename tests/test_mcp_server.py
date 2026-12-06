@@ -16,6 +16,7 @@ from marionette import (
     PythonToolProvider,
     Runtime,
     RuntimeClient,
+    ToolConfig,
     boundary_policy_middleware,
     create_mcp_server,
 )
@@ -37,9 +38,13 @@ async def test_mcp_server_uses_official_client_for_runtime_and_service_operation
 ) -> None:
     runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="mcp", allow_runtime_deps=True),
-        tools=[
-            PythonToolProvider(namespace="text", functions={"echo": echo}, description="Text tools")
-        ],
+        tools=ToolConfig.local(
+            [
+                PythonToolProvider(
+                    namespace="text", functions={"echo": echo}, description="Text tools"
+                )
+            ]
+        ),
     )
     server = create_mcp_server(
         runtime, executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
@@ -128,7 +133,9 @@ async def test_mcp_client_cannot_bypass_runtime_tool_policy(tmp_path: Path) -> N
 
     runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="mcp-policy"),
-        tools=[PythonToolProvider(namespace="secrets", functions={"read": secret})],
+        tools=ToolConfig.local(
+            [PythonToolProvider(namespace="secrets", functions={"read": secret})]
+        ),
         middleware=[boundary_policy_middleware(policy, audit_log=audit)],
     )
     server = create_mcp_server(

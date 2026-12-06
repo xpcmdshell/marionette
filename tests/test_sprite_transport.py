@@ -1,15 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import tarfile
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
 
+import httpx
 import pytest
 from websockets.asyncio.server import ServerConnection, serve
 
+from marionette import ToolConfig
 from marionette.executors.remote import RemoteError
-from marionette.executors.sprite import _connect, _SpriteConnection
+from marionette.executors.sprite import SpritePython, _connect, _prepare, _SpriteConnection
 from marionette.wire import FrameDecoder, frame_header
 
 sprites = pytest.importorskip("sprites")
@@ -167,3 +173,83 @@ async def test_invalid_or_abnormal_worker_termination_never_returns_packet(failu
     async with _sprite_connection(handler) as connection:
         with pytest.raises(expected):
             await connection.receive()
+
+
+@pytest.mark.asyncio
+async def test_setup_and_tool_secrets_are_uploaded_privately_not_encoded_in_exec_urls(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    urls: list[str] = []
+    uploads: list[bytes] = []
+    token = "provider-token-private"
+    env_secret = "explicit-env-private"
+    setup_secret = "setup-argument-private"
+    caller_secret = "caller-env-private"
+    tool_secret = "tool-argument-private"
+    definitions = tmp_path / "tools"
+    definitions.mkdir()
+    (definitions / "private.json").write_text(
+        json.dumps(
+            {
+                "name": "private",
+                "type": "cli",
+                "command": "python",
+                "args": ["-c", "import sys", tool_secret],
+            }
+        )
+    )
+    monkeypatch.setenv("MARIONETTE_SPRITE_CALLER_SECRET", caller_secret)
+
+    def upload(request: httpx.Request) -> httpx.Response:
+        urls.append(str(request.url))
+        assert request.url.path.endswith("/fs/write")
+        assert request.url.params["mode"] == "0600"
+        assert request.headers["Authorization"] == f"Bearer {token}"
+        uploads.append(request.content)
+        return httpx.Response(200)
+
+    async def handler(websocket: ServerConnection) -> None:
+        urls.append(websocket.request.path)
+        assert websocket.request.headers["Authorization"] == f"Bearer {token}"
+        await websocket.send(b"\x03\x00")
+        await websocket.wait_closed()
+
+    async with serve(handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        with sprites.SpritesClient(token=token, base_url=f"http://127.0.0.1:{port}") as client:
+            client._client.close()
+            client._client = httpx.Client(transport=httpx.MockTransport(upload))
+            sprite = client.sprite("private-setup")
+            executor = SpritePython(
+                client=client,
+                env={"EXPLICIT_SECRET": env_secret},
+                setup_commands=[["python", "-c", "import sys", setup_secret]],
+            )
+            deadline = asyncio.get_running_loop().time() + 30
+            await _prepare(sprite, deadline, executor, ToolConfig.directory(definitions))
+            websocket = await _connect(sprite, timeout=5)
+            await websocket.close()
+
+    for url in urls:
+        decoded = unquote(url)
+        assert all(
+            secret not in decoded
+            for secret in (token, env_secret, setup_secret, caller_secret, tool_secret)
+        )
+        assert "env" not in parse_qs(urlsplit(url).query)
+    assert any(urlsplit(url).path.endswith("/exec") for url in urls)
+    with tarfile.open(fileobj=io.BytesIO(uploads[0])) as archive:
+        configs = {}
+        for name in ("bootstrap.json", "tool-host.json"):
+            assert archive.getmember(name).mode == 0o600
+            source = archive.extractfile(name)
+            assert source is not None
+            configs[name] = json.load(source)
+        assert configs["bootstrap.json"]["setup_commands"][-1][-1] == setup_secret
+        assert configs["bootstrap.json"]["env"] == {"EXPLICIT_SECRET": env_secret}
+        assert configs["tool-host.json"]["env"] == {"EXPLICIT_SECRET": env_secret}
+        definition = archive.extractfile("tool-definitions/0/private.json")
+        assert definition is not None
+        assert json.load(definition)["args"][-1] == tool_secret
+        assert caller_secret.encode() not in uploads[0]
+        assert token.encode() not in uploads[0]

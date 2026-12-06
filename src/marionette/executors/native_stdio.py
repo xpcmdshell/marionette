@@ -476,8 +476,8 @@ def _terminate(process: subprocess.Popen[bytes]) -> None:
         process.wait()
 
 
-def run(worker: Path, wire: Any) -> int:
-    """Run ``worker`` as an isolated guest and relay its framed protocol."""
+def run(worker: Path, wire: Any, *, args: tuple[str, ...] = ()) -> int:
+    """Relay a worker's framed protocol, passing ``args`` after its guest handshake."""
     _bind_windows_process_tree()
     token = secrets.token_urlsafe(32)
     writer = _PacketWriter(sys.stdout.buffer, wire)
@@ -495,7 +495,7 @@ def run(worker: Path, wire: Any) -> int:
         state = _State(wake_write)
 
         process = subprocess.Popen(
-            [sys.executable, "-u", str(worker), "--guest", str(port), token],
+            [sys.executable, "-u", str(worker), "--guest", str(port), token, *args],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

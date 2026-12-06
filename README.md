@@ -8,8 +8,8 @@
 
 <p align="center">
   <a href="https://github.com/xpcmdshell/marionette/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/xpcmdshell/marionette/actions/workflows/ci.yml/badge.svg"></a>
-  <img alt="Python 3.13+" src="https://img.shields.io/badge/python-3.13%2B-0F766E">
-  <img alt="MCP &amp; Python SDK" src="https://img.shields.io/badge/interface-MCP%20%26%20Python%20SDK-0F766E">
+  <img alt="Python 3.13+" src="https://img.shields.io/badge/python-3.13%2B-2B5B84">
+  <img alt="MCP &amp; Python SDK" src="https://img.shields.io/badge/interface-MCP%20%26%20Python%20SDK-2B5B84">
 </p>
 
 <p align="center">

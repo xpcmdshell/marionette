@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from marionette import Pyodide, PythonToolProvider, Runtime
+from marionette import Pyodide, PythonToolProvider, Runtime, ToolConfig
 
 
 def add(a: int, b: int) -> int:
@@ -21,8 +21,10 @@ async def test_pyodide_python_calls_host_tool_through_runtime_boundary() -> None
         return await call_next(request, context)
 
     runtime = Runtime(
-        tools=[PythonToolProvider(namespace="math", functions={"add": add})],
-        tool_middleware=[audit_middleware],
+        tools=ToolConfig.local(
+            [PythonToolProvider(namespace="math", functions={"add": add})],
+            middleware=[audit_middleware],
+        ),
     )
 
     async with runtime:

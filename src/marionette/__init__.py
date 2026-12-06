@@ -34,6 +34,7 @@ from marionette.sandbox import Sandbox
 from marionette.satellite import SatelliteServer
 from marionette.session import Session, SessionBusyError, SessionClosedError
 from marionette.storage import FileStorage, Storage
+from marionette.tool_config import ToolConfig
 from marionette.tools import (
     CLICommand,
     CLIToolProvider,
@@ -88,6 +89,7 @@ __all__ = [
     "RunResult",
     "RunError",
     "ErrorInfo",
+    "ToolConfig",
     "ToolProvider",
     "ToolSpec",
     "ToolContext",

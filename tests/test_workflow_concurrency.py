@@ -11,6 +11,7 @@ from marionette import (
     ModalPython,
     PythonToolProvider,
     Runtime,
+    ToolConfig,
 )
 
 
@@ -30,7 +31,9 @@ async def test_stored_workflows_isolate_contextvars_across_concurrent_nested_tas
 
     artifacts = MemoryArtifactStore()
     runtime = Runtime(
-        tools=[PythonToolProvider(namespace="probe", functions={"record_context": record_context})],
+        tools=ToolConfig.local(
+            [PythonToolProvider(namespace="probe", functions={"record_context": record_context})]
+        ),
         artifacts=artifacts,
     )
     source = """
@@ -200,7 +203,9 @@ async def test_stored_workflow_thread_pool_calls_back_into_interpreter_or_report
 
     runtime = Runtime(
         artifacts=artifacts,
-        tools=[PythonToolProvider(namespace="report", functions={"render": render})],
+        tools=ToolConfig.local(
+            [PythonToolProvider(namespace="report", functions={"render": render})]
+        ),
     )
     source = """
 import asyncio

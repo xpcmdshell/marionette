@@ -19,6 +19,7 @@ from marionette import (
     RuntimeClient,
     Sandbox,
     SatelliteServer,
+    ToolConfig,
     create_mcp_server,
 )
 from marionette.client import RemoteRuntimeError
@@ -52,7 +53,6 @@ async def _owned_vms_are_reclaimed():
 def _executor(**options: Any) -> MicrosandboxPython:
     return MicrosandboxPython(
         workspace=_TOOL_WORKSPACE,
-        tool_factory="host_tools:create_tools",
         **options,
     )
 
@@ -78,7 +78,10 @@ async def test_restricted_scripts_use_native_vm_tools_without_caller_authority(
         sandbox=Sandbox(network="deps-only") if network == "public" else Sandbox.locked(),
         env={"MARIONETTE_TEST_GUEST_VALUE": "explicit"},
     )
-    async with Runtime(deps=["numpy"] if network == "public" else []) as runtime:
+    async with Runtime(
+        deps=["numpy"] if network == "public" else [],
+        tools=ToolConfig.factory("host_tools:create_tools"),
+    ) as runtime:
         async with runtime.session(executor=executor, timeout=30) as session:
             groups = await session.tools.list()
             assert {group["name"] for group in groups} == {"native", "cli", "http", "mcp"}
@@ -189,7 +192,7 @@ async def test_script_permissions_apply_to_the_vm_not_its_tools(
 ) -> None:
     caller_file = tmp_path / "caller-only.txt"
     caller_file.write_text("must remain on the caller")
-    async with Runtime() as runtime:
+    async with Runtime(tools=ToolConfig.factory("host_tools:create_tools")) as runtime:
         async with runtime.session(executor=_executor(network="none", sandbox=policy)) as session:
             info = await session.tools.call("native.info")
             await session.tools.call(
@@ -247,7 +250,9 @@ async def test_jobs_have_distinct_vms_and_share_only_explicit_durable_storage(
 ) -> None:
     storage = FileStorage(tmp_path / "storage")
     executor = _executor(network="none", sandbox=Sandbox(fs="real"))
-    async with Runtime(storage=storage) as runtime:
+    async with Runtime(
+        storage=storage, tools=ToolConfig.factory("host_tools:create_tools")
+    ) as runtime:
         async with AsyncExitStack() as sessions:
             first, second = await asyncio.gather(
                 sessions.enter_async_context(runtime.session(executor=executor)),
@@ -319,7 +324,7 @@ async def test_jobs_have_distinct_vms_and_share_only_explicit_durable_storage(
 
 @pytest.mark.asyncio
 async def test_vm_timeout_reclaims_native_tool_work_but_preserves_acknowledged_writes() -> None:
-    async with Runtime() as runtime:
+    async with Runtime(tools=ToolConfig.factory("host_tools:create_tools")) as runtime:
         async with runtime.session(executor=_executor(network="none")) as session:
             saved = await session.run("await artifacts.save('before-timeout', b'committed')")
             saved.raise_for_status()
@@ -340,28 +345,22 @@ async def test_backend_tool_configuration_failures_never_fall_back_to_caller_too
         return "caller"
 
     async with Runtime(
-        tools=[PythonToolProvider(namespace="caller", functions={"local": local})]
+        tools=ToolConfig.local([PythonToolProvider(namespace="caller", functions={"local": local})])
     ) as runtime:
-        with pytest.raises(Exception, match="application-local Runtime tools"):
-            async with runtime.session(executor=MicrosandboxPython(network="none")):
-                pytest.fail("Backend accepted application-local tools")
+        with pytest.raises(ValueError):
+            runtime.session(executor=MicrosandboxPython(network="none"))
     assert invoked == []
 
     definitions = tmp_path / "tools"
     definitions.mkdir()
     (definitions / "broken.yaml").write_text("name: broken\ntype: unknown-provider\n")
-    async with Runtime() as runtime:
+    async with Runtime(tools=ToolConfig.directory(definitions)) as runtime:
         with pytest.raises(Exception):
-            async with runtime.session(
-                executor=MicrosandboxPython(network="none", tools=(definitions,))
-            ):
+            async with runtime.session(executor=MicrosandboxPython(network="none")):
                 pytest.fail("Malformed backend tool configuration was accepted")
+    async with Runtime(tools=ToolConfig.factory("missing_module:create_tools")) as runtime:
         with pytest.raises(Exception, match="ModuleNotFoundError"):
-            async with runtime.session(
-                executor=MicrosandboxPython(
-                    network="none", tool_factory="missing_module:create_tools"
-                )
-            ):
+            async with runtime.session(executor=MicrosandboxPython(network="none")):
                 pytest.fail("Missing backend factory was accepted")
 
 
@@ -371,7 +370,10 @@ async def test_mcp_and_satellite_address_their_session_tools_and_reset_the_vm(
     frontend: str,
 ) -> None:
     async with AsyncExitStack() as stack:
-        runtime = await stack.enter_async_context(Runtime())
+        tools = ToolConfig.factory("host_tools:create_tools")
+        runtime = await stack.enter_async_context(
+            Runtime(tools=None if frontend == "remote-worker" else tools)
+        )
         executor = _executor(network="none")
         if frontend == "satellite":
             satellite = await stack.enter_async_context(
@@ -410,7 +412,7 @@ async def test_mcp_and_satellite_address_their_session_tools_and_reset_the_vm(
                     await asyncio.gather(pending, return_exceptions=True)
             server = create_mcp_server(remote)
         elif frontend == "remote-worker":
-            worker_runtime = await stack.enter_async_context(Runtime())
+            worker_runtime = await stack.enter_async_context(Runtime(tools=tools))
             satellite = await stack.enter_async_context(
                 SatelliteServer(
                     worker_runtime, executor_factory=lambda: executor, auth_token="test-token"

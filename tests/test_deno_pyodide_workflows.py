@@ -11,6 +11,7 @@ from marionette import (
     Pyodide,
     PythonToolProvider,
     Runtime,
+    ToolConfig,
     WorkflowLibrary,
 )
 
@@ -24,7 +25,9 @@ async def test_sandboxed_python_can_create_search_and_invoke_workflows(tmp_path:
     workflows = WorkflowLibrary(store=MemoryWorkflowStore())
     artifacts = MemoryArtifactStore()
     runtime = Runtime(
-        tools=[PythonToolProvider(namespace="text", functions={"uppercase": uppercase})],
+        tools=ToolConfig.local(
+            [PythonToolProvider(namespace="text", functions={"uppercase": uppercase})]
+        ),
         artifacts=artifacts,
         workflows=workflows,
     )

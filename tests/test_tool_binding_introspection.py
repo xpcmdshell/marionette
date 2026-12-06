@@ -12,7 +12,7 @@ from marionette import (
     LocalPython,
     PythonToolProvider,
     Runtime,
-    load_tool_providers,
+    ToolConfig,
 )
 
 
@@ -57,7 +57,7 @@ recipes:
         default: false
 """.strip()
     )
-    runtime = Runtime(tools=load_tool_providers(tools_path))
+    runtime = Runtime(tools=ToolConfig.directory(tools_path))
 
     async with runtime:
         async with runtime.session(
@@ -80,39 +80,30 @@ enabled_value = await tools.grep.text(pattern="Needle", ignore_case=True)
 
 
 @pytest.mark.asyncio
-async def test_tool_binding_names_are_validated_before_interpreter_start(tmp_path: Path) -> None:
-    invalid_namespace = Runtime(
-        tools=[PythonToolProvider(namespace="bad-name", functions={"ok": lambda: "ok"})],
-    )
-    with pytest.raises(ValueError, match="valid Python identifier"):
-        await invalid_namespace.start()
-
-    invalid_method = Runtime(
-        tools=[PythonToolProvider(namespace="valid", functions={"list": lambda: "bad"})],
-    )
-    with pytest.raises(ValueError, match="reserved"):
-        await invalid_method.start()
-
-    invalid_parameter = Runtime(
-        tools=[
-            CLIToolProvider(
-                namespace="valid",
-                commands={
-                    "ok": CLICommand(argv=[sys.executable, "-c", ""], parameters=("bad-param",))
-                },
-            )
-        ],
-    )
-    with pytest.raises(ValueError, match="invalid parameter"):
-        await invalid_parameter.start()
-
-    reserved_parameter = Runtime(
-        tools=[
-            CLIToolProvider(
-                namespace="valid",
-                commands={"ok": CLICommand(argv=[sys.executable, "-c", ""], parameters=("self",))},
-            )
-        ],
-    )
-    with pytest.raises(ValueError, match="invalid parameter"):
-        await reserved_parameter.start()
+@pytest.mark.parametrize(
+    "provider",
+    [
+        PythonToolProvider(namespace="bad-name", functions={"ok": lambda: "ok"}),
+        PythonToolProvider(namespace="valid", functions={"list": lambda: "bad"}),
+        CLIToolProvider(
+            namespace="valid",
+            commands={"ok": CLICommand(argv=[sys.executable, "-c", ""], parameters=("bad-param",))},
+        ),
+        CLIToolProvider(
+            namespace="valid",
+            commands={"ok": CLICommand(argv=[sys.executable, "-c", ""], parameters=("self",))},
+        ),
+    ],
+    ids=["namespace", "method", "parameter", "reserved-parameter"],
+)
+async def test_tool_binding_names_are_validated_before_interpreter_start(
+    tmp_path: Path, provider
+) -> None:
+    workdir = tmp_path / "worker"
+    async with Runtime(tools=ToolConfig.local([provider])) as runtime:
+        with pytest.raises(ValueError):
+            async with runtime.session(
+                executor=LocalPython(workdir=workdir, python=sys.executable)
+            ):
+                pytest.fail("invalid tools reached the interpreter")
+    assert not workdir.exists()

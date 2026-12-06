@@ -1,21 +1,36 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
+import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from importlib.metadata import version
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 from websockets.asyncio.client import ClientConnection, connect
 
 from marionette.executors._process import _finish_cleanup
-from marionette.executors.python_env import WORKER_PACKAGES
+from marionette.executors.host_assets import (
+    bootstrap_config,
+    require_portable_tools,
+    stage_runtime_sources,
+    stage_session_sources,
+    tool_host_config,
+    validate_env,
+    validate_positive_int,
+    validate_positive_timeout,
+)
 from marionette.executors.remote import RemoteError, RemoteWorkerConnection
+from marionette.sandbox import Sandbox
+from marionette.tool_config import ToolConfig
 
 _WORKER_PORT = 8765
+_GUEST_ROOT = "/opt/marionette"
+_GUEST_PYTHON = f"{_GUEST_ROOT}/venv/bin/python"
 
 _DIAGNOSTIC_BYTES = 64 * 1024
 _DIAGNOSTIC_TIMEOUT = 2.0
@@ -110,9 +125,45 @@ class _ModalConnection(RemoteWorkerConnection):
             await _terminate(self._sandbox)
 
 
+def _stage_sources(
+    target: Path, executor: ModalPython, tools: ToolConfig | None
+) -> tuple[Path, Path]:
+    """Stage base runtime assets separately from session files so Modal caches bootstrap."""
+    runtime_dir = target / "runtime"
+    session_dir = target / "session"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    session_dir.mkdir(parents=True, exist_ok=True)
+    stage_runtime_sources(runtime_dir / "lib")
+    bootstrap_path = runtime_dir / "bootstrap.json"
+    bootstrap_path.write_text(
+        json.dumps(bootstrap_config(_GUEST_ROOT, timeout=executor.startup_timeout)),
+        encoding="utf-8",
+    )
+    bootstrap_path.chmod(0o600)
+
+    stage_session_sources(session_dir, executor.workspace, tools)
+    tool_host_path = session_dir / "tool-host.json"
+    tool_host_path.write_text(
+        json.dumps(
+            tool_host_config(
+                _GUEST_ROOT,
+                sandbox=executor.sandbox,
+                startup_timeout=executor.startup_timeout,
+                tools=tools,
+                env={},
+            )
+        ),
+        encoding="utf-8",
+    )
+    tool_host_path.chmod(0o600)
+    return runtime_dir, session_dir
+
+
 @dataclass(frozen=True, slots=True)
 class ModalPython:
-    """A persistent Python interpreter in an owned, network-enabled Modal container."""
+    """Run Deno/Pyodide scripts and their explicit native tools in a Modal container."""
+
+    tool_host: ClassVar[Literal["executor"]] = "executor"
 
     app_name: str = "marionette"
     image: modal.Image | None = None
@@ -121,49 +172,25 @@ class ModalPython:
     memory: int | tuple[int, int] = (1024, 1024)
     sandbox_timeout: int = 900
     startup_timeout: float = 300.0
+    sandbox: Sandbox = Sandbox.locked()
+    workspace: Path | str | None = None
+    env: Mapping[str, str] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
-        if not self.app_name.strip():
+        if not isinstance(self.app_name, str) or not self.app_name.strip():
             raise ValueError("app_name must not be empty")
-        if not math.isfinite(self.startup_timeout) or self.startup_timeout <= 0:
-            raise ValueError("startup_timeout must be finite and positive")
-        if not isinstance(self.sandbox_timeout, int) or not 1 <= self.sandbox_timeout <= 86400:
-            raise ValueError("sandbox_timeout must be an integer between 1 and 86400 seconds")
+        validate_positive_timeout(self.startup_timeout, "startup_timeout")
+        validate_positive_int(self.sandbox_timeout, "sandbox_timeout", maximum=86400)
+        if self.workspace is not None:
+            object.__setattr__(self, "workspace", Path(self.workspace).expanduser().resolve())
+        object.__setattr__(self, "env", validate_env(self.env))
 
-    async def open(self) -> _ModalConnection:
+    async def open(self, *, tools: ToolConfig | None = None) -> _ModalConnection:
+        require_portable_tools(tools)
         sdk = _sdk()
+        if self.workspace is not None and not self.workspace.is_dir():
+            raise ValueError(f"Backend source directory does not exist: {self.workspace}")
         app = await sdk.App.lookup.aio(self.app_name, create_if_missing=True, client=self.client)
-        source = Path(__file__).resolve().parent
-        image = (
-            self.image if self.image is not None else sdk.Image.debian_slim(python_version="3.12")
-        )
-        worker_packages = (*WORKER_PACKAGES, f"websockets=={version('websockets')}")
-        package_args = " ".join(worker_packages)
-        image = (
-            image.uv_pip_install(*worker_packages)
-            .run_commands(
-                "uv venv --no-config --no-python-downloads --system-site-packages --python python /opt/marionette/venv",
-                f"uv pip install --no-config --no-python-downloads --python /opt/marionette/venv/bin/python {package_args}",
-            )
-            .add_local_file(source.parent / "guest.py", "/opt/marionette/guest.py", copy=True)
-            .add_local_file(source.parent / "wire.py", "/opt/marionette/wire.py", copy=True)
-            .add_local_file(
-                source / "local_worker.py", "/opt/marionette/executors/local_worker.py", copy=True
-            )
-            .add_local_file(
-                source / "native_stdio.py", "/opt/marionette/executors/native_stdio.py", copy=True
-            )
-            .add_local_file(
-                source / "websocket_worker.py",
-                "/opt/marionette/executors/websocket_worker.py",
-                copy=True,
-            )
-            .add_local_file(
-                source / "_process.py", "/opt/marionette/executors/_process.py", copy=True
-            )
-            .workdir("/work")
-        )
-        worker_python = "/opt/marionette/venv/bin/python"
         health_check = (
             "import http.client\n"
             f"connection = http.client.HTTPConnection('127.0.0.1', {_WORKER_PORT}, timeout=1)\n"
@@ -172,44 +199,90 @@ class ModalPython:
             "connection.close()\n"
         )
         name = f"marionette-{uuid4().hex}"
-        try:
-            sandbox = await sdk.Sandbox.create.aio(
-                worker_python,
-                "-u",
-                "/opt/marionette/executors/websocket_worker.py",
-                "--port",
-                str(_WORKER_PORT),
-                app=app,
-                name=name,
-                image=image,
-                cpu=self.cpu,
-                memory=self.memory,
-                timeout=self.sandbox_timeout,
-                block_network=False,
-                readiness_probe=sdk.Probe.with_exec(worker_python, "-c", health_check),
-                client=self.client,
+        with tempfile.TemporaryDirectory(prefix="marionette-modal-") as directory:
+            staged = Path(directory)
+            staging = asyncio.create_task(asyncio.to_thread(_stage_sources, staged, self, tools))
+            await _finish_cleanup(staging)
+            runtime_dir, session_dir = staging.result()
+            image = (
+                self.image
+                if self.image is not None
+                else sdk.Image.debian_slim(python_version="3.13")
             )
-        except sdk.exception.ImageBuildError:
-            # Modal finishes image preparation before requesting a sandbox.
-            raise
-        except BaseException as opening_error:
+            # Layer static runtime bootstrap before session workspace and tool
+            # definitions so Modal reuses the cached venv/Deno/Pyodide layer.
+            image = (
+                image.add_local_dir(runtime_dir, _GUEST_ROOT, copy=True)
+                .run_commands(
+                    f"python {_GUEST_ROOT}/lib/marionette/executors/host_bootstrap.py "
+                    f"{_GUEST_ROOT}/bootstrap.json"
+                )
+                .add_local_dir(session_dir / "workspace", f"{_GUEST_ROOT}/workspace", copy=True)
+                .add_local_file(
+                    session_dir / "tool-host.json", f"{_GUEST_ROOT}/tool-host.json", copy=True
+                )
+            )
+            definitions_dir = session_dir / "tool-definitions"
+            if definitions_dir.is_dir():
+                image = image.add_local_dir(
+                    definitions_dir, f"{_GUEST_ROOT}/tool-definitions", copy=True
+                )
+            image = image.workdir(f"{_GUEST_ROOT}/workspace")
 
-            async def reclaim() -> None:
-                async with asyncio.timeout(60):
-                    allocated = await sdk.Sandbox.from_name.aio(
-                        self.app_name, name, client=self.client
-                    )
-                await _terminate(allocated)
+            async def create() -> Any:
+                return await sdk.Sandbox.create.aio(
+                    _GUEST_PYTHON,
+                    "-u",
+                    "-m",
+                    "marionette.executors.websocket_worker",
+                    "--port",
+                    str(_WORKER_PORT),
+                    f"{_GUEST_ROOT}/tool-host.json",
+                    app=app,
+                    name=name,
+                    image=image,
+                    cpu=self.cpu,
+                    memory=self.memory,
+                    timeout=self.sandbox_timeout,
+                    block_network=False,
+                    secrets=[sdk.Secret.from_dict(dict(self.env))] if self.env else [],
+                    readiness_probe=sdk.Probe.with_exec(_GUEST_PYTHON, "-c", health_check),
+                    client=self.client,
+                )
 
+            creation = asyncio.create_task(create())
             try:
-                await _finish_cleanup(asyncio.create_task(reclaim()))
-            except Exception as cleanup_error:
-                raise RemoteError(
-                    f"Modal startup failed ({type(opening_error).__name__}: {opening_error}); "
-                    f"cleanup unconfirmed for {self.app_name}/{name}: {cleanup_error}. "
-                    f"Any accepted sandbox has a {self.sandbox_timeout}s maximum lifetime."
-                ) from opening_error
-            raise
+                sandbox = await asyncio.shield(creation)
+            except sdk.exception.ImageBuildError:
+                # Modal finishes image preparation before requesting a sandbox.
+                raise
+            except BaseException as opening_error:
+                creation.cancel()
+
+                async def reclaim() -> None:
+                    # SDK image uploads may still read the staged files while
+                    # cancellation settles. Keep them alive and reclaim any
+                    # sandbox accepted before the create response was lost.
+                    try:
+                        allocated = await creation
+                    except sdk.exception.ImageBuildError:
+                        return
+                    except BaseException:
+                        async with asyncio.timeout(60):
+                            allocated = await sdk.Sandbox.from_name.aio(
+                                self.app_name, name, client=self.client
+                            )
+                    await _terminate(allocated)
+
+                try:
+                    await _finish_cleanup(asyncio.create_task(reclaim()))
+                except Exception as cleanup_error:
+                    raise RemoteError(
+                        f"Modal startup failed ({type(opening_error).__name__}: {opening_error}); "
+                        f"cleanup unconfirmed for {self.app_name}/{name}: {cleanup_error}. "
+                        f"Any accepted sandbox has a {self.sandbox_timeout}s maximum lifetime."
+                    ) from opening_error
+                raise
         try:
             await sandbox.wait_until_ready.aio(timeout=math.ceil(self.startup_timeout))
             credentials = await sandbox.create_connect_token.aio(port=_WORKER_PORT)
@@ -235,10 +308,14 @@ class ModalPython:
         return {
             "executor": "modal-python",
             "transport": "modal-websocket-messagepack",
+            "python_runtime": "pyodide",
+            "tool_host": "executor",
+            "fs": self.sandbox.fs,
             "enforced": {
-                "files": "container",
-                "commands": "container",
-                "network": "allowed",
-                "dependencies": "owned-managed-venv",
+                "files": "allow" if self.sandbox.fs == "real" else "deno",
+                "commands": "allow" if self.sandbox.commands == "allow" else "deno",
+                "network": "allow" if self.sandbox.network == "allow" else "deno",
+                "container_network": "allowed",
+                "dependencies": "pyodide",
             },
         }

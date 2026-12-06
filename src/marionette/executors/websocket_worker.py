@@ -1,4 +1,4 @@
-"""Expose the native worker byte stream over one WebSocket connection."""
+"""Expose the native tool host byte stream over one WebSocket connection."""
 
 from __future__ import annotations
 
@@ -11,17 +11,18 @@ import sys
 from http import HTTPStatus
 from pathlib import Path
 
-from _process import _finish_cleanup, _terminate_process
 from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
+
+from marionette.executors._process import _finish_cleanup, _terminate_process
 
 _CHUNK_BYTES = 64 * 1024
 _DIAGNOSTIC_BYTES = 64 * 1024
 
 
 class WorkerRelay:
-    """Relay one WebSocket session to an owned native worker process."""
+    """Relay one WebSocket session to an owned native tool host process."""
 
     def __init__(
         self,
@@ -141,13 +142,15 @@ async def _open_stream(sock: socket.socket) -> tuple[asyncio.StreamReader, async
 
 
 async def _spawn_worker(
-    worker_path: Path, control: socket.socket, stderr: socket.socket
+    config_path: Path, control: socket.socket, stderr: socket.socket
 ) -> asyncio.subprocess.Process:
     creation = asyncio.create_task(
         asyncio.create_subprocess_exec(
             sys.executable,
             "-u",
-            str(worker_path),
+            "-m",
+            "marionette.executors.tool_host",
+            str(config_path),
             stdin=control,
             stdout=control,
             stderr=stderr,
@@ -193,12 +196,10 @@ async def _shutdown(
             await server.wait_closed()
 
 
-async def run(port: int) -> None:
+async def run(port: int, config_path: Path) -> None:
     if os.name != "posix":
         raise RuntimeError("The container worker relay requires POSIX socket stdio")
-    worker_path = Path(__file__).with_name("local_worker.py").resolve()
-    if not worker_path.is_file():
-        raise FileNotFoundError(f"Native worker not found: {worker_path}")
+    config_path = config_path.resolve(strict=True)
 
     with contextlib.ExitStack() as child_handles:
         async with contextlib.AsyncExitStack() as streams:
@@ -215,7 +216,7 @@ async def run(port: int) -> None:
             # The relay owns byte streams independently of subprocess lifetime.
             # Explicit descriptors keep asyncio's Process.wait() tied to leader
             # exit, not EOF on output channels inherited by surviving children.
-            process = await _spawn_worker(worker_path, control_child, stderr_child)
+            process = await _spawn_worker(config_path, control_child, stderr_child)
             child_handles.close()
             relay = WorkerRelay(stdin, stdout, stderr)
             stderr_task = asyncio.create_task(relay.drain_stderr())
@@ -269,8 +270,9 @@ def _port(value: str) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True, type=_port)
+    parser.add_argument("config", type=Path)
     args = parser.parse_args()
-    asyncio.run(run(args.port))
+    asyncio.run(run(args.port, args.config))
 
 
 if __name__ == "__main__":

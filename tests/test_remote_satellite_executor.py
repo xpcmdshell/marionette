@@ -7,6 +7,8 @@ from pathlib import Path
 import httpx
 import msgpack
 import pytest
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosedError
 
 from marionette import (
     FileStorage,
@@ -16,6 +18,8 @@ from marionette import (
     Runtime,
     RuntimeClient,
     SatelliteServer,
+    ToolConfig,
+    check_runtime_health,
 )
 from marionette.client import RemoteRuntimeError, RemoteRuntimeUnauthorizedError
 from marionette.executors.remote import RemoteUnauthorizedError
@@ -37,12 +41,15 @@ class _RawWorkerConnection:
 
 
 class _RawExecutor:
+    tool_host = "application"
     startup_timeout = 5.0
 
     def __init__(self, connection: _RawWorkerConnection) -> None:
         self.connection = connection
 
-    async def open(self) -> _RawWorkerConnection:
+    async def open(self, *, tools: ToolConfig | None = None) -> _RawWorkerConnection:
+        if tools is not None:
+            raise ValueError("application tools belong to Runtime")
         return self.connection
 
     def capabilities(self) -> dict[str, object]:
@@ -80,6 +87,37 @@ async def test_raw_worker_relay_preserves_opaque_packets_in_both_directions() ->
         if remote is not None:
             await remote.close()
         await server.close()
+
+
+@pytest.mark.asyncio
+async def test_satellite_can_relay_multiple_remote_worker_connections(tmp_path: Path) -> None:
+    async with (
+        SatelliteServer(
+            Runtime(),
+            executor_factory=lambda: LocalPython(workdir=tmp_path, python=sys.executable),
+            auth_token="native-token",
+        ) as native,
+        SatelliteServer(
+            Runtime(),
+            executor_factory=lambda: RemotePython(native.url, token="native-token"),
+            auth_token="relay-token",
+        ) as relay,
+        Runtime() as runtime,
+    ):
+        executor = RemotePython(relay.url, token="relay-token")
+        async with (
+            runtime.session(executor=executor) as first,
+            runtime.session(executor=executor) as second,
+        ):
+            seeded = await first.run("counter = 40\ncounter")
+            seeded.raise_for_status()
+            independent = await second.run("'counter' in globals()")
+            independent.raise_for_status()
+            assert independent.value is False
+            await second.close()
+            continued = await first.run("counter += 2\ncounter")
+            continued.raise_for_status()
+            assert continued.value == 42
 
 
 @pytest.mark.asyncio
@@ -160,32 +198,119 @@ async def test_runtime_client_enforces_auth_and_resource_limits(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_remote_python_worker_callbacks_use_initiating_runtime_capabilities(
+async def test_raw_remote_worker_uses_initiating_runtime_storage_without_tools(
     tmp_path: Path,
 ) -> None:
+    host_runtime = Runtime(storage=FileStorage(tmp_path / "server-storage"))
+    caller_storage = FileStorage(tmp_path / "caller-storage")
+    async with (
+        SatelliteServer(
+            host_runtime,
+            executor_factory=lambda: LocalPython(
+                workdir=tmp_path / "worker", python=sys.executable
+            ),
+            auth_token="secret",
+        ) as server,
+        Runtime(storage=caller_storage) as runtime,
+    ):
+        executor = RemotePython(server.url, token="secret")
+        async with runtime.session(executor=executor) as session:
+            result = await session.run(
+                """
+value = bytes(range(256))
+await artifacts.save("raw-value", value)
+await workflows.create(
+    name="restore",
+    source="async def run():\\n    return {'payload': await artifacts.load('raw-value'), 'integer': 1 << 4096}\\n",
+)
+await workflows.restore()
+"""
+            )
+            result.raise_for_status()
+            expected = {"payload": bytes(range(256)), "integer": 1 << 4096}
+            assert result.value == expected
+        async with runtime.session(executor=executor) as replacement:
+            restored = await replacement.run("await workflows.restore()")
+            restored.raise_for_status()
+            assert restored.value == expected
+        assert await runtime.artifacts.load("raw-value") == expected["payload"]
+        assert await host_runtime.artifacts.exists("raw-value") is False
+
+
+@pytest.mark.asyncio
+async def test_raw_worker_without_tools_supports_discovery_and_health() -> None:
+    async with (
+        SatelliteServer(
+            Runtime(),
+            executor_factory=lambda: LocalPython(python=sys.executable),
+            auth_token="secret",
+        ) as server,
+        Runtime() as runtime,
+    ):
+        executor = RemotePython(server.url, token="secret")
+        async with runtime.session(executor=executor) as session:
+            assert await session.tools.list() == []
+            assert await session.tools.search("missing") == []
+            with pytest.raises(LookupError):
+                await session.tools.call("missing.tool")
+            discovered = await session.run("await tools.list()")
+            discovered.raise_for_status()
+            assert discovered.value == []
+
+        health = await check_runtime_health(runtime, executor=executor)
+        assert health["status"] == "healthy"
+        assert health["tools"] == {"count": 0, "namespaces": []}
+
+
+@pytest.mark.asyncio
+async def test_server_local_tools_reject_raw_workers_but_work_in_hosted_sessions(
+    tmp_path: Path,
+) -> None:
+    worker = tmp_path / "worker"
+    calls: list[str] = []
+
     def echo(text: str) -> str:
+        calls.append(text)
         return text.upper()
 
     runtime = Runtime(
-        tools=[PythonToolProvider(namespace="app", functions={"echo": echo})],
+        tools=ToolConfig.local([PythonToolProvider(namespace="app", functions={"echo": echo})])
     )
-    server = SatelliteServer(
-        Runtime(),
-        executor_factory=lambda: LocalPython(workdir=tmp_path / "worker", python=sys.executable),
+    async with SatelliteServer(
+        runtime,
+        executor_factory=lambda: LocalPython(workdir=worker, python=sys.executable),
         auth_token="secret",
-    )
-    await server.start()
-    try:
-        async with runtime:
-            async with runtime.session(
-                executor=RemotePython(server.url, token="secret")
-            ) as session:
-                result = await session.run('await tools.app.echo(text="remote callback")')
-    finally:
-        await server.close()
+    ) as server:
+        async with connect(
+            server.url.replace("http://", "ws://") + "/worker",
+            additional_headers={"Authorization": "Bearer secret"},
+        ) as websocket:
+            with pytest.raises(ConnectionClosedError) as rejected:
+                await websocket.recv()
+        assert rejected.value.rcvd.code == 1008
+        assert not worker.exists()
+        assert calls == []
 
-    assert result.status == "ok"
-    assert result.value == "REMOTE CALLBACK"
+        async with RuntimeClient.connect(server.url, token="secret") as client:
+            async with client.session() as session:
+                assert [group["name"] for group in await session.tools.list()] == ["app"]
+                assert await session.tools.call("app.echo", {"text": "sdk"}) == "SDK"
+                executed = await session.run('await tools.app.echo(text="guest")')
+                executed.raise_for_status()
+                assert executed.value == "GUEST"
+                await session.close()
+                async with httpx.AsyncClient(headers={"Authorization": "Bearer secret"}) as http:
+                    for session_id in (None, session.id):
+                        payload = {
+                            "target": "tools",
+                            "method": "call",
+                            "arguments": {"name": "app.echo", "arguments": {"text": "no session"}},
+                        }
+                        if session_id is not None:
+                            payload["session_id"] = session_id
+                        response = await http.post(f"{server.url}/call", json=payload)
+                        assert response.status_code == 400
+        assert calls == ["sdk", "guest"]
 
 
 @pytest.mark.asyncio

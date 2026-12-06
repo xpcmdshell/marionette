@@ -4,6 +4,10 @@ import json
 import subprocess
 import sys
 
+import pytest
+
+from marionette import SpritePython
+
 
 def test_native_execution_works_without_sprites_and_sprite_reports_install_requirement(tmp_path):
     completed = subprocess.run(
@@ -48,3 +52,18 @@ asyncio.run(main())
     report = json.loads(completed.stdout)
     assert report["local"] == 42
     assert "marionette[sprites]" in report["error"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"setup_commands": ("python -m pip install cowsay",)},
+        {"setup_commands": ((),)},
+        {"setup_commands": (("python", "bad\0argument"),)},
+        {"env": {"INVALID=NAME": "value"}},
+        {"env": {"NAME": 42}},
+    ],
+)
+def test_invalid_backend_configuration_is_rejected_before_opening(options):
+    with pytest.raises((TypeError, ValueError)):
+        SpritePython(**options)

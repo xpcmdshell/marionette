@@ -12,6 +12,7 @@ from marionette import (
     PythonToolProvider,
     Runtime,
     SessionClosedError,
+    ToolConfig,
 )
 
 
@@ -144,7 +145,7 @@ async def test_host_can_stop_guest_stuck_in_async_cleanup(
     provider = PythonToolProvider(
         namespace="control", functions={"cleanup_started": cleanup_started}
     )
-    async with Runtime(tools=[provider]) as runtime:
+    async with Runtime(tools=ToolConfig.local([provider])) as runtime:
         async with runtime.session(executor=interpreter_executor) as session:
             running = asyncio.create_task(
                 session.run(

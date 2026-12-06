@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from marionette import Executor, LocalPython, PythonToolProvider, Runtime
+from marionette import Executor, LocalPython, PythonToolProvider, Runtime, ToolConfig
 
 
 @pytest.mark.asyncio
@@ -41,7 +41,9 @@ async def test_unencodable_host_results_do_not_strand_guest_or_discard_state(
         return object()
 
     runtime = Runtime(
-        tools=[PythonToolProvider(namespace="broken", functions={"result": unsupported})]
+        tools=ToolConfig.local(
+            [PythonToolProvider(namespace="broken", functions={"result": unsupported})]
+        )
     )
     async with runtime:
         async with runtime.session(executor=interpreter_executor) as session:
@@ -88,7 +90,9 @@ async def test_python_payloads_cross_tools_and_results_without_intermediary_inte
         return {**value, "host_buffer": memoryview(b"wxyz")[::2]}
 
     async with Runtime(
-        tools=[PythonToolProvider(namespace="binary", functions={"exchange": exchange})]
+        tools=ToolConfig.local(
+            [PythonToolProvider(namespace="binary", functions={"exchange": exchange})]
+        )
     ) as runtime:
         async with runtime.session(executor=interpreter_executor) as session:
             result = await session.run(

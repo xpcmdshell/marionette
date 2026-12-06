@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
-import inspect
 import json
 import os
 import signal
@@ -19,7 +17,8 @@ from marionette.executors.base import WorkerConnection
 from marionette.executors.deno import Pyodide
 from marionette.guest import search_tools, tool_groups
 from marionette.sandbox import Sandbox
-from marionette.tools import ToolContext, ToolRegistry, ToolRequest, load_tool_providers
+from marionette.tool_config import ToolConfig
+from marionette.tools import ToolContext, ToolRegistry, ToolRequest
 
 
 class _Control:
@@ -56,24 +55,16 @@ class _Control:
 
 async def _registry(config: dict[str, Any]) -> ToolRegistry:
     factory_name = config.get("tool_factory")
-    if factory_name:
-        module_name, separator, attribute = str(factory_name).partition(":")
-        if not separator or not module_name or not attribute:
-            raise ValueError("tool_factory must name an importable module:factory")
-        # Only explicitly provisioned workspace code is imported. Nothing is
-        # reconstructed from a callable or pickle supplied by the application.
+    if factory_name is not None:
+        # Workspace modules are available only on this native tool host. The
+        # application never imports user code while staging a portable config.
         sys.path.insert(0, str(Path.cwd()))
-        factory = getattr(importlib.import_module(module_name), attribute)
-        registry = factory()
-        if inspect.isawaitable(registry):
-            registry = await registry
-        if not isinstance(registry, ToolRegistry):
-            raise TypeError("tool_factory must return a ToolRegistry")
-        return registry
-    providers = [
-        provider for path in config.get("tools", ()) for provider in load_tool_providers(path)
-    ]
-    return ToolRegistry(providers, ())
+        tools = ToolConfig.factory(factory_name)
+    elif directories := config.get("tools"):
+        tools = ToolConfig.directory(directories[0], *directories[1:])
+    else:
+        tools = ToolConfig.local()
+    return await tools._create_registry()
 
 
 class _ToolHost:
@@ -97,7 +88,7 @@ class _ToolHost:
         if (message.get("manifest") or {}).get("tools"):
             raise ValueError(
                 "Backend-hosted sessions cannot use application-local Runtime tools. "
-                "Configure tool directories or a tool_factory on the executor instead."
+                "Configure Runtime with ToolConfig.directory() or ToolConfig.factory() instead."
             )
         self.session_id = str(message.get("session_id") or message["id"])
         self.registry = await _registry(self.config)
@@ -290,10 +281,16 @@ class _ToolHost:
                 await self.registry.close()
 
 
-async def _run_guest(port: int, token: str) -> None:
-    config = json.loads(Path(os.environ["MARIONETTE_TOOL_HOST_CONFIG"]).read_text())
-    # Tools use native Python and installed executables, not the Deno worker's
-    # environment. The SDK supplies only explicitly configured guest variables.
+async def _run_guest(port: int, token: str, config_path: Path) -> None:
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    finally:
+        # Remove file-backed config before starting Deno so explicit env secrets
+        # are not readable from disk when Sandbox(fs="real") mounts /opt.
+        config_path.unlink(missing_ok=True)
+    # Explicit variables belong to native tools. Deno still denies script env
+    # access. File-backed configuration keeps credentials out of exec URLs.
+    os.environ.update(config.get("env", {}))
     os.environ["PATH"] = os.pathsep.join(
         (
             str(Path(sys.executable).parent),
@@ -321,14 +318,16 @@ async def _run_guest(port: int, token: str) -> None:
 
 
 def main() -> None:
-    if len(sys.argv) == 4 and sys.argv[1] == "--guest":
+    if len(sys.argv) == 5 and sys.argv[1] == "--guest":
         sys.stdout.reconfigure(encoding="utf-8", errors="surrogatepass")
         sys.stderr.reconfigure(encoding="utf-8", errors="surrogatepass")
-        asyncio.run(_run_guest(int(sys.argv[2]), sys.argv[3]))
-    else:
+        asyncio.run(_run_guest(int(sys.argv[2]), sys.argv[3], Path(sys.argv[4])))
+    elif len(sys.argv) == 2:
         # Native tool output must never share the framed control stream. Reuse
         # the same output-isolating supervisor as the native Python worker.
-        raise SystemExit(native_stdio.run(Path(__file__).resolve(), wire))
+        raise SystemExit(native_stdio.run(Path(__file__).resolve(), wire, args=(sys.argv[1],)))
+    else:
+        raise SystemExit("usage: python -m marionette.executors.tool_host CONFIG_PATH")
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ from marionette import (
     PolicyDecision,
     PythonToolProvider,
     Runtime,
+    ToolConfig,
     policy_middleware,
 )
 
@@ -47,13 +48,15 @@ async def run(workspace: Path) -> dict[str, object]:
     runtime = Runtime.from_base(
         workspace,
         allow_runtime_deps=False,
-        tools=[
-            PythonToolProvider(
-                namespace="ops",
-                functions={"status": status, "secret": secret},
-            )
-        ],
-        tool_middleware=[make_policy(audit_log)],
+        tools=ToolConfig.local(
+            [
+                PythonToolProvider(
+                    namespace="ops",
+                    functions={"status": status, "secret": secret},
+                )
+            ],
+            middleware=[make_policy(audit_log)],
+        ),
     )
 
     async with runtime:

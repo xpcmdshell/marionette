@@ -16,6 +16,7 @@ from marionette import (
     PolicyDecision,
     PythonToolProvider,
     Runtime,
+    ToolConfig,
     boundary_policy_middleware,
     check_runtime_health,
     policy_middleware,
@@ -43,11 +44,13 @@ async def test_policy_middleware_records_approval_denial_and_policy_evidence(
 
     runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="prod"),
-        tools=[
-            PythonToolProvider(namespace="text", functions={"echo": echo}),
-            PythonToolProvider(namespace="secrets", functions={"read": read_secret}),
-        ],
-        tool_middleware=[policy_middleware(policy, audit_log=audit)],
+        tools=ToolConfig.local(
+            [
+                PythonToolProvider(namespace="text", functions={"echo": echo}),
+                PythonToolProvider(namespace="secrets", functions={"read": read_secret}),
+            ],
+            middleware=[policy_middleware(policy, audit_log=audit)],
+        ),
     )
 
     async with runtime:
@@ -241,7 +244,9 @@ async def test_boundary_policy_middleware_guards_tools_before_tool_middleware(
 
     runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="prod"),
-        tools=[PythonToolProvider(namespace="secrets", functions={"read": blocked_tool})],
+        tools=ToolConfig.local(
+            [PythonToolProvider(namespace="secrets", functions={"read": blocked_tool})]
+        ),
         middleware=[boundary_policy_middleware(policy, audit_log=audit)],
     )
 
@@ -298,7 +303,9 @@ async def test_boundary_middleware_preserves_incremental_output() -> None:
         return await call_next(request, context)
 
     async with Runtime(
-        tools=[PythonToolProvider(namespace="control", functions={"wait": wait_for_release})],
+        tools=ToolConfig.local(
+            [PythonToolProvider(namespace="control", functions={"wait": wait_for_release})]
+        ),
         middleware=[pass_through],
     ) as runtime:
         async with runtime.session(executor=LocalPython(python=sys.executable)) as session:

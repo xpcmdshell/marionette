@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from marionette import LocalPython, Runtime, load_tool_providers
+from marionette import LocalPython, Runtime, ToolConfig, load_tool_providers
 
 
 @pytest.mark.asyncio
@@ -78,7 +78,7 @@ recipes:
 """.strip()
     )
 
-    runtime = Runtime(tools=load_tool_providers(tools_path))
+    runtime = Runtime(tools=ToolConfig.directory(tools_path))
 
     async with runtime:
         async with runtime.session(

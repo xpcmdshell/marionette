@@ -65,12 +65,14 @@ class Session:
         timeout: float | None = None,
         sync_deps: bool = True,
     ) -> None:
+        runtime._validate_executor(executor)
         self.runtime = runtime
         self.executor = executor
         self.id = str(uuid4())
         self.timeout = _timeout(timeout)
         self._sync_deps = sync_deps
         self._state = "new"
+        self._start_lock = asyncio.Lock()
         self._connection: WorkerConnection | None = None
         self._opening: asyncio.Task[WorkerConnection] | None = None
         self._reader: asyncio.Task[None] | None = None
@@ -78,6 +80,7 @@ class Session:
         self._dispose_task: asyncio.Task[None] | None = None
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._host_tasks: set[asyncio.Task[None]] = set()
+        self._sdk_tool_tasks: set[asyncio.Task[Any]] = set()
         self._host_sending: set[asyncio.Task[None]] = set()
         self._events: asyncio.Queue[RunEvent | None] | None = None
         self._execution_id: str | None = None
@@ -99,15 +102,21 @@ class Session:
         Starting an open session is idempotent. A closed session cannot be reopened.
         Use close() or an async context manager to release its worker.
         """
-        async with self.runtime._lock:
+        async with self._start_lock:
             if self.is_running:
                 return self
             if self._state != "new":
                 raise SessionClosedError(
                     "A closed session cannot be reopened; create a new session"
                 )
-            self.runtime._require_open()
-            self._state = "starting"
+            async with self.runtime._lock:
+                if self._state != "new":
+                    raise SessionClosedError(
+                        "A closed session cannot be reopened; create a new session"
+                    )
+                self.runtime._require_open()
+                self._state = "starting"
+                self.runtime._sessions.add(self)
             caller = asyncio.current_task()
             assert caller is not None
             cancellations = caller.cancelling()
@@ -125,7 +134,9 @@ class Session:
                             "type": "init",
                             "session_id": self.id,
                             "manifest": {
-                                "tools": self.runtime._tool_manifest,
+                                "tools": self.runtime._tool_manifest
+                                if self.executor.tool_host == "application"
+                                else [],
                                 "workflows": self.runtime._workflows.list(),
                             },
                         }
@@ -135,11 +146,10 @@ class Session:
                     self._tool_host = reply.get("tool_host", "runtime")
                     if self._tool_host not in {"runtime", "executor"}:
                         raise RuntimeError("Worker returned an invalid tool host")
-                    if self._tool_host == "executor" and self.runtime._registry.middleware:
-                        raise ValueError(
-                            "Backend-hosted sessions require tool middleware in the backend's "
-                            "ToolRegistry, not in Runtime"
-                        )
+                    if (
+                        self.executor.tool_host == "application" and self._tool_host != "runtime"
+                    ) or (self.executor.tool_host == "executor" and self._tool_host != "executor"):
+                        raise RuntimeError("Worker tool host does not match the executor")
                     if self._state != "starting":
                         raise SessionClosedError("Session was closed during initialization")
                     self._state = "open"
@@ -160,7 +170,6 @@ class Session:
                             )
                 if not self.is_running:
                     raise SessionClosedError("Session was closed during dependency preparation")
-                self.runtime._sessions.add(self)
             except BaseException as exc:
                 # Disposal must already have been requested to classify this as
                 # owner-driven closure. Retiring below also handles cancellation
@@ -186,19 +195,24 @@ class Session:
 
     async def _open(self) -> WorkerConnection:
         self._enter_work()
+        if self.executor.tool_host == "application":
+            await self.runtime._prepare_local_tools()
+        elif self.executor.tool_host == "executor":
+            return await self.executor.open(tools=self.runtime._tool_config)
         return await self.executor.open()
 
     async def _call_tools(self, target: str, method: str, arguments: dict[str, Any]) -> Any:
         if not self.is_running:
             raise SessionClosedError("Session is not running; open a new session")
-        if self._tool_host == "runtime":
-            return await self.runtime.call(
-                target, method, arguments, session_id=self.id, caller="sdk"
-            )
         caller = asyncio.current_task()
         assert caller is not None
         cancellations = caller.cancelling()
+        local_task: asyncio.Task[Any] | None = None
         try:
+            if self._tool_host == "runtime":
+                local_task = asyncio.create_task(self._call_local_tools(method, arguments))
+                self._sdk_tool_tasks.add(local_task)
+                return await local_task
             reply = await self._request(
                 {"type": "tools.request", "method": method, "arguments": arguments}
             )
@@ -212,8 +226,12 @@ class Session:
                 raise SessionClosedError("Session closed during the tool operation") from None
             raise
         except BaseException:
-            await self._retire()
+            if self._tool_host != "runtime":
+                await self._retire()
             raise
+        finally:
+            if local_task is not None:
+                self._sdk_tool_tasks.discard(local_task)
         if not reply.get("ok"):
             from marionette.client import RemoteRuntimeError
 
@@ -223,6 +241,12 @@ class Session:
                 kind=str(error.get("kind") or "remote_error"),
             )
         return reply.get("value")
+
+    async def _call_local_tools(self, method: str, arguments: dict[str, Any]) -> Any:
+        self._enter_work()
+        return await self.runtime._call_local_tools(
+            method, arguments, session_id=self.id, caller="sdk"
+        )
 
     async def __aexit__(self, *_exc: object) -> None:
         await self.close()
@@ -323,7 +347,7 @@ class Session:
                 pass
         if self._reader is not None:
             self._reader.cancel()
-        tasks = tuple(self._host_tasks)
+        tasks = (*self._host_tasks, *self._sdk_tool_tasks)
         for task in tasks:
             task.cancel()
         try:
@@ -500,9 +524,14 @@ class Session:
             data["name"] = arguments.get("name")
         self._emit(RunEvent(f"{target}.{method}.started", data))
         try:
-            value = await self.runtime.call(
-                target, method, arguments, session_id=self.id, caller="interpreter"
-            )
+            if target == "tools":
+                value = await self.runtime._call_local_tools(
+                    method, arguments, session_id=self.id, caller="interpreter"
+                )
+            else:
+                value = await self.runtime.call(
+                    target, method, arguments, session_id=self.id, caller="interpreter"
+                )
             response = {"type": "host.result", "id": message["id"], "ok": True, "value": value}
             self._emit(RunEvent(f"{target}.{method}.completed", data))
         except asyncio.CancelledError:

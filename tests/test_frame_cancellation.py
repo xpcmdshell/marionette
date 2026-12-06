@@ -9,7 +9,7 @@ import pytest
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
-from marionette import LocalPython, PythonToolProvider, Runtime
+from marionette import LocalPython, PythonToolProvider, Runtime, ToolConfig
 from marionette.executors.remote import RemoteWorkerConnection
 from marionette.executors.sprite import _SpriteConnection
 from marionette.wire import decode_message, encode_message
@@ -30,7 +30,7 @@ async def paused_reply(tmp_path, monkeypatch):
         return b"x" * (256 * 1024)
 
     provider = PythonToolProvider(namespace="probe", functions={"payload": payload})
-    async with Runtime(tools=[provider]) as runtime:
+    async with Runtime(tools=ToolConfig.local([provider])) as runtime:
         async with runtime.session(executor=LocalPython(python=sys.executable)) as session:
             connection = session._connection
             writer = connection.process.stdin

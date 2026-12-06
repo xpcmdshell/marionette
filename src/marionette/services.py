@@ -163,5 +163,5 @@ class Dependencies:
         return await self._call("deps", "remove", {"package": package})
 
 
-def make_services(call: OperationCall) -> tuple[Tools, Artifacts, Workflows, Dependencies]:
-    return Tools(call), Artifacts(call), Workflows(call), Dependencies(call)
+def make_services(call: OperationCall) -> tuple[Artifacts, Workflows, Dependencies]:
+    return Artifacts(call), Workflows(call), Dependencies(call)

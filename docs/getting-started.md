@@ -6,14 +6,14 @@ Marionette is a portable code-mode runtime for agents. An agent writes ordinary 
 
 The main boundaries are:
 
-- **Runtime** owns durable state, dependency configuration, and application-host capabilities.
-- **Session** owns one interpreter and one active execution at a time. Microsandbox sessions also own their microVM and native tools.
+- **Runtime** owns durable state, dependency configuration, and tool configuration.
+- **Session** owns one interpreter and one active execution at a time. Microsandbox, Modal, and Sprite sessions also own their VM/container and native tools.
 - **Executor** decides where that interpreter runs: `LocalPython`, `Pyodide`, `MicrosandboxPython`, `ModalPython`, `SpritePython`, or a remote worker through `RemotePython`.
 - **RuntimeClient** connects to an already hosted Runtime. It is different from a remote worker transport.
 
 Inside a session, agent code can call configured CLI, HTTP, MCP, or Python tools through generated `tools.*` bindings; save and load durable state through `artifacts.*`; create, search, and invoke reusable `workflows.*`; inspect or request dependency changes through `deps.*`; and use normal Python control flow, async I/O, and approved packages.
 
-Each execution host mediates its capabilities. Applications can add Runtime middleware for code and storage operations. Tool middleware belongs to the registry where tools run: the application Runtime for local tools, or the microVM's registry for Microsandbox. See [execution environments](execution.md) before choosing a boundary.
+Each execution host mediates its capabilities. Applications can add Runtime middleware for code and storage operations, and configure providers together with tool policy through `ToolConfig`. See [execution environments](execution.md) before choosing a boundary.
 
 ## Run the quickstart
 
@@ -25,7 +25,7 @@ uv run python examples/quickstart.py --workspace .marionette
 
 Every session names its executor explicitly.
 
-For an ephemeral native VM without deploying a remote worker, install `marionette[sprites]`, set
+For an ephemeral VM with restricted Python scripts and native tools, install `marionette[sprites]`, set
 `SPRITE_TOKEN`, then choose `SpritePython()` for the session. Sprite CLI login does not configure
 the SDK environment automatically. See [execution environments](execution.md#run-python-in-an-owned-sprite)
 for setup, client injection, lifecycle, and network boundaries.
@@ -39,7 +39,7 @@ from marionette import LocalPython, Runtime
 
 
 async def main() -> None:
-    runtime = Runtime()  # in-memory tools, artifacts, workflows, and dependencies
+    runtime = Runtime()  # in-memory artifacts, workflows, and dependencies
     async with runtime:
         async with runtime.session(executor=LocalPython()) as session:
             result = await session.run("value = 2 + 2")
@@ -56,10 +56,13 @@ A run's `value` is the value of its final expression; printed output arrives sep
 
 ## Add a Python tool and dependencies
 
+Keep ordinary Python callables inline. `ToolConfig.local` groups their providers and any tool
+middleware in one configuration for `LocalPython` or local `Pyodide` sessions.
+
 ```python
 import asyncio
 
-from marionette import LocalPython, PythonToolProvider, Runtime
+from marionette import LocalPython, PythonToolProvider, Runtime, ToolConfig
 
 
 async def current_status(service: str) -> dict:
@@ -68,12 +71,14 @@ async def current_status(service: str) -> dict:
 
 async def main() -> None:
     runtime = Runtime(
-        tools=[
-            PythonToolProvider(
-                namespace="ops",
-                functions={"current_status": current_status},
-            )
-        ],
+        tools=ToolConfig.local(
+            [
+                PythonToolProvider(
+                    namespace="ops",
+                    functions={"current_status": current_status},
+                )
+            ]
+        ),
         deps=["packaging"],  # installed into the interpreter when the session starts
     )
     async with runtime:
@@ -91,6 +96,15 @@ status = await tools.ops.current_status(service="checkout")
 
 asyncio.run(main())
 ```
+
+Host code discovers and calls the same tools through the open session's `session.tools`
+facade. Providers are initialized when the first local session starts and remain shared until
+the Runtime closes.
+
+When tools should load from files, use `Runtime(tools=ToolConfig.directory("./tool-definitions"))`
+or `Runtime(tools=ToolConfig.factory("backend_tools:make_tools"))`. These portable configurations
+also work with VM/container executors. The [tool configuration guide](capabilities.md#configure-tools)
+explains directories, factory modules, and middleware.
 
 Opening a session provisions configured dependencies by running `deps.sync()` inside the interpreter, bounded by the executor's startup deadline. Pass `sync_deps=False` to `runtime.session()` when you manage packages yourself or the executor has no package egress. A `deps=[...]` list is immutable to guest code; pass a `DependencyManager(allow_runtime=True)` when guests may change dependencies at runtime.
 
@@ -131,7 +145,14 @@ await artifacts.save_file("input/notes.txt", name="notes.txt")
 asyncio.run(main())
 ```
 
-`Runtime()` keeps everything in memory for the life of the process. Supply `storage=`, or use `Runtime.from_base(".marionette")` to configure `FileStorage(layout="flat")` and load declarative tools from `base/tools`, when artifacts, workflows, dependency configuration, and vector indexes must outlive the process. Storage supplied by the caller is never closed by the runtime.
+`Runtime()` keeps state in memory for the life of the process. Supply `storage=`, or use
+`Runtime.from_base(".marionette")` to configure `FileStorage(layout="flat")` when artifacts,
+workflows, dependency configuration, and vector indexes must outlive the process.
+`from_base` also creates and selects `base/tools` as a declarative tool directory.
+Passing an explicit `tools=ToolConfig.local(...)`, `.directory(...)`, or `.factory(...)`
+replaces that automatic selection rather than adding to it. Definitions and factory modules
+load when a session starts, not when the Runtime opens.
+Storage supplied by the caller is never closed by the Runtime.
 
 ## Manage a session manually
 

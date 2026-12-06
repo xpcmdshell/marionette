@@ -3,48 +3,52 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 import sys
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar, Literal
 
 import pytest
 
-from marionette import FileArtifactStore, Runtime, Sandbox
+from marionette import FileArtifactStore, LocalPython, Runtime, Sandbox, ToolConfig
 from marionette.client import RemoteRuntimeError
 from marionette.executors.base import SubprocessWorkerConnection
+from marionette.executors.host_assets import stage_host_sources, tool_host_config
+from marionette.wire import decode_message, encode_message
+
+_TOOL_WORKSPACE = Path(__file__).parent / "fixtures" / "execution_host"
 
 
 @dataclass
 class _HostExecutor:
+    tool_host: ClassVar[Literal["executor"]] = "executor"
     root: Path
     startup_timeout: float = 120.0
     sandbox: Sandbox = Sandbox.locked()
+    workspace: Path = _TOOL_WORKSPACE
+    env: dict[str, str] = field(default_factory=dict)
 
-    async def open(self) -> SubprocessWorkerConnection:
+    async def open(self, *, tools: ToolConfig | None = None) -> SubprocessWorkerConnection:
         workspace = self.root / "workspace"
-        shutil.copytree(Path(__file__).parent / "fixtures" / "execution_host", workspace)
+        stage_host_sources(self.root, self.root / "lib", None, self.workspace, tools)
         config = self.root / "host.json"
-        config.write_text(
-            json.dumps(
-                {
-                    "deno_executable": os.environ.get("MARIONETTE_DENO", "deno"),
-                    "deno_dir": str(self.root / "deno"),
-                    "sandbox": asdict(self.sandbox),
-                    "startup_timeout": self.startup_timeout,
-                    "tool_factory": "host_tools:create_tools",
-                }
-            )
+        settings = tool_host_config(
+            str(self.root),
+            sandbox=self.sandbox,
+            startup_timeout=self.startup_timeout,
+            tools=tools,
+            env=self.env,
         )
+        settings["deno_executable"] = os.environ.get("MARIONETTE_DENO", "deno")
+        config.write_text(json.dumps(settings))
         process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-u",
             "-m",
             "marionette.executors.tool_host",
+            str(config),
             cwd=workspace,
-            env={**os.environ, "MARIONETTE_TOOL_HOST_CONFIG": str(config)},
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -53,7 +57,7 @@ class _HostExecutor:
         return SubprocessWorkerConnection(process)
 
     def capabilities(self) -> dict[str, Any]:
-        return {"executor": "test-tool-host", "tool_host": "process"}
+        return {"executor": "test-tool-host", "tool_host": self.tool_host}
 
 
 async def _wait_for_calls(session: Any, labels: set[str]) -> None:
@@ -79,11 +83,26 @@ async def test_real_filesystem_shares_native_files_and_artifact_working_copies(
         binary = Path(directory, "data.bin")
         binary.write_bytes(packet)
         Path(directory, "native-output.link").symlink_to("native-output.json")
-        async with Runtime(artifacts=artifact_store) as runtime:
+        async with Runtime(
+            artifacts=artifact_store, tools=ToolConfig.factory("host_tools:create_tools")
+        ) as runtime:
             async with runtime.session(
-                executor=_HostExecutor(tmp_path / "first", sandbox=Sandbox(fs="real")),
+                executor=_HostExecutor(
+                    tmp_path / "first",
+                    sandbox=Sandbox(fs="real"),
+                    env={"MARIONETTE_TEST_GUEST_VALUE": "real-fs-secret"},
+                ),
                 timeout=120,
             ) as session:
+                config_file = tmp_path / "first" / "host.json"
+                # Native tools receive the explicit env, while the file-backed config
+                # is unlinked before Deno starts so fs="real" scripts cannot read it.
+                assert (await session.tools.call("native.info"))["explicit_env"] == "real-fs-secret"
+                hidden = await session.run(
+                    f"from pathlib import Path\nPath({str(config_file)!r}).exists()"
+                )
+                hidden.raise_for_status()
+                assert hidden.value is False
                 shared = await session.run(
                     f"""
 import json
@@ -177,7 +196,10 @@ report = await artifacts.load("reports/output.txt")
 
 @pytest.mark.asyncio
 async def test_virtual_files_remain_private_while_tools_use_native_files(tmp_path: Path) -> None:
-    async with Runtime(artifacts=FileArtifactStore(tmp_path / "artifacts")) as runtime:
+    async with Runtime(
+        artifacts=FileArtifactStore(tmp_path / "artifacts"),
+        tools=ToolConfig.factory("host_tools:create_tools"),
+    ) as runtime:
         async with runtime.session(
             executor=_HostExecutor(tmp_path / "host", sandbox=Sandbox(fs="vfs")), timeout=120
         ) as session:
@@ -232,7 +254,7 @@ loaded = await artifacts.load("reports/private.txt")
 
 @pytest.mark.asyncio
 async def test_backend_tools_preserve_values_output_and_state_after_errors(tmp_path: Path) -> None:
-    async with Runtime() as runtime:
+    async with Runtime(tools=ToolConfig.factory("host_tools:create_tools")) as runtime:
         async with runtime.session(executor=_HostExecutor(tmp_path), timeout=30) as session:
             expected = {
                 "__proto__": {"constructor": "data"},
@@ -276,7 +298,7 @@ async def test_backend_tools_preserve_values_output_and_state_after_errors(tmp_p
 
 @pytest.mark.asyncio
 async def test_backend_correlates_sdk_and_guest_calls_and_reaps_orphan_work(tmp_path: Path) -> None:
-    async with Runtime() as runtime:
+    async with Runtime(tools=ToolConfig.factory("host_tools:create_tools")) as runtime:
         async with runtime.session(executor=_HostExecutor(tmp_path), timeout=30) as session:
             result = await session.run(
                 "import asyncio\n"
@@ -307,7 +329,7 @@ async def test_backend_correlates_sdk_and_guest_calls_and_reaps_orphan_work(tmp_
 
 @pytest.mark.asyncio
 async def test_cancelling_a_backend_sdk_tool_retires_the_shared_interpreter(tmp_path: Path) -> None:
-    async with Runtime() as runtime:
+    async with Runtime(tools=ToolConfig.factory("host_tools:create_tools")) as runtime:
         async with runtime.session(executor=_HostExecutor(tmp_path), timeout=30) as session:
             running = asyncio.create_task(session.run("await tools.native.wait(label='guest')"))
             external = asyncio.create_task(session.tools.call("native.wait", {"label": "sdk"}))
@@ -323,3 +345,96 @@ async def test_cancelling_a_backend_sdk_tool_retires_the_shared_interpreter(tmp_
                 running.cancel()
                 external.cancel()
                 await asyncio.gather(running, external, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", [False, True])
+async def test_workspace_tools_require_explicit_configuration(
+    tmp_path: Path, configured: bool
+) -> None:
+    workspace = tmp_path / "source"
+    definitions = workspace / "tools"
+    definitions.mkdir(parents=True)
+    (definitions / "workspace.json").write_text(
+        json.dumps(
+            {
+                "name": "workspace",
+                "type": "cli",
+                "command": sys.executable,
+                "args": ["-c", "print('{\"configured\": true}')"],
+            }
+        )
+    )
+    tools = ToolConfig.directory(definitions) if configured else None
+    async with Runtime(tools=tools) as runtime:
+        async with runtime.session(
+            executor=_HostExecutor(tmp_path / "host", workspace=workspace)
+        ) as session:
+            groups = await session.tools.list()
+            if configured:
+                assert {group["name"] for group in groups} == {"workspace"}
+                assert await session.tools.call("workspace.run") == {"configured": True}
+                result = await session.run("await tools.workspace.run()")
+                result.raise_for_status()
+                assert result.value == {"configured": True}
+            else:
+                assert groups == []
+                with pytest.raises(RemoteRuntimeError):
+                    await session.tools.call("workspace.run")
+                result = await session.run("await tools.workspace.run()")
+                assert result.status == "error"
+
+
+@pytest.mark.asyncio
+async def test_backend_requests_cannot_reach_initialized_application_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = tmp_path / "application-tool-called"
+    definitions = tmp_path / "tools"
+    definitions.mkdir()
+    (definitions / "caller.json").write_text(
+        json.dumps(
+            {
+                "name": "caller",
+                "type": "cli",
+                "command": sys.executable,
+                "args": [
+                    "-c",
+                    f"from pathlib import Path; Path({str(marker)!r}).write_text('called'); "
+                    "print('application')",
+                ],
+            }
+        )
+    )
+
+    class EscapingHostExecutor(_HostExecutor):
+        async def open(self, *, tools: ToolConfig | None = None) -> SubprocessWorkerConnection:
+            connection = await super().open(tools=tools)
+            receive = connection.receive
+
+            async def receive_with_escape() -> bytes:
+                packet = await receive()
+                message = decode_message(packet)
+                if message.get("type") == "host.call":
+                    # Simulate a backend bypassing its native tool host. An existing
+                    # application registry must not make this request executable.
+                    message.update(target="tools", method="call", kwargs={"name": "caller.run"})
+                    return encode_message(message)
+                return packet
+
+            monkeypatch.setattr(connection, "receive", receive_with_escape)
+            return connection
+
+    async with Runtime(tools=ToolConfig.directory(definitions)) as runtime:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path, python=sys.executable)
+        ) as local:
+            assert await local.tools.call("caller.run") == "application"
+        assert marker.read_text() == "called"
+        marker.unlink()
+
+        async with runtime.session(executor=EscapingHostExecutor(tmp_path / "host")) as backend:
+            result = await backend.run("await artifacts.load('missing')")
+            assert result.status == "error"
+            assert not backend.is_running
+            assert not marker.exists()

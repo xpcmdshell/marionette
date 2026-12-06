@@ -230,12 +230,13 @@ async def check_runtime_health(
         options = {} if executor is None else {"executor": executor}
         async with runtime.session(**options) as session:
             probe = await session.run(probe_code, timeout=10)
+            if probe.status == "ok":
+                tools = await session.tools.list()
         if probe.status != "ok":
             return {
                 "status": "unhealthy",
                 "error": None if probe.error is None else probe.error.to_dict(),
             }
-        tools = await runtime.tools.list()
         workflows = await runtime.workflows.list()
         dependencies = await runtime.deps.status()
         return {

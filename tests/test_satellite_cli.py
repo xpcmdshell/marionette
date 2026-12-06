@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 import fakeredis
 import pytest
 
-from marionette import RedisStorage, RuntimeClient
+from marionette import RedisStorage, RemotePython, Runtime, RuntimeClient
 from marionette.cli.satellite import (
     ConfigError,
     build_parser,
@@ -59,13 +59,18 @@ class FakeRedisServer:
         self._thread.join(timeout=2)
 
 
-def test_satellite_cli_fails_closed_without_auth(tmp_path: Path) -> None:
+def test_satellite_cli_fails_closed_without_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MARIONETTE_AUTH_TOKEN", raising=False)
     completed = subprocess.run(
         [
             sys.executable,
             "-m",
             "marionette.cli.satellite",
             "serve",
+            "--executor",
+            "local",
             "--storage-root",
             str(tmp_path / "storage"),
         ],
@@ -75,8 +80,7 @@ def test_satellite_cli_fails_closed_without_auth(tmp_path: Path) -> None:
         stderr=subprocess.PIPE,
     )
 
-    assert completed.returncode != 0
-    assert "satellite auth token is required unless --insecure-local-dev is set" in completed.stderr
+    assert completed.returncode == 2
 
 
 @pytest.mark.asyncio
@@ -196,7 +200,7 @@ recipes:
                     'await tools.text.slugify(text="Satellite Tool Loading")'
                 )
 
-        assert health["tools"] == {"count": 1, "namespaces": ["text"]}
+        assert health["tools"] == {"scope": "session"}
         assert result.status == "ok"
         assert result.value == "satellite-tool-loading"
     finally:
@@ -225,6 +229,19 @@ recipes:
     params: {{}}
 """.lstrip()
     )
+    extra_tools = tmp_path / "extra-tools"
+    extra_tools.mkdir()
+    (extra_tools / "extra.json").write_text(
+        json.dumps(
+            {
+                "name": "extra",
+                "command": [sys.executable, "-c", "print('extra-result')"],
+                "recipes": {"ping": {"params": {}}},
+            }
+        )
+    )
+    extra_alias = tmp_path / "extra-alias"
+    extra_alias.symlink_to(extra_tools, target_is_directory=True)
     process = subprocess.Popen(
         [
             sys.executable,
@@ -241,6 +258,10 @@ recipes:
             str(storage_root),
             "--tools",
             str(tools_dir),
+            "--tools",
+            str(extra_tools),
+            "--tools",
+            str(extra_alias),
             "--python",
             sys.executable,
             "--insecure-local-dev",
@@ -255,11 +276,100 @@ recipes:
         async with RuntimeClient.connect(url, token=None, insecure=True) as client:
             async with client.session(timeout=5.0) as session:
                 manifest = await session.run("await tools.list()")
+                assert await session.tools.call("extra.ping") == "extra-result"
 
         assert str(tools_dir.resolve()) not in json.dumps(health)
-        assert health["tools"] == {"count": 1, "namespaces": ["text"]}
+        assert health["tools"] == {"scope": "session"}
         assert manifest.status == "ok"
-        assert [group["name"] for group in manifest.value] == ["text"]
+        assert sorted(group["name"] for group in manifest.value) == ["extra", "text"]
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("executor", ["local", "pyodide"])
+async def test_satellite_cli_factory_replaces_workspace_tools_and_loads_on_first_session(
+    tmp_path: Path, executor: str
+) -> None:
+    port = free_port()
+    storage_root = tmp_path / "workspace"
+    (storage_root / "tools").mkdir(parents=True)
+    (storage_root / "tools" / "unused.json").write_text("not valid JSON")
+    imported = tmp_path / "factory-imported"
+    (tmp_path / "cli_factory.py").write_text(
+        f"""
+from pathlib import Path
+from marionette.tools import PythonToolProvider, ToolRegistry
+
+Path({str(imported)!r}).write_text("imported")
+
+def increment(value: int) -> int:
+    return value + 1
+
+async def create():
+    return ToolRegistry(
+        [PythonToolProvider(namespace="factory", functions={{"increment": increment}})],
+        (),
+    )
+""".lstrip()
+    )
+    executor_flags = (
+        ["--python", sys.executable]
+        if executor == "local"
+        else [
+            "--deno-executable",
+            os.environ.get("MARIONETTE_DENO", "deno"),
+            "--deno-dir",
+            str(tmp_path / "deno-cache"),
+        ]
+    )
+    environment = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(
+            path for path in (str(tmp_path), os.environ.get("PYTHONPATH")) if path
+        ),
+    }
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "marionette.cli.satellite",
+            "serve",
+            "--executor",
+            executor,
+            "--port",
+            str(port),
+            "--storage-root",
+            str(storage_root),
+            "--auth-token",
+            "test-token",
+            "--tool-factory",
+            "cli_factory:create",
+            *executor_flags,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=environment,
+    )
+    url = f"http://127.0.0.1:{port}"
+    try:
+        health = wait_for_health(url)
+        assert health["tools"] == {"scope": "session"}
+        assert not imported.exists()
+        async with RuntimeClient.connect(url, token="test-token") as client:
+            async with client.session(timeout=5.0) as session:
+                groups = await session.tools.list()
+                direct = await session.tools.call("factory.increment", {"value": 41})
+                executed = await session.run("await tools.factory.increment(value=41)")
+
+        assert imported.exists()
+        assert [group["name"] for group in groups] == ["factory"]
+        assert direct == 42
+        assert executed.status == "ok"
+        assert executed.value == 42
     finally:
         if process.poll() is None:
             process.terminate()
@@ -595,3 +705,78 @@ def test_satellite_cli_rejects_non_positive_microsandbox_resources(
     monkeypatch.delenv("MARIONETTE_AUTH_TOKEN", raising=False)
     with pytest.raises(ConfigError):
         validate_serve_args(_serve_args(tmp_path, "--executor", "microsandbox", flag, value))
+
+
+@pytest.mark.parametrize("executor", ["local", "pyodide", "microsandbox"])
+def test_satellite_cli_rejects_factory_with_explicit_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, executor: str
+) -> None:
+    monkeypatch.delenv("MARIONETTE_AUTH_TOKEN", raising=False)
+    with pytest.raises(ConfigError):
+        validate_serve_args(
+            _serve_args(
+                tmp_path,
+                "--executor",
+                executor,
+                "--tool-factory",
+                "cli_factory:create",
+                "--tools",
+                str(tmp_path),
+            )
+        )
+
+
+def test_satellite_cli_rejects_retired_backend_factory_option(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit) as error:
+        _serve_args(
+            tmp_path,
+            "--executor",
+            "microsandbox",
+            "--microsandbox-tool-factory",
+            "cli_factory:create",
+        )
+    assert error.value.code == 2
+
+
+@pytest.mark.asyncio
+async def test_satellite_cli_local_without_tools_serves_remote_python_workers(
+    tmp_path: Path,
+) -> None:
+    port = free_port()
+    storage_root = tmp_path / "storage"
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "marionette.cli.satellite",
+            "serve",
+            "--executor",
+            "local",
+            "--port",
+            str(port),
+            "--storage-root",
+            str(storage_root),
+            "--auth-token",
+            "test-token",
+            "--python",
+            sys.executable,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    url = f"http://127.0.0.1:{port}"
+    try:
+        wait_for_health(url)
+        async with Runtime() as runtime:
+            async with runtime.session(
+                executor=RemotePython(url, token="test-token"), timeout=10.0
+            ) as session:
+                result = await session.run("6 * 7")
+                result.raise_for_status()
+                assert result.value == 42
+                assert await session.tools.list() == []
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from marionette import ModalPython, Runtime
-from marionette.executors.modal import _ModalConnection
+from marionette import ModalPython, Runtime, ToolConfig
+from marionette.executors.modal import _ModalConnection, _stage_sources
 from marionette.wire import frame_header
 
 modal = pytest.importorskip("modal")
@@ -149,10 +150,27 @@ async def test_modal_healthy_receive_does_not_open_entrypoint_stderr():
     await connection.close()
 
 
+@pytest.fixture
+def staged_paths(monkeypatch):
+    paths: list[Path] = []
+    add_local_dir = modal.Image.add_local_dir
+
+    def capture(image, local_path, *args, **kwargs):
+        paths.append(Path(local_path))
+        return add_local_dir(image, local_path, *args, **kwargs)
+
+    monkeypatch.setattr(modal.Image, "add_local_dir", capture)
+    return paths
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("repeat_cancel", [False, True])
-@pytest.mark.parametrize("stage", ["allocation", "readiness", "token", "connection"])
-async def test_cancelled_startup_reclaims_its_sandbox(monkeypatch, repeat_cancel, stage):
+@pytest.mark.parametrize(
+    "stage", ["allocation", "late-allocation", "readiness", "token", "connection"]
+)
+async def test_cancelled_startup_reclaims_its_sandbox(
+    monkeypatch, staged_paths, repeat_cancel, stage
+):
     accepted = asyncio.Event()
     cleanup_started = asyncio.Event()
     allow_cleanup = asyncio.Event()
@@ -165,9 +183,14 @@ async def test_cancelled_startup_reclaims_its_sandbox(monkeypatch, repeat_cancel
 
     async def create(*args, **kwargs):
         remote.update(running=True, name=kwargs["name"])
-        if stage == "allocation":
+        if stage in {"allocation", "late-allocation"}:
             accepted.set()
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                assert staged_paths[0].is_dir()
+                if stage == "allocation":
+                    raise
         return sandbox
 
     async def wait_until_ready(*args, **kwargs):
@@ -188,6 +211,7 @@ async def test_cancelled_startup_reclaims_its_sandbox(monkeypatch, repeat_cancel
     async def terminate(*, wait=False):
         cleanup_started.set()
         await allow_cleanup.wait()
+        assert staged_paths[0].is_dir() is (stage in {"allocation", "late-allocation"})
         remote["running"] = False
         return 137
 
@@ -230,6 +254,90 @@ async def test_cancelled_startup_reclaims_its_sandbox(monkeypatch, repeat_cancel
         with pytest.raises(asyncio.CancelledError):
             await opening
     assert remote["running"] is False
+    assert not staged_paths[0].exists()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_image_upload_settles_before_removing_staged_sources(
+    monkeypatch, staged_paths
+):
+    accepted = asyncio.Event()
+    settling = asyncio.Event()
+    release = asyncio.Event()
+
+    async def lookup(*args, **kwargs):
+        return object()
+
+    async def create(*args, **kwargs):
+        accepted.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            settling.set()
+            await release.wait()
+            assert (staged_paths[0] / "bootstrap.json").is_file()
+            raise modal.exception.ImageBuildError("cancelled image upload", image_id="im-cancelled")
+
+    async def from_name(*args, **kwargs):
+        pytest.fail("image preparation did not allocate a sandbox")
+
+    monkeypatch.setattr(modal.App.lookup, "aio", lookup)
+    monkeypatch.setattr(modal.Sandbox.create, "aio", create)
+    monkeypatch.setattr(modal.Sandbox.from_name, "aio", from_name)
+    opening = asyncio.create_task(ModalPython().open())
+    try:
+        await asyncio.wait_for(accepted.wait(), timeout=5)
+        opening.cancel()
+        await asyncio.wait_for(settling.wait(), timeout=5)
+        for _ in range(3):
+            opening.cancel()
+            await asyncio.sleep(0)
+        assert staged_paths[0].is_dir()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await opening
+    finally:
+        release.set()
+        opening.cancel()
+        await asyncio.gather(opening, return_exceptions=True)
+    assert not staged_paths[0].exists()
+
+
+def test_modal_image_sources_separate_runtime_bootstrap_and_exclude_secrets(tmp_path):
+    workspace = tmp_path / "selected-workspace"
+    workspace.mkdir()
+    (workspace / "input.txt").write_text("explicit workspace content")
+    definitions = tmp_path / "selected-tools"
+    definitions.mkdir()
+    definition = "name: explicit\ntype: cli\ncommand: python\n"
+    (definitions / "native.yaml").write_text(definition)
+    caller_only = tmp_path / "caller-secret"
+    caller_only.write_text("unconfigured caller file must not be uploaded")
+    secret = "runtime-secret-never-in-an-image-layer"
+    target = tmp_path / "staged"
+    target.mkdir()
+    runtime_dir, session_dir = _stage_sources(
+        target,
+        ModalPython(
+            workspace=workspace,
+            env={"MARIONETTE_TEST_GUEST_VALUE": secret},
+        ),
+        ToolConfig.directory(definitions),
+    )
+
+    # Runtime bootstrap layer must not include session workspace or tool configs.
+    assert (runtime_dir / "bootstrap.json").is_file()
+    assert not (runtime_dir / "workspace").exists()
+    assert not (runtime_dir / "tool-definitions").exists()
+    assert not (runtime_dir / "tool-host.json").exists()
+    assert (session_dir / "workspace" / "input.txt").read_text() == "explicit workspace content"
+    assert (session_dir / "tool-definitions" / "0" / "native.yaml").read_text() == definition
+    assert (session_dir / "tool-host.json").is_file()
+    for path in target.rglob("*"):
+        if path.is_file():
+            contents = path.read_bytes()
+            assert secret.encode() not in contents
+            assert caller_only.read_bytes() not in contents
 
 
 @pytest.mark.asyncio

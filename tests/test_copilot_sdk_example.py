@@ -199,19 +199,20 @@ def _load_agent_module():
     return module
 
 
-def test_copilot_example_startup_validates_auth_before_allocations(tmp_path: Path) -> None:
+def test_copilot_example_server_validates_auth_before_allocations(tmp_path: Path) -> None:
     agent = _load_agent_module()
     workspace = tmp_path / "workspace"
 
-    with pytest.raises(ValueError, match="--worker-url"):
+    with pytest.raises(SystemExit):
         asyncio.run(
-            agent.build_resources(
+            agent.serve_example_satellite(
                 workspace=workspace,
+                host="127.0.0.1",
+                port=8765,
                 auth_token=None,
                 redis_url=None,
                 redis_prefix="marionette",
                 workspace_id="copilot-test",
-                worker_url="http://127.0.0.1:1",
             )
         )
 

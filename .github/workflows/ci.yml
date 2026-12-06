@@ -42,7 +42,7 @@ jobs:
       - name: Install dependencies and development tools
         run: uv sync --locked --python 3.13 --extra testing --extra redis --extra modal --extra sprites --extra copilot --extra microsandbox
       - name: Run quality checks
-        run: uv run --no-sync pre-commit run --all-files
+        run: uv run --no-sync prek run --all-files
 
   tests:
     name: Tests
@@ -162,6 +162,7 @@ jobs:
 
           package = files("marionette")
           required = (
+              package.joinpath("py.typed"),
               package.joinpath("getting_started.md"),
               package.joinpath("guest.py"),
               package.joinpath("executors", "host_bootstrap.py"),

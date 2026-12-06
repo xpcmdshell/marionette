@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import shutil
@@ -403,10 +404,8 @@ def _canonical_redis_url(raw: str) -> str:
     port = parsed.port or 6379
     query_db = parse_qs(parsed.query).get("db", [])
     db = query_db[-1] if query_db else parsed.path.lstrip("/") or "0"
-    try:
+    with contextlib.suppress(ValueError):
         db = str(int(db))
-    except ValueError:
-        pass
     return f"{parsed.scheme}://{host}:{port}/{db}"
 
 

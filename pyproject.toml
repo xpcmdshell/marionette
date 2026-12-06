@@ -47,7 +47,7 @@ microsandbox = [
 
 [dependency-groups]
 dev = [
-    "pre-commit==4.6.2",
+    "prek==0.5.7",
     "ruff==0.16.6",
     "ty==1.2.0",
 ]
@@ -59,15 +59,31 @@ line-length = 100
 include = ["*.py", "*.pyi"]
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
+select = [
+    "E4",
+    "E7",
+    "E9",
+    "F",
+    "I",
+    "B",
+    "UP",
+    "PGH003",
+    "PGH004",
+    "TRY203",
+    "RUF009",
+    "RUF012",
+    "RUF022",
+    "RUF059",
+    "SIM105",
+]
 
 [tool.ruff.lint.per-file-ignores]
 # host_bootstrap.py runs inside guest container/VM images and must reject <3.13 at runtime.
 "src/marionette/executors/host_bootstrap.py" = ["UP036"]
 
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["uv_build>=0.13.5,<0.14"]
+build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -78,6 +94,3 @@ markers = [
     "redis: tests that require a real Redis server",
     "network: tests that may need network access for dependency or image downloads",
 ]
-
-[tool.hatch.build.targets.wheel]
-packages = ["src/marionette"]

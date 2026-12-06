@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, ClassVar, Protocol, runtime_checkable
 
 _RESERVED_WORKFLOW_NAMES = {
     "call",
@@ -488,15 +488,15 @@ class EmbeddingWorkflowSearch:
 
 
 class SentenceTransformerEmbedder:
-    MODEL_ALIASES = {
+    MODEL_ALIASES: ClassVar[dict[str, str]] = {
         "bge-small": "BAAI/bge-small-en-v1.5",
         "bge-base": "BAAI/bge-base-en-v1.5",
     }
-    MODEL_DIMENSIONS = {
+    MODEL_DIMENSIONS: ClassVar[dict[str, int]] = {
         "BAAI/bge-small-en-v1.5": 384,
         "BAAI/bge-base-en-v1.5": 768,
     }
-    QUERY_INSTRUCTION = "Represent this sentence for searching relevant passages: "
+    QUERY_INSTRUCTION: ClassVar[str] = "Represent this sentence for searching relevant passages: "
 
     def __init__(self, model_name: str = "bge-small") -> None:
         self.model_name = self.MODEL_ALIASES.get(model_name, model_name)
@@ -766,10 +766,7 @@ def _file_lock(path: Path, *, timeout: float = 10.0):
     finally:
         if descriptor is not None:
             os.close(descriptor)
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
+        path.unlink(missing_ok=True)
 
 
 def _fingerprint(text: str) -> str:

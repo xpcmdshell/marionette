@@ -5,7 +5,7 @@ import contextlib
 import os
 import shutil
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -26,7 +26,7 @@ class Pyodide:
 
     deno_executable: str = "deno"
     deno_dir: Path | None = None
-    sandbox: Sandbox = Sandbox.locked()
+    sandbox: Sandbox = field(default_factory=Sandbox.locked)
     startup_timeout: float = 120.0
 
     async def open(self, *, tools: ToolConfig | None = None) -> WorkerConnection:

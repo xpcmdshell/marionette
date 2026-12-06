@@ -146,7 +146,15 @@ def create_mcp_server(
         ),
         lifespan=lifespan,
     )
+    _register_resources(server)
+    _register_session_tools(server)
+    _register_workflow_tools(server, runtime_or_client)
+    _register_artifact_tools(server, runtime_or_client)
+    _register_dependency_tools(server, runtime_or_client)
+    return server
 
+
+def _register_resources(server: FastMCP) -> None:
     @server.resource(
         "marionette://docs/getting-started",
         name="marionette_getting_started",
@@ -156,6 +164,8 @@ def create_mcp_server(
     def getting_started() -> str:
         return files("marionette").joinpath("getting_started.md").read_text(encoding="utf-8")
 
+
+def _register_session_tools(server: FastMCP) -> None:
     @server.tool(
         name="run_code",
         description=(
@@ -209,6 +219,8 @@ def create_mcp_server(
             await execution.call_tools("call", name=name, arguments=decode_wire(arguments))
         )
 
+
+def _register_workflow_tools(server: FastMCP, runtime_or_client: Any) -> None:
     @server.tool(name="list_workflows", description="List persisted workflows.")
     async def list_workflows() -> list[dict[str, Any]]:
         return encode_wire(await runtime_or_client.workflows.list())
@@ -270,6 +282,8 @@ def create_mcp_server(
     async def delete_workflow(name: str) -> bool:
         return encode_wire(await runtime_or_client.workflows.delete(name))
 
+
+def _register_artifact_tools(server: FastMCP, runtime_or_client: Any) -> None:
     @server.tool(name="list_artifacts", description="List stored artifacts.")
     async def list_artifacts() -> list[dict[str, Any]]:
         return encode_wire(await runtime_or_client.artifacts.list())
@@ -327,6 +341,8 @@ def create_mcp_server(
     async def delete_artifact(name: str) -> None:
         await runtime_or_client.artifacts.delete(name)
 
+
+def _register_dependency_tools(server: FastMCP, runtime_or_client: Any) -> None:
     @server.tool(name="list_deps", description="List configured runtime dependencies.")
     async def list_deps() -> list[str]:
         return encode_wire(await runtime_or_client.deps.list())
@@ -342,8 +358,6 @@ def create_mcp_server(
     @server.tool(name="remove_dep", description="Remove a dependency from runtime configuration.")
     async def remove_dep(package: str) -> dict[str, Any]:
         return encode_wire(await runtime_or_client.deps.remove(package))
-
-    return server
 
 
 def streamable_http_app(server: FastMCP, *, token: str | None = None) -> Any:

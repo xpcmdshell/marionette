@@ -5,15 +5,15 @@ ripgrep = "latest"
 uv = "latest"
 
 [tasks.setup]
-description = "Sync locked Python dependencies and install Git pre-commit hooks"
+description = "Sync locked Python dependencies and install Git prek hooks"
 run = [
   "uv sync --locked --extra testing --extra redis --extra modal --extra sprites --extra copilot --extra microsandbox",
-  "uv run --no-sync pre-commit install --install-hooks",
+  "uv run --no-sync prek install -f --prepare-hooks",
 ]
 
 [tasks.check]
 description = "Run all check-only quality gates (Ruff lint/format, ty, and Deno TypeScript check)"
-run = "uv run --no-sync pre-commit run --all-files"
+run = "uv run --no-sync prek run --all-files"
 
 [tasks.test]
 description = "Run the regular non-Docker integration and unit test suite"

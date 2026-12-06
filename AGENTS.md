@@ -10,10 +10,10 @@ Directly from the repository root:
 
 ```sh
 uv sync --locked --extra testing --extra redis --extra modal --extra sprites --extra copilot --extra microsandbox
-uv run --no-sync pre-commit install --install-hooks
+uv run --no-sync prek install -f --prepare-hooks
 ```
 
-Install the supplied pre-commit checks as part of development setup. They catch forgotten lint and formatting fixes before a commit, avoiding the push → CI failure → fix → push loop. Git does not install hooks automatically when cloning.
+Install the supplied Git hooks via `prek` as part of development setup. They catch forgotten lint, formatting, type, and TypeScript issues before a commit, avoiding the push → CI failure → fix → push loop. Git does not install hooks automatically when cloning.
 
 Linked worktrees share the installed hook, but each needs its own `uv sync` setup. To locate the hook, use `git rev-parse --git-path hooks/pre-commit` rather than assuming `.git` is a directory. If the hook is missing or its original checkout's environment has been removed, rerun the installation command from a configured checkout.
 
@@ -30,7 +30,7 @@ The regular integration suite also needs Deno and `ripgrep` (`rg`) on `PATH`. Do
 - `src/marionette/runtime.py`, `session.py`, and `tool_config.py`: host runtime, session lifecycle, tool source configuration, and execution orchestration.
 - `src/marionette/guest.py`: shared Python-side guest bridge.
 - `src/marionette/executors/`: local Python, Deno/Pyodide, Microsandbox, Modal, Sprite, and remote execution backends, plus `tool_host.py`, `host_assets.py`, and `host_bootstrap.py`.
-- `src/marionette/tools.py`, `services.py`, `workflows.py`, `artifacts.py`, and storage modules: host capabilities and persistence.
+- `src/marionette/tools/`, `services.py`, `workflows.py`, `artifacts.py`, and storage modules: host capabilities and persistence.
 - `src/marionette/cli/`: command-line entry points.
 - `tests/`: unit and integration tests, including Docker and explicitly enabled live-service coverage.
 - `examples/`: runnable integrations and agent examples.
@@ -71,21 +71,21 @@ in this file. An internal-only change usually needs no user-documentation update
 
 ## Commit checks
 
-The installed Git pre-commit hook runs Ruff lint, Ruff formatting, `ty` type checking on `src/marionette`, and `deno check` on `src/marionette/executors/deno_runner/*.ts` automatically on every commit. All checks are **check-only**: they reject errors rather than rewriting files. Pre-commit temporarily stashes unstaged tracked changes so those changes cannot hide errors in the staged snapshot.
+The installed Git hook (managed by `prek` using `.pre-commit-config.yaml`) runs Ruff lint, Ruff formatting, `ty` type checking on `src/marionette`, and `deno check` on `src/marionette/executors/deno_runner/*.ts` automatically on every commit. All checks are **check-only**: they reject errors rather than rewriting files. `prek` temporarily stashes unstaged tracked changes so those changes cannot hide errors in the staged snapshot.
 
-Ruff, `ty`, and pre-commit are pinned in `pyproject.toml` and `uv.lock`. Ruff configuration also lives in `pyproject.toml`: Python error, bugbear (`B`), pyupgrade (`UP`), import ordering (`I`), and formatting at 100 columns. Only Python files are checked by Ruff; Markdown code examples are not reformatted.
+Ruff, `ty`, and `prek` are pinned in `pyproject.toml` and `uv.lock`. Ruff configuration also lives in `pyproject.toml`: Python error, bugbear (`B`), pyupgrade (`UP`), antipattern/hygiene rules (`PGH003`, `PGH004`, `TRY203`, `RUF009`, `RUF012`, `RUF022`, `RUF059`, `SIM105`), import ordering (`I`), and formatting at 100 columns. Only Python files are checked by Ruff; Markdown code examples are not reformatted.
 
 If you edited Python or TypeScript code, run the following before committing (or `mise run check`), then review and stage the intended changes. The hook is a backstop for forgotten checks, not a replacement for this step:
 
 ```sh
 uv run --no-sync ruff check --fix .
 uv run --no-sync ruff format .
-uv run --no-sync pre-commit run --all-files
+uv run --no-sync prek run --all-files
 ```
 
 Some lint errors require manual fixes. If a check or commit fails, fix the reported errors, rerun the commands above, and stage the repairs before retrying the commit. Do not bypass the hook with `--no-verify` or `SKIP`, add blanket ignores, or use unsafe fixes to get a commit through. If the environment is missing or the pinned tool version changes, rerun setup.
 
-CI runs the same pre-commit configuration in its `Quality` job. The test, container, and packaging jobs wait for that job to pass, avoiding expensive work on a change that fails basic checks.
+CI runs the same `prek` configuration in its `Quality` job. The test, container, and packaging jobs wait for that job to pass, avoiding expensive work on a change that fails basic checks.
 
 ## Choosing verification
 

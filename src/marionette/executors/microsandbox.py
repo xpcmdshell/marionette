@@ -416,7 +416,7 @@ class MicrosandboxPython:
     memory_mb: int = 1024
     network: Literal["public", "none"] = "public"
     startup_timeout: float = 120.0
-    sandbox: Sandbox = Sandbox.locked()
+    sandbox: Sandbox = field(default_factory=Sandbox.locked)
     workspace: Path | str | None = None
     env: Mapping[str, str] = field(default_factory=dict, repr=False)
     deno_executable: str = "deno"

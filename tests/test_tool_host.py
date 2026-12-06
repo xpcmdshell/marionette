@@ -25,7 +25,7 @@ class _HostExecutor:
     tool_host: ClassVar[Literal["executor"]] = "executor"
     root: Path
     startup_timeout: float = 120.0
-    sandbox: Sandbox = Sandbox.locked()
+    sandbox: Sandbox = field(default_factory=Sandbox.locked)
     workspace: Path = _TOOL_WORKSPACE
     env: dict[str, str] = field(default_factory=dict)
 

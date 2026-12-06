@@ -383,7 +383,7 @@ class SpritePython:
     token: str | None = field(default=None, repr=False, compare=False)
     client: sprites.SpritesClient | None = field(default=None, repr=False, compare=False)
     startup_timeout: float = 300.0
-    sandbox: Sandbox = Sandbox.locked()
+    sandbox: Sandbox = field(default_factory=Sandbox.locked)
     workspace: Path | str | None = None
     env: Mapping[str, str] = field(default_factory=dict, repr=False)
     setup_commands: tuple[tuple[str, ...], ...] = field(default=(), repr=False)

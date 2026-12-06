@@ -332,6 +332,65 @@ class SatelliteServer:
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def _receive_exec_request(self, websocket: WebSocket) -> dict[str, Any] | None:
+        request = await websocket.receive()
+        if request.get("type") == "websocket.disconnect":
+            return None
+        payload = request.get("text")
+        if payload is None:
+            payload = request.get("bytes")
+        if isinstance(payload, bytes):
+            payload = payload.decode()
+        message = decode_wire(json.loads(payload) if isinstance(payload, str) else payload or {})
+        if not isinstance(message, dict) or message.get("type") != "exec":
+            raise ValueError("stream requires an exec message")
+        return message
+
+    async def _forward_stream_events(
+        self, websocket: WebSocket, events: Any, request_id: str
+    ) -> bool:
+        completed = False
+        event_iterator = events.__aiter__()
+        event_task = asyncio.create_task(event_iterator.__anext__())
+        receive_task = asyncio.create_task(websocket.receive())
+        try:
+            while True:
+                done, _ = await asyncio.wait(
+                    {event_task, receive_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if receive_task in done:
+                    incoming = receive_task.result()
+                    if incoming.get("type") == "websocket.disconnect":
+                        raise WebSocketDisconnect()
+                    receive_task = asyncio.create_task(websocket.receive())
+                    continue
+                try:
+                    event = event_task.result()
+                except StopAsyncIteration:
+                    return completed
+                if event.kind == "run.completed":
+                    completed = True
+                await websocket.send_text(
+                    _wire_text(
+                        {
+                            "type": "event",
+                            "id": request_id,
+                            "kind": event.kind,
+                            "data": dict(event.data),
+                            "timestamp": event.timestamp,
+                        }
+                    )
+                )
+                if completed:
+                    return True
+                event_task = asyncio.create_task(event_iterator.__anext__())
+        finally:
+            for task in (event_task, receive_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(event_task, receive_task, return_exceptions=True)
+
     async def _stream_endpoint(self, websocket: WebSocket) -> None:
         if not self._authorize_headers(websocket.headers):
             await websocket.close(code=4401)
@@ -343,63 +402,16 @@ class SatelliteServer:
         await websocket.accept()
         completed = False
         try:
-            request = await websocket.receive()
-            if request.get("type") == "websocket.disconnect":
+            message = await self._receive_exec_request(websocket)
+            if message is None:
                 return
-            payload = request.get("text")
-            if payload is None:
-                payload = request.get("bytes")
-            if isinstance(payload, bytes):
-                payload = payload.decode()
-            message = decode_wire(
-                json.loads(payload) if isinstance(payload, str) else payload or {}
-            )
-            if not isinstance(message, dict) or message.get("type") != "exec":
-                raise ValueError("stream requires an exec message")
             timeout = self._request_timeout(
                 session.timeout if message.get("timeout") is None else message["timeout"]
             )
             async with session.stream(str(message.get("code") or ""), timeout=timeout) as events:
-                event_iterator = events.__aiter__()
-                event_task = asyncio.create_task(event_iterator.__anext__())
-                receive_task = asyncio.create_task(websocket.receive())
-                try:
-                    while True:
-                        done, _ = await asyncio.wait(
-                            {event_task, receive_task},
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                        if receive_task in done:
-                            incoming = receive_task.result()
-                            if incoming.get("type") == "websocket.disconnect":
-                                raise WebSocketDisconnect()
-                            receive_task = asyncio.create_task(websocket.receive())
-                            continue
-                        try:
-                            event = event_task.result()
-                        except StopAsyncIteration:
-                            break
-                        if event.kind == "run.completed":
-                            completed = True
-                        await websocket.send_text(
-                            _wire_text(
-                                {
-                                    "type": "event",
-                                    "id": str(message.get("id") or ""),
-                                    "kind": event.kind,
-                                    "data": dict(event.data),
-                                    "timestamp": event.timestamp,
-                                }
-                            )
-                        )
-                        if completed:
-                            break
-                        event_task = asyncio.create_task(event_iterator.__anext__())
-                finally:
-                    for task in (event_task, receive_task):
-                        if not task.done():
-                            task.cancel()
-                    await asyncio.gather(event_task, receive_task, return_exceptions=True)
+                completed = await self._forward_stream_events(
+                    websocket, events, str(message.get("id") or "")
+                )
         except SessionBusyError as exc:
             with contextlib.suppress(Exception):
                 await websocket.send_text(

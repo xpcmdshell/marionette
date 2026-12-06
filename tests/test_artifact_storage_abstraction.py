@@ -8,13 +8,15 @@ from marionette import MemoryArtifactStore, Pyodide, Runtime
 
 
 @pytest.mark.asyncio
-async def test_artifacts_use_pluggable_storage_backend(tmp_path: Path) -> None:
+async def test_artifacts_use_pluggable_storage_backend(
+    tmp_path: Path, deno_cache_dir: Path
+) -> None:
     artifact_store = MemoryArtifactStore()
 
     runtime = Runtime(artifacts=artifact_store)
 
     async with runtime:
-        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
+        async with runtime.session(executor=Pyodide(deno_dir=deno_cache_dir)) as session:
             result = await session.run(
                 """
 from pathlib import Path

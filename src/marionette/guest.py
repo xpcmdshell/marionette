@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import base64
+import builtins
 import contextlib
 import inspect
 import io
@@ -159,7 +160,7 @@ class _EventWriter(io.TextIOBase):
 
 
 class _Tools:
-    def __init__(self, guest: "Guest", records: list[dict[str, Any]]) -> None:
+    def __init__(self, guest: Guest, records: builtins.list[dict[str, Any]]) -> None:
         self._guest = guest
         self._records = records
         self._install_bindings()
@@ -169,10 +170,10 @@ class _Tools:
             "tools", "call", {"name": name, "arguments": dict(arguments or {})}
         )
 
-    async def list(self) -> list[dict[str, Any]]:
+    async def list(self) -> builtins.list[dict[str, Any]]:
         return list(await self._guest.call_host("tools", "list", {}))
 
-    async def search(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+    async def search(self, query: str, limit: int = 10) -> builtins.list[dict[str, Any]]:
         return list(
             await self._guest.call_host("tools", "search", {"query": query, "limit": limit})
         )
@@ -190,14 +191,14 @@ class _Tools:
 
 
 class _ToolNamespace:
-    def __init__(self, guest: "Guest", records: list[dict[str, Any]]) -> None:
+    def __init__(self, guest: Guest, records: builtins.list[dict[str, Any]]) -> None:
         self._guest = guest
         self._records = records
         self._namespace = str(records[0].get("name", "")).rsplit(".", 1)[0] if records else ""
         for record in records:
             setattr(self, _identifier(str(record["_method"])), self._make_binding(record))
 
-    async def list(self) -> list[dict[str, Any]]:
+    async def list(self) -> builtins.list[dict[str, Any]]:
         groups = await self._guest.tools.list()
         for group in groups:
             if group.get("name") == self._namespace:
@@ -219,7 +220,7 @@ class _ToolNamespace:
                     f"{name}() takes at most {len(ordered_parameters)} positional arguments ({len(args)} given)"
                 )
             arguments = dict(kwargs)
-            for parameter, value in zip(ordered_parameters, args):
+            for parameter, value in zip(ordered_parameters, args, strict=False):
                 if parameter in arguments:
                     raise TypeError(f"{name}() got multiple values for argument {parameter!r}")
                 # Keep explicit None.  It is a meaningful value for optional
@@ -249,12 +250,13 @@ class _ToolNamespace:
             )
             for parameter in ordered_parameters
         ]
-        binding.__signature__ = _inspect.Signature(signature_parameters)
+        binding_fn: Any = binding
+        binding_fn.__signature__ = _inspect.Signature(signature_parameters)
         return binding
 
 
 class _Artifacts:
-    def __init__(self, guest: "Guest", root: pathlib.Path) -> None:
+    def __init__(self, guest: Guest, root: pathlib.Path) -> None:
         self._guest = guest
         self.path = str(root)
         root.mkdir(parents=True, exist_ok=True)
@@ -373,13 +375,13 @@ class _Workflows:
         }
     )
 
-    def __init__(self, guest: "Guest", records: list[dict[str, Any]]) -> None:
+    def __init__(self, guest: Guest, records: builtins.list[dict[str, Any]]) -> None:
         self._guest = guest
-        self._records: list[dict[str, Any]] = []
+        self._records: builtins.list[dict[str, Any]] = []
         self._generated_binding_names: set[str] = set()
         self._install_generated_bindings(records)
 
-    def _install_generated_bindings(self, records: list[dict[str, Any]]) -> None:
+    def _install_generated_bindings(self, records: builtins.list[dict[str, Any]]) -> None:
         self._records = [dict(record) for record in records]
         next_names: set[str] = set()
         for workflow in self._records:
@@ -416,7 +418,7 @@ class _Workflows:
                     f"{name}() takes at most {len(ordered_properties)} positional arguments ({len(args)} given)"
                 )
             call_kwargs = dict(kwargs)
-            for parameter, value in zip(ordered_properties, args):
+            for parameter, value in zip(ordered_properties, args, strict=False):
                 if parameter in call_kwargs:
                     raise TypeError(f"{name}() got multiple values for argument {parameter!r}")
                 call_kwargs[parameter] = value
@@ -438,7 +440,7 @@ class _Workflows:
         self._install_generated_bindings(list(await self.list()))
 
     async def create(
-        self, name: str, source: str, description: str = "", tags: list[str] | None = None
+        self, name: str, source: str, description: str = "", tags: builtins.list[str] | None = None
     ) -> Any:
         created = await self._guest.call_host(
             "workflows",
@@ -453,7 +455,7 @@ class _Workflows:
         name: str,
         source: str | None = None,
         description: str | None = None,
-        tags: list[str] | None = None,
+        tags: builtins.list[str] | None = None,
         expected_version: int | None = None,
     ) -> Any:
         updated = await self._guest.call_host(
@@ -521,7 +523,7 @@ class _Workflows:
 
 
 class _Deps:
-    def __init__(self, guest: "Guest") -> None:
+    def __init__(self, guest: Guest) -> None:
         self._guest = guest
 
     async def list(self) -> Any:

@@ -8,7 +8,7 @@ import tempfile
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from uuid import uuid4
 
 from marionette.executors._process import _finish_cleanup
@@ -31,7 +31,6 @@ from marionette.wire import CHUNK_BYTES, FrameDecoder, frame_header
 if TYPE_CHECKING:
     import microsandbox
 
-_T = TypeVar("_T")
 _STDERR_BYTES = 64 * 1024
 _GUEST_ROOT = "/opt/marionette"
 _GUEST_VENV = f"{_GUEST_ROOT}/venv"
@@ -54,12 +53,12 @@ def _remaining_startup_time(deadline: float) -> float:
     return remaining
 
 
-async def _await_sdk(awaitable: Awaitable[_T]) -> _T:
+async def _await_sdk[T](awaitable: Awaitable[T]) -> T:
     """Turn an SDK Future into a coroutine suitable for create_task."""
     return await awaitable
 
 
-async def _settle(task: asyncio.Task[_T]) -> tuple[_T | None, BaseException | None]:
+async def _settle[T](task: asyncio.Task[T]) -> tuple[T | None, BaseException | None]:
     """Wait through cancellation and report a task result without raising it."""
     while not task.done():
         try:
@@ -76,7 +75,7 @@ async def _settle(task: asyncio.Task[_T]) -> tuple[_T | None, BaseException | No
     return task.result(), None
 
 
-async def _call_before(deadline: float, start: Callable[[], Awaitable[_T]]) -> _T:
+async def _call_before[T](deadline: float, start: Callable[[], Awaitable[T]]) -> T:
     """Start one SDK operation before the deadline and settle it before cleanup."""
     await asyncio.sleep(0)
     timeout = _remaining_startup_time(deadline)
@@ -87,11 +86,11 @@ async def _call_before(deadline: float, start: Callable[[], Awaitable[_T]]) -> _
         task.cancel()
         _, operation_error = await _settle(task)
         if operation_error is not None:
-            raise operation_error
+            raise operation_error from None
         raise
 
 
-async def _thread_before(deadline: float, function: Callable[..., _T], *args: Any) -> _T:
+async def _thread_before[T](deadline: float, function: Callable[..., T], *args: Any) -> T:
     """Run blocking host work without letting it outlive its temporary files."""
     await asyncio.sleep(0)
     timeout = _remaining_startup_time(deadline)
@@ -101,7 +100,7 @@ async def _thread_before(deadline: float, function: Callable[..., _T], *args: An
     except BaseException:
         _, operation_error = await _settle(task)
         if operation_error is not None:
-            raise operation_error
+            raise operation_error from None
         raise
 
 
@@ -121,14 +120,15 @@ class _MicrosandboxConnection:
         if self._close_task is not None:
             raise EOFError("Microsandbox worker connection is closed")
         async with self._send_lock:
-            if self._close_task is not None:
+            stdin = self._stdin
+            if self._close_task is not None or stdin is None:
                 raise EOFError("Microsandbox worker connection is closed")
             try:
-                await self._stdin.write(frame_header(len(packet)))
+                await stdin.write(frame_header(len(packet)))
                 for offset in range(0, len(packet), CHUNK_BYTES):
                     if self._close_task is not None:
                         raise EOFError("Microsandbox worker connection is closed")
-                    await self._stdin.write(packet[offset : offset + CHUNK_BYTES])
+                    await stdin.write(packet[offset : offset + CHUNK_BYTES])
             except BaseException:
                 await _finish_cleanup(asyncio.create_task(self.close()))
                 raise
@@ -142,7 +142,10 @@ class _MicrosandboxConnection:
             if packet is not None:
                 return packet
 
-            event = await self._execution.recv()
+            execution = self._execution
+            if execution is None:
+                raise EOFError("Microsandbox worker connection is closed")
+            event = await execution.recv()
             if self._close_task is not None:
                 raise EOFError("Microsandbox worker connection is closed")
             if event is None:
@@ -442,7 +445,7 @@ class MicrosandboxPython:
             )
         if shutil.which(self.deno_executable) is None:
             raise RuntimeError(f"Deno executable not found: {self.deno_executable}")
-        if self.workspace is not None and not self.workspace.is_dir():
+        if self.workspace is not None and not Path(self.workspace).is_dir():
             raise ValueError(f"Backend source directory does not exist: {self.workspace}")
 
         deadline = asyncio.get_running_loop().time() + self.startup_timeout
@@ -479,10 +482,12 @@ class MicrosandboxPython:
                     sandbox = late_sandbox
                 raise
 
+            assert sandbox is not None
             guest_python = await _prepare(sandbox, deadline, self, tools)
+            active_sandbox = sandbox
             execution = await _call_before(
                 deadline,
-                lambda: sandbox.exec_stream(
+                lambda: active_sandbox.exec_stream(
                     guest_python,
                     [
                         "-u",

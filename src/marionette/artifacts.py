@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import builtins
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -42,7 +43,7 @@ class ArtifactStore(Protocol):
 
     def get(self, name: str) -> dict[str, Any] | None: ...
 
-    def list(self) -> list[dict[str, Any]]: ...
+    def list(self) -> builtins.list[dict[str, Any]]: ...
 
     def delete(self, name: str) -> None: ...
 
@@ -89,7 +90,7 @@ class FileArtifactStore:
             return None
         return Artifact(name=name, path=name, **index[name]).to_dict()
 
-    def list(self) -> list[dict[str, Any]]:
+    def list(self) -> builtins.list[dict[str, Any]]:
         index = self._load_index()
         return [
             Artifact(name=name, path=name, **entry).to_dict()
@@ -177,7 +178,7 @@ class MemoryArtifactStore:
             return None
         return Artifact(name=name, path=name, **self._metadata[name]).to_dict()
 
-    def list(self) -> list[dict[str, Any]]:
+    def list(self) -> builtins.list[dict[str, Any]]:
         return [
             Artifact(name=name, path=name, **metadata).to_dict()
             for name, metadata in self._metadata.items()

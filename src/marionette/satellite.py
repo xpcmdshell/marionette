@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 import uvicorn
 from starlette.applications import Starlette
@@ -19,6 +21,8 @@ from marionette.guest import decode_wire, encode_wire
 from marionette.runtime import Runtime
 from marionette.session import SessionBusyError
 from marionette.wire import CHUNK_BYTES, FrameDecoder, frame_header
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -250,11 +254,15 @@ class SatelliteServer:
             await websocket.close(code=4401)
             return
         await websocket.accept()
+        executor = None
         connection = None
         try:
             executor = self.executor_factory()
             self.runtime._validate_executor(executor)
             if executor.tool_host == "application" and self.runtime._tool_config is not None:
+                logger.warning(
+                    "Rejected /worker connection: server-local tools require RuntimeClient"
+                )
                 await websocket.close(
                     code=1008,
                     reason="Server-local tools require a hosted RuntimeClient session",
@@ -270,9 +278,16 @@ class SatelliteServer:
             await self._relay_worker(websocket, connection)
         except (WebSocketDisconnect, EOFError, asyncio.CancelledError):
             pass
-        except Exception:
+        except Exception as exc:
+            logger.exception(
+                "Satellite worker endpoint failed for executor %s",
+                type(executor).__name__ if executor is not None else "unknown",
+            )
             with contextlib.suppress(Exception):
-                await websocket.close(code=1011)
+                await websocket.close(
+                    code=1011,
+                    reason=f"Worker failure ({type(exc).__name__})"[:120],
+                )
         finally:
             if connection is not None:
                 try:

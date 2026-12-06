@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -103,7 +105,7 @@ class WorkflowStore(Protocol):
 
     def delete(self, name: str) -> bool: ...
 
-    def list(self) -> list[Workflow]: ...
+    def list(self) -> builtins.list[Workflow]: ...
 
 
 class MemoryWorkflowStore:
@@ -152,10 +154,10 @@ class MemoryWorkflowStore:
         self._history.pop(name, None)
         return deleted
 
-    def list(self) -> list[Workflow]:
+    def list(self) -> builtins.list[Workflow]:
         return list(self._workflows.values())
 
-    def history(self, name: str) -> list[Workflow]:
+    def history(self, name: str) -> builtins.list[Workflow]:
         current = self.load(name)
         versions = list(self._history.get(name, []))
         if current is not None and all(item.version != current.version for item in versions):
@@ -248,8 +250,8 @@ class FileWorkflowStore:
         if version_directory.exists():
             shutil.rmtree(version_directory)
 
-    def list(self) -> list[Workflow]:
-        workflows: list[Workflow] = []
+    def list(self) -> builtins.list[Workflow]:
+        workflows: builtins.list[Workflow] = []
         for path in sorted(self.directory.glob("*.py")):
             if path.name.startswith("_"):
                 continue
@@ -261,7 +263,7 @@ class FileWorkflowStore:
     def load_version(self, name: str, version: int) -> Workflow | None:
         return self.load(name, version=version)
 
-    def history(self, name: str) -> list[Workflow]:
+    def history(self, name: str) -> builtins.list[Workflow]:
         self._validate_name(name)
         history: list[Workflow] = []
         version_directory = self.versions_directory / name
@@ -325,22 +327,26 @@ class EmbeddingProvider(Protocol):
 
 @runtime_checkable
 class VectorStore(Protocol):
-    def get(self, *, workflow_name: str, part: str, fingerprint: str) -> list[float] | None: ...
+    def get(
+        self, *, workflow_name: str, part: str, fingerprint: str
+    ) -> builtins.list[float] | None: ...
 
     def set(
         self, *, workflow_name: str, part: str, fingerprint: str, vector: Sequence[float]
     ) -> None: ...
 
-    def prune(self, valid_keys: set[tuple[str, str, str]]) -> None: ...
+    def prune(self, valid_keys: builtins.set[tuple[str, str, str]]) -> None: ...
 
-    def list(self) -> list[dict[str, Any]]: ...
+    def list(self) -> builtins.list[dict[str, Any]]: ...
 
 
 class MemoryVectorStore:
     def __init__(self) -> None:
-        self._entries: dict[tuple[str, str, str], list[float]] = {}
+        self._entries: dict[tuple[str, str, str], builtins.list[float]] = {}
 
-    def get(self, *, workflow_name: str, part: str, fingerprint: str) -> list[float] | None:
+    def get(
+        self, *, workflow_name: str, part: str, fingerprint: str
+    ) -> builtins.list[float] | None:
         value = self._entries.get((workflow_name, part, fingerprint))
         return None if value is None else list(value)
 
@@ -349,10 +355,10 @@ class MemoryVectorStore:
     ) -> None:
         self._entries[(workflow_name, part, fingerprint)] = list(map(float, vector))
 
-    def prune(self, valid_keys: set[tuple[str, str, str]]) -> None:
+    def prune(self, valid_keys: builtins.set[tuple[str, str, str]]) -> None:
         self._entries = {key: value for key, value in self._entries.items() if key in valid_keys}
 
-    def list(self) -> list[dict[str, Any]]:
+    def list(self) -> builtins.list[dict[str, Any]]:
         return [
             {
                 "workflow_name": name,
@@ -370,7 +376,9 @@ class FileVectorStore:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.path = self.directory / "workflow_vectors.json"
 
-    def get(self, *, workflow_name: str, part: str, fingerprint: str) -> list[float] | None:
+    def get(
+        self, *, workflow_name: str, part: str, fingerprint: str
+    ) -> builtins.list[float] | None:
         key = _vector_key(workflow_name, part, fingerprint)
         entry = self._load().get(key)
         if entry is None:
@@ -389,12 +397,12 @@ class FileVectorStore:
         }
         self._save(entries)
 
-    def prune(self, valid_keys: set[tuple[str, str, str]]) -> None:
+    def prune(self, valid_keys: builtins.set[tuple[str, str, str]]) -> None:
         valid = {_vector_key(*key) for key in valid_keys}
         entries = {key: value for key, value in self._load().items() if key in valid}
         self._save(entries)
 
-    def list(self) -> list[dict[str, Any]]:
+    def list(self) -> builtins.list[dict[str, Any]]:
         return [dict(entry) for _, entry in sorted(self._load().items())]
 
     def _load(self) -> dict[str, dict[str, Any]]:
@@ -508,13 +516,13 @@ class SentenceTransformerEmbedder:
     def _load_model(self) -> Any:
         if self._model is None:
             try:
-                from sentence_transformers import SentenceTransformer
+                module = importlib.import_module("sentence_transformers")
             except ImportError as exc:
                 raise ImportError(
                     "SentenceTransformerEmbedder requires the semantic extra: "
                     "pip install 'marionette[semantic]'"
                 ) from exc
-            self._model = SentenceTransformer(self.model_name)
+            self._model = module.SentenceTransformer(self.model_name)
         return self._model
 
 
@@ -580,7 +588,7 @@ class WorkflowLibrary:
     def delete(self, name: str) -> bool:
         return self.store.delete(name)
 
-    def history(self, name: str) -> list[dict[str, Any]]:
+    def history(self, name: str) -> builtins.list[dict[str, Any]]:
         history = _store_history(self.store, name)
         return [_workflow_history_entry(workflow) for workflow in history]
 
@@ -625,10 +633,10 @@ class WorkflowLibrary:
             self.store.save(workflow)
         return workflow.to_dict(include_source=False)
 
-    def list(self) -> list[dict[str, Any]]:
+    def list(self) -> builtins.list[dict[str, Any]]:
         return [workflow.to_dict(include_source=False) for workflow in self.store.list()]
 
-    def search(self, query: str, *, limit: int = 5) -> list[dict[str, Any]]:
+    def search(self, query: str, *, limit: int = 5) -> builtins.list[dict[str, Any]]:
         return [
             workflow.to_dict(include_source=False)
             for workflow in self.search_index.search(query, self.store.list(), limit=limit)
@@ -749,7 +757,7 @@ def _file_lock(path: Path, *, timeout: float = 10.0):
             descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
             if time.monotonic() >= deadline:
-                raise TimeoutError(f"Timed out waiting for workflow store lock: {path}")
+                raise TimeoutError(f"Timed out waiting for workflow store lock: {path}") from None
             time.sleep(0.01)
     try:
         os.close(descriptor)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from marionette.agent_tool import CodeExecutionTool
 from marionette.artifacts import ArtifactStore, FileArtifactStore, MemoryArtifactStore
 from marionette.boundary import BoundaryContext, BoundaryMiddleware, BoundaryRequest, BoundaryResult
@@ -65,6 +67,9 @@ from marionette.workflows import (
     WorkflowSearch,
     WorkflowStore,
 )
+
+# Standard library-logging convention: emit nothing unless the host configures handlers.
+logging.getLogger(__name__).addHandler(logging.NullHandler())
 
 __all__ = [
     "Runtime",

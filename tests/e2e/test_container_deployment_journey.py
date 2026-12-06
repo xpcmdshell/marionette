@@ -90,7 +90,7 @@ class _SatelliteContainer:
             "-e",
             "MARIONETTE_AUTH_TOKEN=container-secret",
             "-e",
-            "MARIONETTE_REDIS_URL=redis://marionette-e2e-redis-net-%s:6379/0" % os.getpid(),
+            f"MARIONETTE_REDIS_URL=redis://marionette-e2e-redis-net-{os.getpid()}:6379/0",
             "-e",
             "MARIONETTE_REDIS_PREFIX=e2e-container",
             "-e",
@@ -138,6 +138,4 @@ def _docker_stdout(docker: str, *args: str) -> str:
 
 
 def _docker(docker: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [docker, *args], check=check, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-    )
+    return subprocess.run([docker, *args], check=check, text=True, capture_output=True)

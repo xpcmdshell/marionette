@@ -4,7 +4,9 @@ Marionette exposes host tools, storage, and workflows to persistent Python sessi
 
 ## Setup
 
-Use Python 3.13 or newer and `uv`. From the repository root:
+Use Python 3.13 or newer and `uv`. If you use [`mise`](https://mise.jdx.dev/), `mise.toml` pins Python 3.13, Deno 2.9.6, `ripgrep`, and `uv`, and provides `mise run setup`, `mise run check`, and `mise run test`.
+
+Directly from the repository root:
 
 ```sh
 uv sync --locked --extra testing --extra redis --extra modal --extra sprites --extra copilot --extra microsandbox
@@ -25,14 +27,32 @@ The regular integration suite also needs Deno and `ripgrep` (`rg`) on `PATH`. Do
 
 ## Repository map
 
-- `src/marionette/runtime.py` and `session.py`: host runtime, session lifecycle, and execution orchestration.
+- `src/marionette/runtime.py`, `session.py`, and `tool_config.py`: host runtime, session lifecycle, tool source configuration, and execution orchestration.
 - `src/marionette/guest.py`: shared Python-side guest bridge.
-- `src/marionette/executors/`: local Python, Deno/Pyodide, Modal, Sprite, and remote execution backends.
+- `src/marionette/executors/`: local Python, Deno/Pyodide, Microsandbox, Modal, Sprite, and remote execution backends, plus `tool_host.py`, `host_assets.py`, and `host_bootstrap.py`.
 - `src/marionette/tools.py`, `services.py`, `workflows.py`, `artifacts.py`, and storage modules: host capabilities and persistence.
 - `src/marionette/cli/`: command-line entry points.
 - `tests/`: unit and integration tests, including Docker and explicitly enabled live-service coverage.
 - `examples/`: runnable integrations and agent examples.
 - `docs/`: detailed documentation.
+
+## Architectural invariants
+
+Preserve these boundaries across changes. Altering any of them requires explicit design discussion with the maintainer rather than a local workaround:
+
+- **Script sandbox vs. native tool host vs. durable Runtime storage:** On `MicrosandboxPython`, `ModalPython`, and `SpritePython`, agent scripts run inside Deno/Pyodide (`Sandbox.locked()` by default), explicit tools run natively inside that VM/container via `tool_host.py`, and durable state (`artifacts`, `workflows`, `deps`) stays on the host `Runtime`. Never route backend tool calls back to the initiating application host or fall back to caller-local tools when backend configuration fails.
+- **Explicit `ToolConfig` and session-scoped tools:** Configure tools once on `Runtime(tools=ToolConfig.local(...)|.directory(...)|.factory(...))`, and discover/invoke them through `session.tools` (never `runtime.tools`). Each `Executor` declares `tool_host` (`"application"`, `"executor"`, or `"remote"`), and `Runtime.session()` rejects mismatched configs synchronously before provisioning. Local tool registries initialize lazily on first local session startup and close with the `Runtime`.
+- **Fail closed, no silent fallbacks or default executors:** Do not default to an executor, weaken auth, swallow disposal/cleanup failures, or silently reset a timed-out or cancelled session. Timeouts and cancellations retire the session and destroy owned compute (VMs, Modal sandboxes, Sprites); callers open a replacement session. Do not add legacy compatibility shims unless explicitly requested.
+- **Opaque MessagePack wire envelope:** Internal worker messages carry `type`, `id`, and binary `payload`. Executor transports, relays, and Deno route only `type`/`id` and never decode Python payloads or unpickle guest data on the host.
+- **Explicit resource ownership:** Marionette closes only resources it creates (owned venvs, owned SDK clients, owned sandboxes/Sprites/VMs, internal stores) and never mutates or closes caller-supplied interpreters, clients, or storage backends. Never bake runtime `env` secrets into Modal image layers or Sprite exec URLs, and unlink file-backed bootstrap/tool-host JSON configs before starting guest scripts.
+- **Locking discipline:** Hold `Runtime._lock` only for short state transitions (session registration and shutdown snapshotting), never across slow executor startup or `deps.sync()`. Serialize lazy local tool discovery on `Runtime._tools_lock` and duplicate starts on `Session._start_lock`.
+
+## Debugging and diagnostics
+
+- **Library logging is silent by default:** `marionette` attaches a `logging.NullHandler()` at package import and never prints unsolicited logs. Configure the `marionette` logger (for example `logging.getLogger("marionette").setLevel(logging.DEBUG)` with a handler, or pytest `caplog` on `marionette.satellite`) to capture server/worker failure records such as `/worker` startup exceptions.
+- **Inspecting execution failures:** `RunError` retains the full `RunResult` (`exc.result.stdout`, `exc.result.stderr`, `exc.result.events`, `exc.traceback`). Prefer inspecting `result.events` and `result.error` rather than re-running code blindly.
+- **Worker output isolation:** Native workers (`local_worker.py`, `tool_host.py`) run under `native_stdio.py`, which keeps arbitrary stdout/stderr bytes off the framed MessagePack control stream. When diagnosing a crashed native or WebSocket worker, check the supervisor/container stderr tail (Modal attaches entrypoint stderr diagnostics to transport failures; `websocket_worker.py` drains worker stderr into diagnostics).
+- **Pyodide cache isolation:** `tests/conftest.py` shares a session-scoped `deno_cache_dir` inside pytest's temporary directory across ordinary Pyodide tests; cache-security tests use dedicated `tmp_path` caches. Set `MARIONETTE_DENO` to point local Pyodide tests at a specific Deno binary.
 
 ## Code conventions
 
@@ -51,11 +71,11 @@ in this file. An internal-only change usually needs no user-documentation update
 
 ## Commit checks
 
-The installed Git pre-commit hook runs Ruff lint and formatting checks automatically on every commit. Both checks are **check-only**: they reject errors rather than rewriting files. Pre-commit temporarily stashes unstaged tracked changes so those changes cannot hide errors in the staged snapshot.
+The installed Git pre-commit hook runs Ruff lint, Ruff formatting, `ty` type checking on `src/marionette`, and `deno check` on `src/marionette/executors/deno_runner/*.ts` automatically on every commit. All checks are **check-only**: they reject errors rather than rewriting files. Pre-commit temporarily stashes unstaged tracked changes so those changes cannot hide errors in the staged snapshot.
 
-Ruff and pre-commit are pinned in `pyproject.toml` and `uv.lock`. Ruff configuration also lives in `pyproject.toml`: basic Python error checks, import ordering, and formatting at 100 columns. Only Python files are included; Markdown code examples are not reformatted.
+Ruff, `ty`, and pre-commit are pinned in `pyproject.toml` and `uv.lock`. Ruff configuration also lives in `pyproject.toml`: Python error, bugbear (`B`), pyupgrade (`UP`), import ordering (`I`), and formatting at 100 columns. Only Python files are checked by Ruff; Markdown code examples are not reformatted.
 
-If you edited Python code, run the following before committing, then review and stage the intended changes. The hook is a backstop for forgotten checks, not a replacement for this step:
+If you edited Python or TypeScript code, run the following before committing (or `mise run check`), then review and stage the intended changes. The hook is a backstop for forgotten checks, not a replacement for this step:
 
 ```sh
 uv run --no-sync ruff check --fix .

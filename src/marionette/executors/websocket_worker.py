@@ -55,7 +55,7 @@ class WorkerRelay:
             return
 
     async def handle(self, websocket: ServerConnection) -> None:
-        if websocket.request.path != "/":
+        if websocket.request is None or websocket.request.path != "/":
             await websocket.close(1008, "unsupported relay path")
             return
         if self._claimed:
@@ -151,9 +151,9 @@ async def _spawn_worker(
             "-m",
             "marionette.executors.tool_host",
             str(config_path),
-            stdin=control,
-            stdout=control,
-            stderr=stderr,
+            stdin=control.fileno(),
+            stdout=control.fileno(),
+            stderr=stderr.fileno(),
             start_new_session=True,
         )
     )

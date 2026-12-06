@@ -68,8 +68,7 @@ def test_copilot_sdk_example_smoke_path_exercises_marionette_features(tmp_path: 
         ],
         check=True,
         text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         timeout=30,
     )
 
@@ -155,8 +154,7 @@ def test_copilot_sdk_example_smoke_can_attach_to_external_redis_satellite(tmp_pa
                 ],
                 check=True,
                 text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 timeout=30,
             )
             report = json.loads(completed.stdout)

@@ -21,7 +21,9 @@ def uppercase(text: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_sandboxed_python_can_create_search_and_invoke_workflows(tmp_path: Path) -> None:
+async def test_sandboxed_python_can_create_search_and_invoke_workflows(
+    tmp_path: Path, deno_cache_dir: Path
+) -> None:
     workflows = WorkflowLibrary(store=MemoryWorkflowStore())
     artifacts = MemoryArtifactStore()
     runtime = Runtime(
@@ -33,7 +35,7 @@ async def test_sandboxed_python_can_create_search_and_invoke_workflows(tmp_path:
     )
 
     async with runtime:
-        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
+        async with runtime.session(executor=Pyodide(deno_dir=deno_cache_dir)) as session:
             result = await session.run(
                 '''
 await workflows.create(
@@ -64,14 +66,14 @@ invoked = await workflows.invoke(matches[0]["name"], title="checkout outage")
 
 
 @pytest.mark.asyncio
-async def test_file_workflow_store_persists_across_independent_runtimes(tmp_path: Path) -> None:
+async def test_file_workflow_store_persists_across_independent_runtimes(
+    tmp_path: Path, deno_cache_dir: Path
+) -> None:
     workflows_path = tmp_path / "workflows"
 
     writer = Runtime(workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)))
     async with writer:
-        async with writer.session(
-            executor=Pyodide(deno_dir=tmp_path / "writer-deno-cache")
-        ) as session:
+        async with writer.session(executor=Pyodide(deno_dir=deno_cache_dir)) as session:
             created = await session.run(
                 '''
 await workflows.create(
@@ -87,9 +89,7 @@ await workflows.create(
 
     reader = Runtime(workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)))
     async with reader:
-        async with reader.session(
-            executor=Pyodide(deno_dir=tmp_path / "reader-deno-cache")
-        ) as session:
+        async with reader.session(executor=Pyodide(deno_dir=deno_cache_dir)) as session:
             loaded = await session.run(
                 """
 matches = await workflows.search("incident handoff", limit=1)
@@ -106,12 +106,14 @@ value = await workflows.invoke(matches[0]["name"], service="checkout")
 
 
 @pytest.mark.asyncio
-async def test_workflow_management_surface_is_fully_wired(tmp_path: Path) -> None:
+async def test_workflow_management_surface_is_fully_wired(
+    tmp_path: Path, deno_cache_dir: Path
+) -> None:
     workflows_path = tmp_path / "workflows"
     runtime = Runtime(workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)))
 
     async with runtime:
-        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
+        async with runtime.session(executor=Pyodide(deno_dir=deno_cache_dir)) as session:
             result = await session.run(
                 '''
 created = await workflows.create(
@@ -176,11 +178,13 @@ after_delete = await workflows.list()
 
 
 @pytest.mark.asyncio
-async def test_workflow_bindings_are_generated_refreshed_and_removed(tmp_path: Path) -> None:
+async def test_workflow_bindings_are_generated_refreshed_and_removed(
+    deno_cache_dir: Path,
+) -> None:
     runtime = Runtime(workflows=WorkflowLibrary(store=MemoryWorkflowStore()))
 
     async with runtime:
-        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
+        async with runtime.session(executor=Pyodide(deno_dir=deno_cache_dir)) as session:
             result = await session.run(
                 '''
 created = await workflows.create(
@@ -227,14 +231,14 @@ deleted = await workflows.delete("prepare_oncall_handoff")
 
 
 @pytest.mark.asyncio
-async def test_persisted_workflows_have_generated_bindings_on_new_runtime(tmp_path: Path) -> None:
+async def test_persisted_workflows_have_generated_bindings_on_new_runtime(
+    tmp_path: Path, deno_cache_dir: Path
+) -> None:
     workflows_path = tmp_path / "workflows"
 
     writer = Runtime(workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)))
     async with writer:
-        async with writer.session(
-            executor=Pyodide(deno_dir=tmp_path / "writer-deno-cache")
-        ) as session:
+        async with writer.session(executor=Pyodide(deno_dir=deno_cache_dir)) as session:
             created = await session.run(
                 '''
 await workflows.create(
@@ -250,9 +254,7 @@ await workflows.create(
 
     reader = Runtime(workflows=WorkflowLibrary(store=FileWorkflowStore(workflows_path)))
     async with reader:
-        async with reader.session(
-            executor=Pyodide(deno_dir=tmp_path / "reader-deno-cache")
-        ) as session:
+        async with reader.session(executor=Pyodide(deno_dir=deno_cache_dir)) as session:
             loaded = await session.run(
                 """
 direct = await workflows.format_release_notes(version="v1.2.3", audience="customers")
@@ -268,11 +270,13 @@ listed = await workflows.list()
 
 
 @pytest.mark.asyncio
-async def test_workflow_names_cannot_collide_with_generated_binding_api(tmp_path: Path) -> None:
+async def test_workflow_names_cannot_collide_with_generated_binding_api(
+    deno_cache_dir: Path,
+) -> None:
     runtime = Runtime(workflows=WorkflowLibrary(store=MemoryWorkflowStore()))
 
     async with runtime:
-        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
+        async with runtime.session(executor=Pyodide(deno_dir=deno_cache_dir)) as session:
             result = await session.run(
                 '''
 try:

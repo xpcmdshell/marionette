@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import builtins
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -11,10 +12,10 @@ class Tools:
     def __init__(self, call: OperationCall) -> None:
         self._call = call
 
-    async def list(self) -> list[dict[str, Any]]:
+    async def list(self) -> builtins.list[dict[str, Any]]:
         return await self._call("tools", "list", {})
 
-    async def search(self, query: str, *, limit: int = 10) -> list[dict[str, Any]]:
+    async def search(self, query: str, *, limit: int = 10) -> builtins.list[dict[str, Any]]:
         return await self._call("tools", "search", {"query": query, "limit": limit})
 
     async def call(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
@@ -52,7 +53,7 @@ class Artifacts:
     async def load(self, name: str) -> Any:
         return await self._call("artifacts", "load", {"name": name})
 
-    async def list(self) -> list[dict[str, Any]]:
+    async def list(self) -> builtins.list[dict[str, Any]]:
         return await self._call("artifacts", "list", {})
 
     async def search(
@@ -62,7 +63,7 @@ class Artifacts:
         prefix: str | None = None,
         metadata: dict[str, Any] | None = None,
         limit: int | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> builtins.list[dict[str, Any]]:
         """Match names with Python glob patterns, recursively and including hidden names."""
         return await self._call(
             "artifacts",
@@ -125,13 +126,13 @@ class Workflows:
     async def get(self, name: str) -> dict[str, Any] | None:
         return await self._call("workflows", "get", {"name": name})
 
-    async def list(self) -> list[dict[str, Any]]:
+    async def list(self) -> builtins.list[dict[str, Any]]:
         return await self._call("workflows", "list", {})
 
-    async def search(self, query: str, *, limit: int = 5) -> list[dict[str, Any]]:
+    async def search(self, query: str, *, limit: int = 5) -> builtins.list[dict[str, Any]]:
         return await self._call("workflows", "search", {"query": query, "limit": limit})
 
-    async def history(self, name: str) -> list[dict[str, Any]]:
+    async def history(self, name: str) -> builtins.list[dict[str, Any]]:
         return await self._call("workflows", "history", {"name": name})
 
     async def export(self, name: str, *, version: int | None = None) -> dict[str, Any]:
@@ -150,7 +151,7 @@ class Dependencies:
     def __init__(self, call: OperationCall) -> None:
         self._call = call
 
-    async def list(self) -> list[str]:
+    async def list(self) -> builtins.list[str]:
         return await self._call("deps", "list", {})
 
     async def status(self) -> dict[str, Any]:

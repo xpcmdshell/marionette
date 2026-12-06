@@ -17,7 +17,7 @@ from marionette import (
 
 @pytest.mark.asyncio
 async def test_preconfigured_dependencies_can_sync_when_runtime_changes_are_disabled(
-    tmp_path: Path,
+    deno_cache_dir: Path,
 ) -> None:
     deps = DependencyManager(
         store=MemoryDependencyStore(["packaging"]),
@@ -27,7 +27,7 @@ async def test_preconfigured_dependencies_can_sync_when_runtime_changes_are_disa
 
     async with runtime:
         async with runtime.session(
-            executor=Pyodide(deno_dir=tmp_path / "deno-cache", sandbox=Sandbox(network="deps-only"))
+            executor=Pyodide(deno_dir=deno_cache_dir, sandbox=Sandbox(network="deps-only"))
         ) as session:
             result = await session.run(
                 """
@@ -74,13 +74,15 @@ else:
 
 
 @pytest.mark.asyncio
-async def test_runtime_dependencies_can_be_added_removed_and_validated(tmp_path: Path) -> None:
+async def test_runtime_dependencies_can_be_added_removed_and_validated(
+    deno_cache_dir: Path,
+) -> None:
     deps = DependencyManager(store=MemoryDependencyStore(), allow_runtime=True)
     runtime = Runtime(deps=deps)
 
     async with runtime:
         async with runtime.session(
-            executor=Pyodide(deno_dir=tmp_path / "deno-cache", sandbox=Sandbox(network="deps-only"))
+            executor=Pyodide(deno_dir=deno_cache_dir, sandbox=Sandbox(network="deps-only"))
         ) as session:
             result = await session.run(
                 """
@@ -132,7 +134,9 @@ for spec in [
 
 
 @pytest.mark.asyncio
-async def test_file_dependency_store_persists_across_independent_runtimes(tmp_path: Path) -> None:
+async def test_file_dependency_store_persists_across_independent_runtimes(
+    tmp_path: Path, deno_cache_dir: Path
+) -> None:
     deps_path = tmp_path / "deps"
 
     writer_deps = DependencyManager(
@@ -142,9 +146,7 @@ async def test_file_dependency_store_persists_across_independent_runtimes(tmp_pa
     writer = Runtime(deps=writer_deps)
     async with writer:
         async with writer.session(
-            executor=Pyodide(
-                deno_dir=tmp_path / "writer-deno-cache", sandbox=Sandbox(network="deps-only")
-            )
+            executor=Pyodide(deno_dir=deno_cache_dir, sandbox=Sandbox(network="deps-only"))
         ) as session:
             written = await session.run(
                 """
@@ -161,9 +163,7 @@ await deps.list()
     reader = Runtime(deps=reader_deps)
     async with reader:
         async with reader.session(
-            executor=Pyodide(
-                deno_dir=tmp_path / "reader-deno-cache", sandbox=Sandbox(network="deps-only")
-            )
+            executor=Pyodide(deno_dir=deno_cache_dir, sandbox=Sandbox(network="deps-only"))
         ) as session:
             read = await session.run(
                 """
@@ -191,12 +191,14 @@ from packaging.requirements import Requirement
 
 
 @pytest.mark.asyncio
-async def test_denied_package_download_never_reports_installation_success(tmp_path: Path) -> None:
+async def test_denied_package_download_never_reports_installation_success(
+    deno_cache_dir: Path,
+) -> None:
     async with Runtime(
         deps=DependencyManager(store=MemoryDependencyStore(["packaging"]), allow_runtime=False)
     ) as runtime:
         async with runtime.session(
-            executor=Pyodide(deno_dir=tmp_path / "cache"), sync_deps=False
+            executor=Pyodide(deno_dir=deno_cache_dir), sync_deps=False
         ) as session:
             synced = await session.run("await deps.sync()", timeout=120)
             assert synced.status == "ok"

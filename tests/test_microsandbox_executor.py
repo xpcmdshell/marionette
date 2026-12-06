@@ -355,7 +355,7 @@ async def test_backend_tool_configuration_failures_never_fall_back_to_caller_too
     definitions.mkdir()
     (definitions / "broken.yaml").write_text("name: broken\ntype: unknown-provider\n")
     async with Runtime(tools=ToolConfig.directory(definitions)) as runtime:
-        with pytest.raises(Exception):
+        with pytest.raises((EOFError, RuntimeError, ValueError)):
             async with runtime.session(executor=MicrosandboxPython(network="none")):
                 pytest.fail("Malformed backend tool configuration was accepted")
     async with Runtime(tools=ToolConfig.factory("missing_module:create_tools")) as runtime:

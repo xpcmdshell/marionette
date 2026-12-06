@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import builtins
 import hashlib
 import json
 import re
@@ -22,7 +23,7 @@ class RuntimeDependenciesDisabledError(Exception):
 
 @runtime_checkable
 class DependencyStore(Protocol):
-    def list(self) -> list[str]: ...
+    def list(self) -> builtins.list[str]: ...
 
     def add(self, package: str) -> str: ...
 
@@ -34,12 +35,12 @@ class DependencyStore(Protocol):
 
 
 class MemoryDependencyStore:
-    def __init__(self, packages: list[str] | tuple[str, ...] = ()) -> None:
+    def __init__(self, packages: builtins.list[str] | tuple[str, ...] = ()) -> None:
         self._packages: set[str] = set()
         for package in packages:
             self.add(package)
 
-    def list(self) -> list[str]:
+    def list(self) -> builtins.list[str]:
         return sorted(self._packages)
 
     def add(self, package: str) -> str:
@@ -79,7 +80,7 @@ class FileDependencyStore:
         self.requirements_path = self.path / "requirements.txt"
         self.metadata_path = self.path / "requirements.lock.json"
 
-    def list(self) -> list[str]:
+    def list(self) -> builtins.list[str]:
         return sorted(self._read())
 
     def add(self, package: str) -> str:
@@ -147,7 +148,7 @@ class DependencyManager:
         self.store = store or MemoryDependencyStore()
         self.allow_runtime = allow_runtime
 
-    def list(self) -> list[str]:
+    def list(self) -> builtins.list[str]:
         return self.store.list()
 
     def add(self, package: str) -> str:
@@ -176,11 +177,8 @@ class DependencyManager:
 
     def status(self) -> dict[str, Any]:
         packages = self.list()
-        metadata = (
-            self.store.metadata()
-            if hasattr(self.store, "metadata")
-            else _dependency_metadata(packages)
-        )
+        metadata_fn = getattr(self.store, "metadata", None)
+        metadata = metadata_fn() if callable(metadata_fn) else _dependency_metadata(packages)
         return {
             "packages": packages,
             "hash": _hash_packages(packages),

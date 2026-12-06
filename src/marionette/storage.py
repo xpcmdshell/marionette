@@ -21,7 +21,8 @@ _WORKSPACE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 @runtime_checkable
 class Storage(Protocol):
-    workspace_id: str
+    @property
+    def workspace_id(self) -> str: ...
 
     def artifact_store(self) -> ArtifactStore: ...
 

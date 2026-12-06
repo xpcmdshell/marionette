@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import signal
@@ -319,8 +320,10 @@ async def _run_guest(port: int, token: str, config_path: Path) -> None:
 
 def main() -> None:
     if len(sys.argv) == 5 and sys.argv[1] == "--guest":
-        sys.stdout.reconfigure(encoding="utf-8", errors="surrogatepass")
-        sys.stderr.reconfigure(encoding="utf-8", errors="surrogatepass")
+        if isinstance(sys.stdout, io.TextIOWrapper):
+            sys.stdout.reconfigure(encoding="utf-8", errors="surrogatepass")
+        if isinstance(sys.stderr, io.TextIOWrapper):
+            sys.stderr.reconfigure(encoding="utf-8", errors="surrogatepass")
         asyncio.run(_run_guest(int(sys.argv[2]), sys.argv[3], Path(sys.argv[4])))
     elif len(sys.argv) == 2:
         # Native tool output must never share the framed control stream. Reuse

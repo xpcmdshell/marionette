@@ -76,8 +76,7 @@ def test_satellite_cli_fails_closed_without_auth(
         ],
         check=False,
         text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
     )
 
     assert completed.returncode == 2
@@ -532,8 +531,7 @@ def test_satellite_cli_prints_container_run_plan(tmp_path: Path) -> None:
         ],
         check=True,
         text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
     )
 
     payload = json.loads(completed.stdout)

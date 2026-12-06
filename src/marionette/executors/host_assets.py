@@ -194,13 +194,13 @@ def stage_runtime_sources(library: Path) -> None:
 
 def stage_session_sources(
     target: Path,
-    workspace: Path | None,
+    workspace: Path | str | None,
     tools: ToolConfig | None,
 ) -> None:
     """Copy caller-selected workspace files and portable tool definition directories."""
     require_portable_tools(tools)
     if workspace is not None:
-        _copy_directory(workspace, target / "workspace")
+        _copy_directory(Path(workspace), target / "workspace")
     (target / "workspace").mkdir(parents=True, exist_ok=True)
     if tools is not None:
         for index, path in enumerate(tools.directories):
@@ -211,7 +211,7 @@ def stage_host_sources(
     target: Path,
     library: Path,
     cache: Path | None,
-    workspace: Path | None,
+    workspace: Path | str | None,
     tools: ToolConfig | None,
 ) -> None:
     require_portable_tools(tools)

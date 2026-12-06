@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 from pathlib import Path
+from typing import Any
 
 import httpx
 import msgpack
@@ -375,3 +377,46 @@ async def test_remote_session_disposal_failures_remain_visible_to_owners(
             assert failure in str(server_error.value.exceptions[0])
         finally:
             await asyncio.gather(client.close(), server.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_satellite_worker_endpoint_logs_startup_failures_without_leaking_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret_detail = "secret-backend-token-never-on-wire"
+
+    class FailingExecutor:
+        tool_host = "application"
+        startup_timeout = 5.0
+
+        async def open(self, *, tools: ToolConfig | None = None) -> Any:
+            raise RuntimeError(f"backend startup failed: {secret_detail}")
+
+        def capabilities(self) -> dict[str, object]:
+            return {"executor": "failing-test"}
+
+    # Library logger uses NullHandler by default so it stays silent unless configured.
+    root_logger = logging.getLogger("marionette")
+    assert any(isinstance(handler, logging.NullHandler) for handler in root_logger.handlers)
+
+    with caplog.at_level(logging.ERROR, logger="marionette.satellite"):
+        async with SatelliteServer(
+            Runtime(),
+            executor_factory=FailingExecutor,
+            auth_token="secret",
+        ) as server:
+            async with connect(
+                server.url.replace("http://", "ws://") + "/worker",
+                additional_headers={"Authorization": "Bearer secret"},
+            ) as websocket:
+                with pytest.raises(ConnectionClosedError) as closed:
+                    await websocket.recv()
+
+    assert closed.value.rcvd is not None
+    assert closed.value.rcvd.code == 1011
+    assert "RuntimeError" in closed.value.rcvd.reason
+    assert secret_detail not in closed.value.rcvd.reason
+    assert any(
+        "FailingExecutor" in record.getMessage() and record.exc_info is not None
+        for record in caplog.records
+    )

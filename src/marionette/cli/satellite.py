@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from marionette import ContainerRunPlan
 from marionette.cli._shared import (
     LOCAL_STARTUP_TIMEOUT,
     add_executor_options,
@@ -18,6 +17,7 @@ from marionette.cli._shared import (
     validate_executor_options,
     validate_startup_timeout,
 )
+from marionette.executors import ContainerRunPlan
 from marionette.executors.local import LocalPython
 from marionette.redis_storage import RedisStorage
 from marionette.runtime import Runtime

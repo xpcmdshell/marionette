@@ -4,15 +4,8 @@ import asyncio
 
 import pytest
 
-from marionette import (
-    Executor,
-    LocalPython,
-    MemoryArtifactStore,
-    ModalPython,
-    PythonToolProvider,
-    Runtime,
-    ToolConfig,
-)
+from marionette import Executor, LocalPython, ModalPython, PythonToolProvider, Runtime, ToolConfig
+from marionette.artifacts import MemoryArtifactStore
 
 
 @pytest.mark.asyncio

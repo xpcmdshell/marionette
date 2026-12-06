@@ -10,17 +10,16 @@ import pytest
 from marionette import (
     AuditLog,
     BoundaryPolicyDeniedError,
-    BoundaryRequest,
     FileStorage,
     LocalPython,
     PolicyDecision,
     PythonToolProvider,
     Runtime,
     ToolConfig,
-    boundary_policy_middleware,
     check_runtime_health,
     policy_middleware,
 )
+from marionette.boundary import BoundaryRequest
 
 
 def echo(text: str) -> str:
@@ -87,7 +86,7 @@ async def test_policy_middleware_records_approval_denial_and_policy_evidence(
 
 
 @pytest.mark.asyncio
-async def test_boundary_policy_middleware_guards_code_artifacts_workflows_and_deps(
+async def test_policy_middleware_guards_code_artifacts_workflows_and_deps(
     tmp_path: Path,
 ) -> None:
     audit = AuditLog()
@@ -116,7 +115,7 @@ async def test_boundary_policy_middleware_guards_code_artifacts_workflows_and_de
 
     runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="prod", allow_runtime_deps=True),
-        middleware=[boundary_policy_middleware(policy, audit_log=audit, redact_arguments=redact)],
+        middleware=[policy_middleware(policy, audit_log=audit, redact_arguments=redact)],
     )
 
     async with runtime:
@@ -174,7 +173,7 @@ await workflows.create(
 
 
 @pytest.mark.asyncio
-async def test_boundary_policy_middleware_guards_sdk_convenience_methods(tmp_path: Path) -> None:
+async def test_policy_middleware_guards_sdk_convenience_methods(tmp_path: Path) -> None:
     audit = AuditLog()
 
     def policy(request: BoundaryRequest, context: Any) -> PolicyDecision:
@@ -191,7 +190,7 @@ async def test_boundary_policy_middleware_guards_sdk_convenience_methods(tmp_pat
 
     runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="prod", allow_runtime_deps=True),
-        middleware=[boundary_policy_middleware(policy, audit_log=audit)],
+        middleware=[policy_middleware(policy, audit_log=audit)],
     )
 
     async with runtime:
@@ -225,7 +224,7 @@ async def test_boundary_policy_middleware_guards_sdk_convenience_methods(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_boundary_policy_middleware_guards_tools_before_tool_middleware(
+async def test_policy_middleware_guards_tools_before_tool_middleware(
     tmp_path: Path,
 ) -> None:
     audit = AuditLog()
@@ -247,7 +246,7 @@ async def test_boundary_policy_middleware_guards_tools_before_tool_middleware(
         tools=ToolConfig.local(
             [PythonToolProvider(namespace="secrets", functions={"read": blocked_tool})]
         ),
-        middleware=[boundary_policy_middleware(policy, audit_log=audit)],
+        middleware=[policy_middleware(policy, audit_log=audit)],
     )
 
     async with runtime:
@@ -337,7 +336,7 @@ async def test_session_sync_deps_uses_boundary_policy(tmp_path: Path) -> None:
     runtime = Runtime(
         storage=FileStorage(tmp_path / "storage", workspace_id="prod", allow_runtime_deps=True),
         deps=["packaging"],
-        middleware=[boundary_policy_middleware(policy, audit_log=audit)],
+        middleware=[policy_middleware(policy, audit_log=audit)],
     )
 
     with pytest.raises(RuntimeError):
@@ -363,7 +362,7 @@ async def test_boundary_denied_stream_preserves_run_lifecycle_events(tmp_path: P
             return PolicyDecision.deny(rule_id="no-code", reason="code execution disabled")
         return PolicyDecision.allow(rule_id="allowed-boundary", reason="boundary action is allowed")
 
-    runtime = Runtime(middleware=[boundary_policy_middleware(policy, audit_log=audit)])
+    runtime = Runtime(middleware=[policy_middleware(policy, audit_log=audit)])
 
     async with runtime:
         async with runtime.session(

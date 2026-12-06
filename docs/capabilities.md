@@ -26,28 +26,34 @@ for service in services:
 
 ## Configure tools
 
-Pass a `ToolConfig` to `Runtime(tools=...)`. For ordinary local code, keep Python callables
-inline and wrap their providers with `ToolConfig.local`:
+Pass a `ToolConfig` to `Runtime(tools=...)`. For ordinary local code, decorate Python
+functions with `@tool` (default namespace `"app"`, or `@tool("ops", tags=("read",))`) and
+pass them directly to `ToolConfig.local`:
 
 ```python
-from marionette import LocalPython, PythonToolProvider, Runtime, ToolConfig
+from marionette import LocalPython, Runtime, ToolConfig, tool
 
 
+@tool("ops")
 async def current_status(service: str) -> dict:
+    """Return service health."""
     return {"service": service, "state": "healthy"}
 
 
-runtime = Runtime(
-    tools=ToolConfig.local(
-        [PythonToolProvider(namespace="ops", functions={"current_status": current_status})]
-    )
-)
+runtime = Runtime(tools=ToolConfig.local([current_status]))
 async with runtime:
     async with runtime.session(executor=LocalPython()) as session:
         status = await session.tools.call("ops.current_status", {"service": "checkout"})
 ```
 
-`ToolConfig.local` accepts Python, CLI, HTTP, and MCP providers together with optional
+Decorated functions remain ordinary Python callables and are grouped automatically by
+namespace. When you want namespace-level descriptions or shared tags across many functions,
+use `PythonToolProvider("ops", description="...", tags=(...))` with `@provider.tool` or a
+sequence/mapping of functions.
+
+Python function type annotations and defaults are preserved in `signature` metadata when
+agents inspect `await tools.list()` or `await tools.search(...)`. `ToolConfig.local`
+accepts `@tool` functions alongside Python, CLI, HTTP, and MCP providers and optional
 `middleware=[...]`. It keeps these Python objects in the application process and works with
 `LocalPython` and local `Pyodide`. See the [Python tool example](getting-started.md#add-a-python-tool-and-dependencies)
 for calling the same tool from an agent script.
@@ -155,7 +161,8 @@ Host-side dependency changes update configuration; they do not install packages 
 To let guest code request package changes at runtime, supply an explicit dependency manager:
 
 ```python
-from marionette import DependencyManager, MemoryDependencyStore, Runtime
+from marionette import Runtime
+from marionette.dependencies import DependencyManager, MemoryDependencyStore
 
 runtime = Runtime(
     deps=DependencyManager(
@@ -261,11 +268,11 @@ See [deployment](deployment.md) for hosted and shared-runtime guidance.
 By default, `WorkflowLibrary` uses keyword search (`KeywordWorkflowSearch`). For semantic retrieval over workflow descriptions and metadata, install `marionette[semantic]` and pass `EmbeddingWorkflowSearch`:
 
 ```python
-from marionette import (
+from marionette import Runtime
+from marionette.workflows import (
     EmbeddingWorkflowSearch,
     MemoryVectorStore,
     MemoryWorkflowStore,
-    Runtime,
     SentenceTransformerEmbedder,
     WorkflowLibrary,
 )
@@ -284,11 +291,12 @@ runtime = Runtime(workflows=library)
 
 ## Apply policy and audit middleware
 
-Use Runtime `middleware` for code execution and application-host operations such as artifact
-storage. Configure local tool policy alongside providers with
-`ToolConfig.local(providers, middleware=[...])`. For a portable Python factory, put the tool
-middleware on its returned `ToolRegistry`, so it runs with the providers and covers both
-script calls and direct `session.tools` calls:
+`policy_middleware` enforces policy decisions on both Runtime boundary calls (`code`,
+`artifacts`, `workflows`, `deps`, and local `tools` via `Runtime(middleware=[...])`) and
+provider-level tool calls (`ToolConfig.local(providers, middleware=[...])`). Passing
+`audit_log=AuditLog()` is optional; omit it to enforce policy without retaining audit entries.
+For a portable Python factory, put the tool middleware on its returned `ToolRegistry`, so it
+runs with the providers and covers both script calls and direct `session.tools` calls:
 
 ```python
 from marionette import (
@@ -304,12 +312,12 @@ audit = AuditLog()
 
 def evaluate(request, context):
     if request.name == "ops.secret":
-        return PolicyDecision.deny("Restricted tool", rule="no-secrets")
-    return PolicyDecision.allow(rule="allow-ops")
+        return PolicyDecision.deny(rule_id="no-secrets", reason="Restricted tool")
+    return PolicyDecision.allow(rule_id="allow-ops", reason="Approved tool")
 
 runtime = Runtime(
     tools=ToolConfig.local(
-        [PythonToolProvider(namespace="ops", functions={"status": status, "secret": secret})],
+        PythonToolProvider("ops", [status, secret]),
         middleware=[policy_middleware(evaluate, audit_log=audit)],
     )
 )

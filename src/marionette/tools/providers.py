@@ -18,19 +18,199 @@ from marionette.executors._process import _terminate_process
 from marionette.tools.registry import ToolContext, ToolProvider, ToolRequest, ToolResult, ToolSpec
 
 
+def _format_annotation(annotation: Any) -> str:
+    if isinstance(annotation, str):
+        return annotation
+    return inspect.formatannotation(annotation)
+
+
+def _format_signature(signature: inspect.Signature) -> str:
+    parts: list[str] = []
+    for parameter in signature.parameters.values():
+        chunk = parameter.name
+        if parameter.kind is inspect.Parameter.VAR_POSITIONAL:
+            chunk = f"*{chunk}"
+        elif parameter.kind is inspect.Parameter.VAR_KEYWORD:
+            chunk = f"**{chunk}"
+        if parameter.annotation is not inspect.Parameter.empty:
+            chunk = f"{chunk}: {_format_annotation(parameter.annotation)}"
+        if parameter.default is not inspect.Parameter.empty:
+            chunk = f"{chunk} = {parameter.default!r}"
+        parts.append(chunk)
+    formatted = f"({', '.join(parts)})"
+    if signature.return_annotation is not inspect.Signature.empty:
+        formatted = f"{formatted} -> {_format_annotation(signature.return_annotation)}"
+    return formatted
+
+
+_TOOL_METADATA_ATTR = "__marionette_tool__"
+
+
+@dataclass(frozen=True, slots=True)
+class _ToolMetadata:
+    namespace: str
+    name: str | None = None
+    description: str | None = None
+    tags: tuple[str, ...] = ()
+
+
+def tool(
+    function_or_namespace: Callable[..., Any] | str | None = None,
+    *,
+    namespace: str | None = None,
+    name: str | None = None,
+    description: str | None = None,
+    tags: Sequence[str] = (),
+) -> Any:
+    """Mark a Python function as an agent-callable tool for ``ToolConfig.local(...)``.
+
+    Use as ``@tool`` (default namespace ``"app"``), ``@tool("ops")``, or
+    ``@tool(namespace="ops", name="status", description="...", tags=("read",))``.
+    The decorated function remains an ordinary Python callable.
+    """
+    if callable(function_or_namespace):
+        if namespace is not None:
+            raise TypeError("Pass namespace as a decorator argument, e.g. @tool('ops')")
+        return _attach_tool_metadata(
+            function_or_namespace,
+            namespace="app",
+            name=name,
+            description=description,
+            tags=tags,
+        )
+
+    if function_or_namespace is not None and namespace is not None:
+        raise TypeError("Specify namespace positionally or by keyword, not both")
+
+    resolved_namespace = (
+        function_or_namespace
+        if isinstance(function_or_namespace, str)
+        else ("app" if namespace is None else namespace)
+    )
+    if not isinstance(resolved_namespace, str) or not resolved_namespace.isidentifier():
+        raise ValueError(f"Tool namespace {resolved_namespace!r} must be a valid Python identifier")
+
+    def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        return _attach_tool_metadata(
+            fn,
+            namespace=resolved_namespace,
+            name=name,
+            description=description,
+            tags=tags,
+        )
+
+    return decorator
+
+
+def _attach_tool_metadata(
+    fn: Callable[..., Any],
+    *,
+    namespace: str,
+    name: str | None,
+    description: str | None,
+    tags: Sequence[str],
+) -> Callable[..., Any]:
+    if not callable(fn):
+        raise TypeError(f"@tool expects a callable, got {type(fn).__name__}")
+    resolved_name = getattr(fn, "__name__", "") if name is None else name
+    if not isinstance(resolved_name, str) or not resolved_name.isidentifier():
+        raise ValueError(
+            f"Tool name {resolved_name!r} must be a valid Python identifier; "
+            "pass an explicit name for lambdas or callable objects"
+        )
+    metadata = _ToolMetadata(
+        namespace=namespace,
+        name=resolved_name,
+        description=description,
+        tags=tuple(tags),
+    )
+    setattr(fn, _TOOL_METADATA_ATTR, metadata)
+    return fn
+
+
+def _tool_metadata(obj: Any) -> _ToolMetadata | None:
+    metadata = getattr(obj, _TOOL_METADATA_ATTR, None)
+    return metadata if isinstance(metadata, _ToolMetadata) else None
+
+
 class PythonToolProvider:
     def __init__(
         self,
-        *,
         namespace: str,
-        functions: dict[str, Callable[..., Any]],
+        functions: Mapping[str, Callable[..., Any]] | Sequence[Callable[..., Any]] = (),
+        *,
         description: str = "",
         tags: Sequence[str] = (),
     ) -> None:
         self.namespace = namespace
-        self.functions = dict(functions)
+        self.functions: dict[str, Callable[..., Any]] = {}
+        self._overrides: dict[str, tuple[str | None, tuple[str, ...]]] = {}
         self.description = description
         self.tags = tuple(tags)
+        if isinstance(functions, Mapping):
+            for name, fn in functions.items():
+                self._register(name, fn)
+        elif isinstance(functions, Sequence) and not isinstance(functions, (str, bytes)):
+            for fn in functions:
+                self._register(None, fn)
+        else:
+            raise TypeError(
+                "functions must be a mapping of name -> callable or a sequence of callables"
+            )
+
+    def _register(
+        self,
+        name: str | None,
+        function: Callable[..., Any],
+        *,
+        description: str | None = None,
+        tags: Sequence[str] = (),
+    ) -> None:
+        if not callable(function):
+            raise TypeError(
+                f"PythonToolProvider tool must be callable, got {type(function).__name__}"
+            )
+        meta = _tool_metadata(function)
+        resolved = (
+            (meta.name if meta is not None and meta.name else getattr(function, "__name__", ""))
+            if name is None
+            else name
+        )
+        if not isinstance(resolved, str) or not resolved.isidentifier():
+            raise ValueError(
+                f"Tool name {resolved!r} must be a valid Python identifier; "
+                "pass an explicit name for lambdas or callable objects"
+            )
+        if resolved in self.functions:
+            raise ValueError(
+                f"Duplicate tool function {resolved!r} in namespace {self.namespace!r}"
+            )
+        resolved_description = (
+            description
+            if description is not None
+            else (meta.description if meta is not None else None)
+        )
+        resolved_tags = _merge_tags(meta.tags if meta is not None else (), tags)
+        self.functions[resolved] = function
+        self._overrides[resolved] = (resolved_description, resolved_tags)
+
+    def tool(
+        self,
+        function: Callable[..., Any] | None = None,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        tags: Sequence[str] = (),
+    ) -> Any:
+        """Register a function on this provider as ``@provider.tool`` or ``@provider.tool(name=...)``."""
+
+        def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            self._register(name, fn, description=description, tags=tags)
+            return fn
+
+        if function is not None:
+            return decorator(function)
+        return decorator
 
     async def specs(self) -> list[ToolSpec]:
         return [self._spec(name, function) for name, function in self.functions.items()]
@@ -68,13 +248,20 @@ class PythonToolProvider:
                 inspect.Parameter.KEYWORD_ONLY,
             )
         )
+        override_description, extra_tags = self._overrides.get(name, (None, ()))
+        resolved_description = (
+            override_description
+            if override_description is not None
+            else (inspect.getdoc(function) or "")
+        )
         return ToolSpec(
             name=f"{self.namespace}.{name}",
             parameters=parameters,
             required=required,
-            description=inspect.getdoc(function) or "",
-            tags=self.tags,
+            description=resolved_description,
+            tags=_merge_tags(self.tags, extra_tags),
             namespace_description=self.description,
+            signature=_format_signature(signature),
         )
 
 

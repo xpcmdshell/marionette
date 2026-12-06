@@ -9,15 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from marionette import (
-    AuditLog,
-    LocalPython,
-    PolicyDecision,
-    Runtime,
-    ToolConfig,
-    load_tool_providers,
-    policy_middleware,
-)
+from marionette import AuditLog, LocalPython, PolicyDecision, Runtime, ToolConfig, policy_middleware
+from marionette.tools import load_tool_providers
 
 from .conftest import free_port, terminate_process, wait_for_port
 

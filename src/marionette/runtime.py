@@ -30,6 +30,7 @@ from marionette.tools import (
 from marionette.workflows import MemoryWorkflowStore, WorkflowLibrary
 
 if TYPE_CHECKING:
+    from marionette.agent_tool import AgentSession
     from marionette.executors.base import Executor
     from marionette.session import Session
 
@@ -179,6 +180,32 @@ class Runtime:
                 "ModalPython, SpritePython, or RemotePython"
             )
         return Session(self, executor=executor, timeout=timeout, sync_deps=sync_deps)
+
+    def agent_session(
+        self,
+        *,
+        executor: Executor,
+        timeout: float = 60.0,
+        sync_deps: bool = True,
+        include_events: bool = False,
+        tool_name: str = "python_code",
+        tool_description: str | None = None,
+        reset_tool_name: str = "reset_session",
+    ) -> AgentSession:
+        """Configure a serialized, resettable session handle with agent tool adapters."""
+        from marionette.agent_tool import AgentSession
+
+        self._validate_executor(executor)
+        return AgentSession(
+            self,
+            executor=executor,
+            timeout=timeout,
+            sync_deps=sync_deps,
+            include_events=include_events,
+            tool_name=tool_name,
+            tool_description=tool_description,
+            reset_tool_name=reset_tool_name,
+        )
 
     def _validate_executor(self, executor: Executor) -> None:
         tool_host = getattr(executor, "tool_host", None)

@@ -12,6 +12,7 @@ from marionette.tools.providers import (
     HTTPToolProvider,
     MCPToolProvider,
     PythonToolProvider,
+    tool,
 )
 from marionette.tools.registry import (
     ToolContext,
@@ -40,4 +41,5 @@ __all__ = [
     "ToolSpec",
     "load_tool_providers",
     "supported_tool_definition_paths",
+    "tool",
 ]

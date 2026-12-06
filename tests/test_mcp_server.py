@@ -9,7 +9,6 @@ from mcp.shared.memory import create_connected_server_and_client_session
 
 from marionette import (
     AuditLog,
-    BoundaryRequest,
     FileStorage,
     LocalPython,
     PolicyDecision,
@@ -17,9 +16,10 @@ from marionette import (
     Runtime,
     RuntimeClient,
     ToolConfig,
-    boundary_policy_middleware,
     create_mcp_server,
+    policy_middleware,
 )
+from marionette.boundary import BoundaryRequest
 
 
 def echo(text: str) -> str:
@@ -136,7 +136,7 @@ async def test_mcp_client_cannot_bypass_runtime_tool_policy(tmp_path: Path) -> N
         tools=ToolConfig.local(
             [PythonToolProvider(namespace="secrets", functions={"read": secret})]
         ),
-        middleware=[boundary_policy_middleware(policy, audit_log=audit)],
+        middleware=[policy_middleware(policy, audit_log=audit)],
     )
     server = create_mcp_server(
         runtime, executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)

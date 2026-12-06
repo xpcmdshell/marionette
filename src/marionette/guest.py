@@ -83,13 +83,17 @@ def _identifier(value: str) -> str:
 
 
 def _callable_summary(method: str, tool: Mapping[str, Any]) -> dict[str, Any]:
-    return {
+    summary: dict[str, Any] = {
         "name": method,
         "description": tool.get("description") or "",
         "parameters": list(tool.get("parameters") or []),
         "required": list(tool.get("required") or []),
         "tags": list(tool.get("tags") or []),
     }
+    signature = tool.get("signature")
+    if signature:
+        summary["signature"] = str(signature)
+    return summary
 
 
 def tool_groups(records: list[dict[str, Any]]) -> list[dict[str, Any]]:

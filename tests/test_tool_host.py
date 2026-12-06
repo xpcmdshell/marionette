@@ -11,7 +11,8 @@ from typing import Any, ClassVar, Literal
 
 import pytest
 
-from marionette import FileArtifactStore, LocalPython, Runtime, Sandbox, ToolConfig
+from marionette import LocalPython, Runtime, Sandbox, ToolConfig
+from marionette.artifacts import FileArtifactStore
 from marionette.client import RemoteRuntimeError
 from marionette.executors.base import SubprocessWorkerConnection
 from marionette.executors.host_assets import stage_host_sources, tool_host_config

@@ -17,8 +17,8 @@ from marionette import (
     Pyodide,
     Runtime,
     ToolConfig,
-    load_tool_providers,
 )
+from marionette.tools import load_tool_providers
 
 
 @pytest.mark.asyncio

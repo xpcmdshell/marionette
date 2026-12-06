@@ -5,7 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from marionette import FileArtifactStore, FileStorage, LocalPython, Runtime
+from marionette import FileStorage, LocalPython, Runtime
+from marionette.artifacts import FileArtifactStore
 
 
 @pytest.mark.asyncio

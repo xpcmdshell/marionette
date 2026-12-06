@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Self
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,10 +44,11 @@ class RunResult:
             },
         )
 
-    def raise_for_status(self) -> None:
-        """Return None when the run succeeded; raise RunError carrying this result otherwise."""
+    def raise_for_status(self) -> Self:
+        """Return self when the run succeeded; raise RunError carrying this result otherwise."""
         if self.status != "ok":
             raise RunError(self)
+        return self
 
 
 class RunError(RuntimeError):
@@ -108,3 +109,45 @@ def collect_events(events: Sequence[RunEvent]) -> RunResult:
         error=error,
         events=tuple(events),
     )
+
+
+class RunStream:
+    """Async iterator of RunEvents that collects the completed RunResult as it streams."""
+
+    def __init__(self, events: AsyncIterator[RunEvent]) -> None:
+        self._events_iter = events
+        self._collected: list[RunEvent] = []
+        self._result: RunResult | None = None
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> RunEvent:
+        try:
+            event = await self._events_iter.__anext__()
+        except StopAsyncIteration:
+            if self._result is None:
+                self._result = collect_events(self._collected)
+            raise
+        self._collected.append(event)
+        if event.kind == "run.completed":
+            self._result = collect_events(self._collected)
+        return event
+
+    async def aclose(self) -> None:
+        aclose = getattr(self._events_iter, "aclose", None)
+        if aclose is not None:
+            await aclose()
+
+    @property
+    def events(self) -> tuple[RunEvent, ...]:
+        return tuple(self._collected)
+
+    @property
+    def result(self) -> RunResult:
+        if self._result is None:
+            raise RuntimeError(
+                "RunStream.result is unavailable before the stream finishes; "
+                "iterate the stream to completion first"
+            )
+        return self._result

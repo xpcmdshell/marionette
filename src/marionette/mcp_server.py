@@ -1,15 +1,18 @@
 from __future__ import annotations
 
-import asyncio
 import json
 from contextlib import asynccontextmanager
-from importlib.resources import files
 from typing import Any
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import CallToolResult, TextContent
 
-from marionette.agent_tool import TOOL_TIMEOUT_SECONDS, CodeExecutionTool, _validated_timeout
+from marionette.agent_tool import (
+    TOOL_TIMEOUT_SECONDS,
+    AgentSession,
+    _validated_timeout,
+    agent_instructions,
+)
 from marionette.client import RuntimeClient
 from marionette.guest import decode_wire, encode_wire
 
@@ -51,58 +54,6 @@ class BearerAuthMiddleware:
         await self.app(scope, receive, send)
 
 
-class _ExecutionSession:
-    """Serialize execution and replacement so no call uses a closing interpreter."""
-
-    def __init__(
-        self, runtime: Any, executor: Any, timeout: float, *, sync_deps: bool = True
-    ) -> None:
-        self.runtime = runtime
-        self.executor = executor
-        self.timeout = timeout
-        self.sync_deps = sync_deps
-        self.lock = asyncio.Lock()
-        self.session: Any = None
-        self.tool: CodeExecutionTool | None = None
-
-    async def reset(self) -> None:
-        async with self.lock:
-            await self._close()
-            self.session = (
-                self.runtime.session()
-                if isinstance(self.runtime, RuntimeClient)
-                else self.runtime.session(executor=self.executor, sync_deps=self.sync_deps)
-            )
-            await self.session.start()
-            self.tool = CodeExecutionTool(self.session, timeout=self.timeout)
-
-    async def run(self, code: str) -> dict[str, Any]:
-        async with self.lock:
-            if self.tool is None:
-                raise RuntimeError(
-                    "No interpreter is available; call reset_session to start a new session"
-                )
-            return await self.tool(code=code)
-
-    async def call_tools(self, method: str, **arguments: Any) -> Any:
-        async with self.lock:
-            if self.tool is None:
-                raise RuntimeError(
-                    "No interpreter is available; call reset_session to start a new session"
-                )
-            return await getattr(self.session.tools, method)(**arguments)
-
-    async def _close(self) -> None:
-        self.tool = None
-        if self.session is not None:
-            await self.session.close()
-            self.session = None
-
-    async def close(self) -> None:
-        async with self.lock:
-            await self._close()
-
-
 def create_mcp_server(
     runtime_or_client: Any,
     *,
@@ -137,11 +88,16 @@ def create_mcp_server(
     async def lifespan(_server: FastMCP):
         if not runtime_or_client.is_running:
             raise RuntimeError("Runtime must be opened before creating an MCP transport")
-        execution = _ExecutionSession(
-            runtime_or_client, executor, execution_timeout, sync_deps=sync_deps
+        execution = AgentSession(
+            runtime_or_client,
+            executor=executor,
+            timeout=execution_timeout,
+            sync_deps=sync_deps,
+            tool_name="run_code",
+            reset_tool_name="reset_session",
         )
         try:
-            await execution.reset()
+            await execution.start()
             yield {"execution": execution}
         finally:
             await execution.close()
@@ -172,7 +128,7 @@ def _register_resources(server: FastMCP) -> None:
         mime_type="text/markdown",
     )
     def getting_started() -> str:
-        return files("marionette").joinpath("getting_started.md").read_text(encoding="utf-8")
+        return agent_instructions(tool_name="run_code", reset_tool_name="reset_session")
 
 
 def _register_session_tools(server: FastMCP) -> None:
@@ -185,8 +141,8 @@ def _register_session_tools(server: FastMCP) -> None:
         ),
     )
     async def run_code(context: Context, code: str) -> CallToolResult:
-        execution: _ExecutionSession = context.request_context.lifespan_context["execution"]
-        payload = encode_wire(await execution.run(code))
+        execution: AgentSession = context.request_context.lifespan_context["execution"]
+        payload = encode_wire(await execution.execution_tool(code=code))
         return CallToolResult(
             content=[TextContent(type="text", text=json.dumps(payload, separators=(",", ":")))],
             structuredContent=payload,
@@ -202,7 +158,7 @@ def _register_session_tools(server: FastMCP) -> None:
         ),
     )
     async def reset_session(context: Context) -> dict[str, str]:
-        execution: _ExecutionSession = context.request_context.lifespan_context["execution"]
+        execution: AgentSession = context.request_context.lifespan_context["execution"]
         await execution.reset()
         return {"status": "ok"}
 
@@ -210,12 +166,12 @@ def _register_session_tools(server: FastMCP) -> None:
         name="list_tools", description="List tool namespaces and callables in the current session."
     )
     async def list_tools(context: Context) -> list[dict[str, Any]]:
-        execution: _ExecutionSession = context.request_context.lifespan_context["execution"]
+        execution: AgentSession = context.request_context.lifespan_context["execution"]
         return encode_wire(await execution.call_tools("list"))
 
     @server.tool(name="search_tools", description="Search the current session's tools by query.")
     async def search_tools(query: str, context: Context, limit: int = 10) -> list[dict[str, Any]]:
-        execution: _ExecutionSession = context.request_context.lifespan_context["execution"]
+        execution: AgentSession = context.request_context.lifespan_context["execution"]
         return encode_wire(await execution.call_tools("search", query=query, limit=limit))
 
     @server.tool(
@@ -224,7 +180,7 @@ def _register_session_tools(server: FastMCP) -> None:
     async def call_tool(
         name: str, context: Context, arguments: dict[str, Any] | None = None
     ) -> Any:
-        execution: _ExecutionSession = context.request_context.lifespan_context["execution"]
+        execution: AgentSession = context.request_context.lifespan_context["execution"]
         return encode_wire(
             await execution.call_tools("call", name=name, arguments=decode_wire(arguments))
         )

@@ -5,14 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from marionette import (
-    DependencyManager,
-    FileDependencyStore,
-    MemoryDependencyStore,
-    Pyodide,
-    Runtime,
-    Sandbox,
-)
+from marionette import Pyodide, Runtime, Sandbox
+from marionette.dependencies import DependencyManager, FileDependencyStore, MemoryDependencyStore
 
 
 @pytest.mark.asyncio

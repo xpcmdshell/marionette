@@ -34,6 +34,7 @@ class ToolSpec:
     description: str = ""
     tags: tuple[str, ...] = ()
     namespace_description: str = ""
+    signature: str = ""
 
 
 ToolMiddleware = Callable[
@@ -89,6 +90,13 @@ def _validate_tool_binding_names(specs: Sequence[ToolSpec]) -> None:
         seen.add(binding)
 
 
+def _spec_record(spec: ToolSpec) -> dict[str, Any]:
+    record = asdict(spec)
+    if not record.get("signature"):
+        record.pop("signature", None)
+    return record
+
+
 class ToolRegistry:
     def __init__(
         self, providers: Sequence[ToolProvider], middleware: Sequence[ToolMiddleware]
@@ -112,7 +120,7 @@ class ToolRegistry:
                         raise ValueError(f"Duplicate tool: {spec.name}")
                     self._routes[spec.name] = provider
             _validate_tool_binding_names(specs)
-            self._ready.set_result({"tools": [asdict(spec) for spec in specs]})
+            self._ready.set_result({"tools": [_spec_record(spec) for spec in specs]})
             await self._stop.wait()
         except asyncio.CancelledError:
             if not self._ready.done():

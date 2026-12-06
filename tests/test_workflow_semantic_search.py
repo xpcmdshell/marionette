@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from marionette import (
+from marionette import FileStorage
+from marionette.workflows import (
     EmbeddingWorkflowSearch,
-    FileStorage,
     FileVectorStore,
     FileWorkflowStore,
     MemoryWorkflowStore,

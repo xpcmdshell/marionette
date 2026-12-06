@@ -54,10 +54,13 @@ class BearerAuthMiddleware:
 class _ExecutionSession:
     """Serialize execution and replacement so no call uses a closing interpreter."""
 
-    def __init__(self, runtime: Any, executor: Any, timeout: float) -> None:
+    def __init__(
+        self, runtime: Any, executor: Any, timeout: float, *, sync_deps: bool = True
+    ) -> None:
         self.runtime = runtime
         self.executor = executor
         self.timeout = timeout
+        self.sync_deps = sync_deps
         self.lock = asyncio.Lock()
         self.session: Any = None
         self.tool: CodeExecutionTool | None = None
@@ -68,7 +71,7 @@ class _ExecutionSession:
             self.session = (
                 self.runtime.session()
                 if isinstance(self.runtime, RuntimeClient)
-                else self.runtime.session(executor=self.executor)
+                else self.runtime.session(executor=self.executor, sync_deps=self.sync_deps)
             )
             await self.session.start()
             self.tool = CodeExecutionTool(self.session, timeout=self.timeout)
@@ -105,6 +108,7 @@ def create_mcp_server(
     *,
     executor: Any | None = None,
     execution_timeout: float = TOOL_TIMEOUT_SECONDS,
+    sync_deps: bool = True,
 ) -> FastMCP:
     """Create an SDK-backed MCP server over an already-open Runtime facade.
 
@@ -118,6 +122,10 @@ def create_mcp_server(
             raise ValueError(
                 "executor cannot be provided with a RuntimeClient; the hosted satellite selects its own executor"
             )
+        if not sync_deps:
+            raise ValueError(
+                "sync_deps cannot be disabled with a RuntimeClient; the hosted satellite controls dependency sync"
+            )
     elif executor is None:
         raise ValueError(
             "create_mcp_server requires an explicit executor for a Runtime "
@@ -129,7 +137,9 @@ def create_mcp_server(
     async def lifespan(_server: FastMCP):
         if not runtime_or_client.is_running:
             raise RuntimeError("Runtime must be opened before creating an MCP transport")
-        execution = _ExecutionSession(runtime_or_client, executor, execution_timeout)
+        execution = _ExecutionSession(
+            runtime_or_client, executor, execution_timeout, sync_deps=sync_deps
+        )
         try:
             await execution.reset()
             yield {"execution": execution}

@@ -382,6 +382,6 @@ async def test_tool_and_setup_failures_never_fall_back_to_caller_tools(
         (None, {"setup_commands": (("python", "-c", "raise RuntimeError('setup rejected')"),)}),
     ):
         async with Runtime(tools=tools) as runtime:
-            with pytest.raises(Exception):
+            with pytest.raises((EOFError, RuntimeError)):
                 async with runtime.session(executor=SpritePython(client=client, **options)):
                     pytest.fail("Invalid backend configuration was accepted")

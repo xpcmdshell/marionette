@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 import weakref
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Self
@@ -258,7 +258,7 @@ class Session:
     @asynccontextmanager
     async def stream(
         self, code: str, *, timeout: float | None = None
-    ) -> AsyncIterator[AsyncIterator[RunEvent]]:
+    ) -> AsyncGenerator[AsyncIterator[RunEvent]]:
         if not self.is_running:
             raise SessionClosedError("Session is not running; open a new session")
         if self._active is not None:
@@ -284,7 +284,7 @@ class Session:
 
         task.add_done_callback(completed)
 
-        async def iterate() -> AsyncIterator[RunEvent]:
+        async def iterate() -> AsyncGenerator[RunEvent]:
             while (event := await queue.get()) is not None:
                 yield event
             if not task.cancelled():

@@ -120,7 +120,7 @@ class RemoteWorkerConnection:
         self._closed = True
         try:
             await asyncio.wait_for(self.websocket.close(), timeout=2.0)
-        except (asyncio.TimeoutError, ConnectionClosed, OSError):
+        except (TimeoutError, ConnectionClosed, OSError):
             pass
 
 

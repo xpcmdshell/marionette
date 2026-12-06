@@ -188,7 +188,7 @@ class ModalPython:
     async def open(self, *, tools: ToolConfig | None = None) -> _ModalConnection:
         require_portable_tools(tools)
         sdk = _sdk()
-        if self.workspace is not None and not self.workspace.is_dir():
+        if self.workspace is not None and not Path(self.workspace).is_dir():
             raise ValueError(f"Backend source directory does not exist: {self.workspace}")
         app = await sdk.App.lookup.aio(self.app_name, create_if_missing=True, client=self.client)
         health_check = (

@@ -276,7 +276,9 @@ async def test_cancelled_image_upload_settles_before_removing_staged_sources(
             settling.set()
             await release.wait()
             assert (staged_paths[0] / "bootstrap.json").is_file()
-            raise modal.exception.ImageBuildError("cancelled image upload", image_id="im-cancelled")
+            raise modal.exception.ImageBuildError(
+                "cancelled image upload", image_id="im-cancelled"
+            ) from None
 
     async def from_name(*args, **kwargs):
         pytest.fail("image preparation did not allocate a sandbox")

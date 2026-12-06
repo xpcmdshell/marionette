@@ -8,10 +8,12 @@ from marionette import FileArtifactStore, Pyodide, Runtime
 
 
 @pytest.mark.asyncio
-async def test_virtual_artifact_working_files_require_explicit_persistence(tmp_path: Path) -> None:
+async def test_virtual_artifact_working_files_require_explicit_persistence(
+    tmp_path: Path, deno_cache_dir: Path
+) -> None:
     artifact_store = FileArtifactStore(tmp_path / "artifacts")
     runtime = Runtime(artifacts=artifact_store)
-    executor = Pyodide(deno_dir=tmp_path / "deno-cache")
+    executor = Pyodide(deno_dir=deno_cache_dir)
 
     async with runtime:
         async with runtime.session(executor=executor) as session:

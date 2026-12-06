@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import builtins
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -137,7 +138,7 @@ class RedisArtifactStore:
             },
         ).to_dict()
 
-    def list(self) -> list[dict[str, Any]]:
+    def list(self) -> builtins.list[dict[str, Any]]:
         return [
             artifact
             for name in sorted(map(_text, self.client.hkeys(self._index_key)))
@@ -243,13 +244,13 @@ class RedisWorkflowStore:
             self.client.hdel(self._version_metadata_key, *version_fields)
         return bool(deleted)
 
-    def list(self) -> list[Workflow]:
+    def list(self) -> builtins.list[Workflow]:
         workflows = [
             self.load(name) for name in sorted(map(_text, self.client.hkeys(self._source_key)))
         ]
         return [workflow for workflow in workflows if workflow is not None]
 
-    def history(self, name: str) -> list[Workflow]:
+    def history(self, name: str) -> builtins.list[Workflow]:
         self._validate_name(name)
         workflows: list[Workflow] = []
         for field_name in sorted(
@@ -320,7 +321,7 @@ class RedisDependencyStore:
         self.client = client
         self.key = key
 
-    def list(self) -> list[str]:
+    def list(self) -> builtins.list[str]:
         return sorted(map(_text, self.client.smembers(self.key)))
 
     def add(self, package: str) -> str:
@@ -357,13 +358,17 @@ class RedisVectorStore:
         self.client = client
         self.key = key
 
-    def get(self, *, workflow_name: str, part: str, fingerprint: str) -> list[float] | None:
+    def get(
+        self, *, workflow_name: str, part: str, fingerprint: str
+    ) -> builtins.list[float] | None:
         raw = self.client.hget(self.key, _vector_key(workflow_name, part, fingerprint))
         if raw is None:
             return None
         return list(map(float, json.loads(_text(raw))["vector"]))
 
-    def set(self, *, workflow_name: str, part: str, fingerprint: str, vector: list[float]) -> None:
+    def set(
+        self, *, workflow_name: str, part: str, fingerprint: str, vector: builtins.list[float]
+    ) -> None:
         self.client.hset(
             self.key,
             _vector_key(workflow_name, part, fingerprint),
@@ -377,13 +382,13 @@ class RedisVectorStore:
             ),
         )
 
-    def prune(self, valid_keys: set[tuple[str, str, str]]) -> None:
+    def prune(self, valid_keys: builtins.set[tuple[str, str, str]]) -> None:
         valid = {_vector_key(*key) for key in valid_keys}
         for key in list(map(_text, self.client.hkeys(self.key))):
             if key not in valid:
                 self.client.hdel(self.key, key)
 
-    def list(self) -> list[dict[str, Any]]:
+    def list(self) -> builtins.list[dict[str, Any]]:
         return [
             dict(json.loads(_text(value)))
             for _, value in sorted(self.client.hgetall(self.key).items())

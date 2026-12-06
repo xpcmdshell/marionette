@@ -23,7 +23,7 @@ from marionette import (
 
 @pytest.mark.asyncio
 async def test_interpreted_python_can_call_cli_and_http_tools_with_discovery(
-    tmp_path: Path,
+    tmp_path: Path, deno_cache_dir: Path
 ) -> None:
     script = tmp_path / "echo_tool.py"
     script.write_text(
@@ -73,9 +73,7 @@ print("CLI:" + args.text.upper())
         )
 
         async with runtime:
-            async with runtime.session(
-                executor=Pyodide(deno_dir=tmp_path / "deno-cache")
-            ) as session:
+            async with runtime.session(executor=Pyodide(deno_dir=deno_cache_dir)) as session:
                 result = await session.run(
                     """
 all_tools = await tools.list()
@@ -126,7 +124,9 @@ escape_value = await tools.call("shell.echo", {"text": "escape"})
 
 
 @pytest.mark.asyncio
-async def test_yaml_cli_tool_definitions_load_recipes_and_discovery(tmp_path: Path) -> None:
+async def test_yaml_cli_tool_definitions_load_recipes_and_discovery(
+    tmp_path: Path, deno_cache_dir: Path
+) -> None:
     script = tmp_path / "text_tool.py"
     script.write_text(
         """
@@ -169,7 +169,7 @@ recipes:
     runtime = Runtime(tools=ToolConfig.directory(tools_path))
 
     async with runtime:
-        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
+        async with runtime.session(executor=Pyodide(deno_dir=deno_cache_dir)) as session:
             result = await session.run(
                 """
 recipes = await tools.text.list()
@@ -200,7 +200,9 @@ value = await tools.text.upper(text="hello")
 
 
 @pytest.mark.asyncio
-async def test_yaml_http_tool_definitions_load_endpoints_and_discovery(tmp_path: Path) -> None:
+async def test_yaml_http_tool_definitions_load_endpoints_and_discovery(
+    tmp_path: Path, deno_cache_dir: Path
+) -> None:
     server = _JsonServer()
     try:
         tools_path = tmp_path / "tools"
@@ -236,9 +238,7 @@ endpoints:
         runtime = Runtime(tools=ToolConfig.directory(tools_path))
 
         async with runtime:
-            async with runtime.session(
-                executor=Pyodide(deno_dir=tmp_path / "deno-cache")
-            ) as session:
+            async with runtime.session(executor=Pyodide(deno_dir=deno_cache_dir)) as session:
                 result = await session.run(
                     """
 matches = await tools.search("HTTP users", limit=3)
@@ -289,7 +289,9 @@ current_user = await tools.api.current_user()
 
 
 @pytest.mark.asyncio
-async def test_json_http_tool_definitions_load_post_endpoints(tmp_path: Path) -> None:
+async def test_json_http_tool_definitions_load_post_endpoints(
+    tmp_path: Path, deno_cache_dir: Path
+) -> None:
     server = _JsonServer()
     try:
         tools_path = tmp_path / "tools"
@@ -316,9 +318,7 @@ async def test_json_http_tool_definitions_load_post_endpoints(tmp_path: Path) ->
         runtime = Runtime(tools=ToolConfig.directory(tools_path))
 
         async with runtime:
-            async with runtime.session(
-                executor=Pyodide(deno_dir=tmp_path / "deno-cache")
-            ) as session:
+            async with runtime.session(executor=Pyodide(deno_dir=deno_cache_dir)) as session:
                 result = await session.run('await tools.api.create_user(name="Ada")', timeout=120.0)
     finally:
         server.close()

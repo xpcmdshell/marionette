@@ -415,7 +415,7 @@ class SpritePython:
     async def open(self, *, tools: ToolConfig | None = None) -> _SpriteConnection:
         require_portable_tools(tools)
         sdk = _sdk()
-        if self.workspace is not None and not self.workspace.is_dir():
+        if self.workspace is not None and not Path(self.workspace).is_dir():
             raise ValueError(f"Backend source directory does not exist: {self.workspace}")
         client = self.client
         owns_client = client is None

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import io
 import os
 import socket
 import sys
@@ -306,8 +307,10 @@ def main() -> None:
     if len(sys.argv) == 4 and sys.argv[1] == "--guest":
         # Keep Python strings lossless, including lone surrogates. The supervisor
         # decodes this stream before encoding output events into worker packets.
-        sys.stdout.reconfigure(encoding="utf-8", errors="surrogatepass")
-        sys.stderr.reconfigure(encoding="utf-8", errors="surrogatepass")
+        if isinstance(sys.stdout, io.TextIOWrapper):
+            sys.stdout.reconfigure(encoding="utf-8", errors="surrogatepass")
+        if isinstance(sys.stderr, io.TextIOWrapper):
+            sys.stderr.reconfigure(encoding="utf-8", errors="surrogatepass")
         with socket.create_connection(("127.0.0.1", int(sys.argv[2]))) as connection:
             connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             connection.sendall((sys.argv[3] + "\n").encode("ascii"))

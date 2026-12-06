@@ -772,8 +772,10 @@ def _cli_provider_from_yaml(definition: dict[str, Any], definition_path: Path) -
     command = definition.get("command")
     if isinstance(command, str):
         argv = (_interpolate_env(command, definition_path),)
-    else:
+    elif isinstance(command, Sequence) and not isinstance(command, (str, bytes)):
         argv = tuple(_interpolate_env(str(part), definition_path) for part in command)
+    else:
+        raise ValueError(f"CLI tool definition {definition_path} requires a command string or list")
     argv = (
         *argv,
         *tuple(
@@ -958,7 +960,7 @@ def _http_auth_headers(raw_auth: Any, definition_path: Path) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _mcp_provider_from_yaml(definition: dict[str, Any], definition_path: Path) -> MCPToolProvider:
+def _mcp_provider_from_yaml(definition: dict[str, Any], definition_path: Path) -> ToolProvider:
     name = _required_string(definition, "name", definition_path)
     tags = ("mcp", *tuple(str(tag) for tag in definition.get("tags") or ()))
     description = str(definition.get("description") or f"MCP tools from {definition_path.name}")

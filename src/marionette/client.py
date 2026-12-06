@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Self
+from typing import Any, Self
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
@@ -280,7 +281,7 @@ class RemoteSession:
     @asynccontextmanager
     async def stream(
         self, code: str, *, timeout: float | None = None
-    ) -> AsyncIterator[AsyncIterator[RunEvent]]:
+    ) -> AsyncGenerator[AsyncIterator[RunEvent]]:
         if not self.is_running:
             raise SessionClosedError("Remote session is not running; open a new session")
         if self._active:

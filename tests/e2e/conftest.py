@@ -94,8 +94,7 @@ def run_module(
         [sys.executable, "-m", *args],
         check=True,
         text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         env={**os.environ, **(env or {})},
         cwd=cwd,
     )
@@ -106,9 +105,7 @@ def docker_cmd() -> str:
     docker = shutil.which("docker")
     if docker is None:
         pytest.skip("Docker CLI is not installed")
-    completed = subprocess.run(
-        [docker, "info"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-    )
+    completed = subprocess.run([docker, "info"], capture_output=True, text=True)
     if completed.returncode != 0:
         pytest.skip(
             f"Docker daemon is not available: {completed.stderr.strip() or completed.stdout.strip()}"
@@ -127,9 +124,7 @@ def redis_container(docker_cmd: str, request: pytest.FixtureRequest) -> Iterator
         stderr=subprocess.DEVNULL,
     )
     if inspected.returncode != 0:
-        pulled = subprocess.run(
-            [docker_cmd, "pull", image], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-        )
+        pulled = subprocess.run([docker_cmd, "pull", image], capture_output=True, text=True)
         if pulled.returncode != 0:
             pytest.skip(
                 f"Redis image {image!r} is not available and could not be pulled: {pulled.stderr.strip()}"

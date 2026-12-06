@@ -15,7 +15,7 @@ import threading
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import IO, Any, BinaryIO
 
 _DIAGNOSTIC_BYTES = 64 * 1024
 _HANDSHAKE_BYTES = 512
@@ -109,8 +109,10 @@ def _bind_windows_process_tree() -> None:
     _WINDOWS_JOB_HANDLE = int(handle)
 
 
-def _surrogatepass_replace(error: UnicodeDecodeError) -> tuple[str, int]:
+def _surrogatepass_replace(error: UnicodeError) -> tuple[str | bytes, int]:
     """Preserve encoded surrogates, but make arbitrary native bytes printable."""
+    if not isinstance(error, UnicodeDecodeError):
+        raise error
     data = error.object
     start = error.start
     if start + 3 <= len(data):
@@ -186,8 +188,8 @@ class _OutputCapture:
 
     def __init__(
         self,
-        stdout: BinaryIO,
-        stderr: BinaryIO,
+        stdout: IO[bytes],
+        stderr: IO[bytes],
         writer: _PacketWriter,
         notify_failure: Callable[[], None],
         chunk_bytes: int,
@@ -358,6 +360,7 @@ def _accept_guest(
                     listener.close()
                     selector.register(connection, selectors.EVENT_READ)
                     continue
+                assert connection is not None
                 chunk = connection.recv(_HANDSHAKE_BYTES + 1 - len(handshake))
                 if not chunk:
                     raise EOFError("native guest closed during control handshake")

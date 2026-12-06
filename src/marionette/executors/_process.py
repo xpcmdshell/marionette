@@ -6,9 +6,10 @@ import asyncio
 import contextlib
 import os
 import signal
+from typing import Any
 
 
-async def _finish_cleanup(task: asyncio.Task[None]) -> None:
+async def _finish_cleanup(task: asyncio.Task[Any]) -> None:
     cancelled = False
     while not task.done():
         try:

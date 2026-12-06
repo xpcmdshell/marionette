@@ -49,8 +49,7 @@ def run_store(*args: str) -> subprocess.CompletedProcess[str]:
         [sys.executable, "-m", "marionette.cli.store", *args],
         check=True,
         text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
     )
 
 
@@ -265,8 +264,7 @@ def test_store_cli_rejects_clear_between_equivalent_redis_workspaces(tmp_path: P
             ],
             check=False,
             text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
         )
         listed = run_store("list", "--target", redis.url, "--type", "all", *redis_args)
 
@@ -315,8 +313,7 @@ def test_store_cli_rejects_clear_between_redis_urls_with_equivalent_query_db(
             ],
             check=False,
             text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
         )
         listed = run_store("list", "--target", redis_db_one, "--type", "all", *redis_args)
 
@@ -365,8 +362,7 @@ def test_store_cli_rejects_redis_tool_names_that_escape_destination(tmp_path: Pa
             ],
             check=False,
             text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
         )
 
     assert completed.returncode != 0
@@ -455,8 +451,7 @@ def test_store_cli_rejects_paths_that_escape_workspace(tmp_path: Path) -> None:
         ],
         check=False,
         text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
     )
 
     assert completed.returncode != 0
@@ -483,8 +478,7 @@ def test_store_cli_rejects_bootstrap_clear_when_source_and_target_are_same(tmp_p
         ],
         check=False,
         text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
     )
 
     assert completed.returncode != 0

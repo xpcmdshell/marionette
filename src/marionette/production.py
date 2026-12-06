@@ -91,7 +91,7 @@ class AuditLog:
         error: BaseException | None = None,
         arguments: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        action = str(getattr(request, "name"))
+        action = str(request.name)
         entry = {
             "id": f"audit-{uuid4()}",
             "kind": kind,

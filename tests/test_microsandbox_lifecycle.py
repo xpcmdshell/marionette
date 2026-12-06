@@ -95,7 +95,7 @@ async def test_nonlocal_backend_is_rejected_before_sandbox_creation(
     sdk = _SDK("cloud", _Sandbox())
     _install_sdk(monkeypatch, sdk)
 
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError, match="local"):
         await MicrosandboxPython().open()
 
     assert sdk.create_calls == 0

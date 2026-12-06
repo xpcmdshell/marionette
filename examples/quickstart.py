@@ -8,11 +8,11 @@ from pathlib import Path
 
 from marionette import LocalPython, Runtime
 
-TOOL_DEFINITION = """
+TOOL_DEFINITION = f"""
 name: text
 description: Text helpers
 command:
-  - {python}
+  - {sys.executable}
   - -c
   - "import argparse,re; p=argparse.ArgumentParser(); p.add_argument('--text', required=True); a=p.parse_args(); print(re.sub(r'[^a-z0-9]+','-',a.text.lower()).strip('-'))"
 recipes:
@@ -20,7 +20,7 @@ recipes:
     description: Convert text to a slug
     params:
       text: {{}}
-""".format(python=sys.executable).lstrip()
+""".lstrip()
 
 
 WORKFLOW_SOURCE = '''"""Format a report slug."""

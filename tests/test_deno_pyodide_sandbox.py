@@ -10,14 +10,16 @@ from marionette import Pyodide, Runtime, Sandbox
 
 
 @pytest.mark.asyncio
-async def test_locked_sandbox_denies_direct_host_file_reads(tmp_path: Path) -> None:
+async def test_locked_sandbox_denies_direct_host_file_reads(
+    tmp_path: Path, deno_cache_dir: Path
+) -> None:
     secret = tmp_path / "secret.txt"
     secret.write_text("host-secret-that-must-not-leak")
 
     runtime = Runtime()
 
     async with runtime:
-        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
+        async with runtime.session(executor=Pyodide(deno_dir=deno_cache_dir)) as session:
             result = await session.run(
                 f"""
 from js import Deno
@@ -32,11 +34,11 @@ await Deno.readTextFile({str(secret)!r})
 
 
 @pytest.mark.asyncio
-async def test_locked_sandbox_denies_direct_network_access(tmp_path: Path) -> None:
+async def test_locked_sandbox_denies_direct_network_access(deno_cache_dir: Path) -> None:
     runtime = Runtime()
 
     async with runtime:
-        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
+        async with runtime.session(executor=Pyodide(deno_dir=deno_cache_dir)) as session:
             result = await session.run(
                 """
 from js import fetch
@@ -52,11 +54,11 @@ await response.text()
 
 
 @pytest.mark.asyncio
-async def test_locked_sandbox_denies_direct_command_execution(tmp_path: Path) -> None:
+async def test_locked_sandbox_denies_direct_command_execution(deno_cache_dir: Path) -> None:
     runtime = Runtime()
 
     async with runtime:
-        async with runtime.session(executor=Pyodide(deno_dir=tmp_path / "deno-cache")) as session:
+        async with runtime.session(executor=Pyodide(deno_dir=deno_cache_dir)) as session:
             result = await session.run(
                 """
 from js import Deno

@@ -16,8 +16,7 @@ def test_quickstart_example_runs_local_workspace_flow(tmp_path: Path) -> None:
         ],
         check=True,
         text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
     )
 
     payload = json.loads(completed.stdout)
@@ -39,8 +38,7 @@ def test_production_policy_example_runs_and_returns_audit_evidence(tmp_path: Pat
         ],
         check=True,
         text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
     )
 
     payload = json.loads(completed.stdout)

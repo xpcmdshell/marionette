@@ -10,16 +10,19 @@ from typing import Any
 import uvicorn
 
 from marionette.agent_tool import TOOL_TIMEOUT_SECONDS
+from marionette.cli._shared import (
+    LOCAL_STARTUP_TIMEOUT,
+    add_executor_options,
+    build_microsandbox_executor,
+    build_pyodide_executor,
+    validate_executor_options,
+    validate_startup_timeout,
+)
 from marionette.client import RuntimeClient
 from marionette.mcp_server import create_mcp_server, streamable_http_app
 from marionette.redis_storage import RedisStorage
 from marionette.runtime import Runtime
-from marionette.sandbox import Sandbox
 from marionette.tool_config import ToolConfig
-
-LOCAL_STARTUP_TIMEOUT = 30.0
-PYODIDE_STARTUP_TIMEOUT = 120.0
-MICROSANDBOX_STARTUP_TIMEOUT = 120.0
 
 # Flags that configure a local workspace/executor and are meaningless when the
 # MCP server fronts a hosted satellite, which configures its own.
@@ -108,71 +111,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--python", type=Path, help="Existing Python executable for the local worker."
     )
     parser.add_argument(
-        "--startup-timeout",
-        type=float,
-        help=f"Executor startup deadline in seconds; defaults to {LOCAL_STARTUP_TIMEOUT:g} (local) or {PYODIDE_STARTUP_TIMEOUT:g} (pyodide and microsandbox).",
-    )
-    parser.add_argument(
         "--execution-timeout",
         type=float,
         default=TOOL_TIMEOUT_SECONDS,
         help=f"Host-side code execution deadline in seconds; defaults to {TOOL_TIMEOUT_SECONDS:g}.",
     )
-    parser.add_argument(
-        "--deno-executable",
-        help="Host Deno binary for Pyodide or Microsandbox; defaults to 'deno'.",
-    )
-    parser.add_argument(
-        "--deno-dir", type=Path, help="Host Deno cache directory for Pyodide or Microsandbox."
-    )
-    parser.add_argument(
-        "--sandbox-fs",
-        choices=("vfs", "real"),
-        help=(
-            "Pyodide filesystem: private vfs (default) or real paths shared with native tools. "
-            "Real exposes the local host for Pyodide, only the VM for Microsandbox."
-        ),
-    )
-    parser.add_argument(
-        "--sandbox-network",
-        choices=("deny", "deps-only", "allow"),
-        help="Deno script network access; defaults to deny. Use deps-only for package downloads.",
-    )
-    parser.add_argument(
-        "--sandbox-commands",
-        choices=("deny", "allow"),
-        help="Deno script subprocess access; defaults to deny. Explicit tools are not restricted by this flag.",
-    )
-    parser.add_argument(
-        "--microsandbox-image",
-        help="Microsandbox guest image; defaults to 'python:3.13-slim'.",
-    )
-    parser.add_argument(
-        "--microsandbox-cpus",
-        type=int,
-        help="Positive virtual CPU count for the Microsandbox guest; defaults to 1.",
-    )
-    parser.add_argument(
-        "--microsandbox-memory-mb",
-        type=int,
-        help="Positive guest memory allocation in MiB for Microsandbox; defaults to 1024.",
-    )
-    parser.add_argument(
-        "--microsandbox-network",
-        choices=("public", "none"),
-        help="Microsandbox guest network policy; defaults to 'public'.",
-    )
-    parser.add_argument(
-        "--microsandbox-workspace",
-        type=Path,
-        help="Source directory copied to each microVM's private tool workspace.",
-    )
-    parser.add_argument(
-        "--microsandbox-env",
-        action="append",
-        metavar="NAME",
-        help="Copy this named environment variable into each microVM. May be repeated.",
-    )
+    add_executor_options(parser)
     parser.add_argument(
         "--dangerously-allow-runtime-deps",
         action="store_true",
@@ -205,30 +149,10 @@ def validate_args(args: argparse.Namespace) -> None:
     a flag present on the command line triggers rejection. Mode defaults are
     resolved later in runtime_from_args/executor_from_args.
     """
-    if args.startup_timeout is not None and (
-        not math.isfinite(args.startup_timeout) or args.startup_timeout <= 0
-    ):
-        raise ConfigError("--startup-timeout must be a finite positive number of seconds")
+    validate_startup_timeout(args.startup_timeout, ConfigError)
     if not math.isfinite(args.execution_timeout) or args.execution_timeout <= 0:
         raise ConfigError("--execution-timeout must be a finite positive number of seconds")
-    if args.transport == "stdio":
-        http_flags = [
-            flag
-            for flag, value in (
-                ("--host", args.host),
-                ("--port", args.port),
-                ("--http-auth-token", args.http_auth_token),
-                ("--insecure-local-dev", True if args.insecure_local_dev else None),
-            )
-            if value is not None
-        ]
-        if http_flags:
-            raise ConfigError(f"{', '.join(http_flags)} require --transport http")
-    if args.transport == "http" and args.venv_path is not None:
-        raise ConfigError(
-            "--venv-path cannot be combined with --transport http; "
-            "omit it to create a temporary local worker environment for each HTTP client"
-        )
+    _validate_transport_args(args)
     if args.remote_url is not None:
         provided = [
             flag for flag, attr in REMOTE_INAPPLICABLE_FLAGS if getattr(args, attr) is not None
@@ -250,46 +174,33 @@ def validate_args(args: argparse.Namespace) -> None:
             "an explicit executor is required: pass --executor local, pyodide, or microsandbox, "
             "or connect to a hosted satellite with --remote-url URL"
         )
-    if args.tool_factory is not None and args.tools:
-        raise ConfigError("--tool-factory and --tools are mutually exclusive")
-    local_python_flags = args.venv_path is not None or args.python is not None
-    deno_flags = args.deno_executable is not None or args.deno_dir is not None
-    sandbox_flags = any(
-        value is not None
-        for value in (args.sandbox_fs, args.sandbox_network, args.sandbox_commands)
+    validate_executor_options(
+        args,
+        local_flags=args.venv_path is not None or args.python is not None,
+        local_flag_names="--venv-path and --python",
+        error_cls=ConfigError,
     )
-    microsandbox_flags = (
-        args.microsandbox_image is not None
-        or args.microsandbox_cpus is not None
-        or args.microsandbox_memory_mb is not None
-        or args.microsandbox_network is not None
-        or args.microsandbox_workspace is not None
-        or args.microsandbox_env is not None
-    )
-    if args.executor == "pyodide" and local_python_flags:
-        raise ConfigError(
-            "--venv-path and --python configure the local Python executor and cannot be combined with --executor pyodide"
-        )
-    if args.executor == "local" and deno_flags:
-        raise ConfigError(
-            "--deno-executable and --deno-dir require --executor pyodide or microsandbox"
-        )
-    if args.executor == "local" and sandbox_flags:
-        raise ConfigError("--sandbox-* options require --executor pyodide or microsandbox")
-    if args.executor != "microsandbox" and microsandbox_flags:
-        raise ConfigError("--microsandbox-* options require --executor microsandbox")
-    if args.executor == "microsandbox":
-        if local_python_flags:
-            raise ConfigError(
-                "--venv-path and --python configure the local Python executor and cannot be combined with --executor microsandbox"
+
+
+def _validate_transport_args(args: argparse.Namespace) -> None:
+    if args.transport == "stdio":
+        http_flags = [
+            flag
+            for flag, value in (
+                ("--host", args.host),
+                ("--port", args.port),
+                ("--http-auth-token", args.http_auth_token),
+                ("--insecure-local-dev", True if args.insecure_local_dev else None),
             )
-        if args.microsandbox_cpus is not None and args.microsandbox_cpus <= 0:
-            raise ConfigError("--microsandbox-cpus must be a positive integer")
-        if args.microsandbox_memory_mb is not None and args.microsandbox_memory_mb <= 0:
-            raise ConfigError("--microsandbox-memory-mb must be a positive integer")
-        for name in args.microsandbox_env or ():
-            if name not in os.environ:
-                raise ConfigError(f"Guest environment variable is not set: {name}")
+            if value is not None
+        ]
+        if http_flags:
+            raise ConfigError(f"{', '.join(http_flags)} require --transport http")
+    if args.transport == "http" and args.venv_path is not None:
+        raise ConfigError(
+            "--venv-path cannot be combined with --transport http; "
+            "omit it to create a temporary local worker environment for each HTTP client"
+        )
 
 
 def runtime_from_args(args: argparse.Namespace) -> Runtime | RuntimeClient:
@@ -337,41 +248,10 @@ def executor_from_args(args: argparse.Namespace) -> Any:
             if args.startup_timeout is None
             else args.startup_timeout,
         )
-    sandbox = Sandbox(
-        fs=args.sandbox_fs or "vfs",
-        network=args.sandbox_network or "deny",
-        commands=args.sandbox_commands or "deny",
-    )
     if args.executor == "pyodide":
-        from marionette.executors.deno import Pyodide
-
-        return Pyodide(
-            deno_executable=args.deno_executable or "deno",
-            deno_dir=args.deno_dir,
-            sandbox=sandbox,
-            startup_timeout=PYODIDE_STARTUP_TIMEOUT
-            if args.startup_timeout is None
-            else args.startup_timeout,
-        )
+        return build_pyodide_executor(args)
     if args.executor == "microsandbox":
-        from marionette.executors.microsandbox import MicrosandboxPython
-
-        return MicrosandboxPython(
-            image=args.microsandbox_image or "python:3.13-slim",
-            cpus=1 if args.microsandbox_cpus is None else args.microsandbox_cpus,
-            memory_mb=(
-                1024 if args.microsandbox_memory_mb is None else args.microsandbox_memory_mb
-            ),
-            network=args.microsandbox_network or "public",
-            sandbox=sandbox,
-            workspace=args.microsandbox_workspace,
-            env={name: os.environ[name] for name in args.microsandbox_env or ()},
-            deno_executable=args.deno_executable or "deno",
-            deno_dir=args.deno_dir,
-            startup_timeout=MICROSANDBOX_STARTUP_TIMEOUT
-            if args.startup_timeout is None
-            else args.startup_timeout,
-        )
+        return build_microsandbox_executor(args)
     raise ConfigError(
         "an explicit executor is required: pass --executor local, pyodide, or microsandbox, "
         "or connect to a hosted satellite with --remote-url URL"

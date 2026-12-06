@@ -586,13 +586,7 @@ class Guest:
         )
 
     async def call_host(self, target: str, method: str, kwargs: dict[str, Any]) -> Any:
-        try:
-            result = await _await_if_needed(self._host_call(str(target), str(method), dict(kwargs)))
-        except HostCallError:
-            raise
-        except Exception:
-            raise
-        return result
+        return await _await_if_needed(self._host_call(str(target), str(method), dict(kwargs)))
 
     async def install_packages(self, packages: list[str]) -> Any:
         return await _await_if_needed(self._install_packages_callback(list(packages)))

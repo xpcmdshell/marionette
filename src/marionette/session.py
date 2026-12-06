@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -339,12 +340,10 @@ class Session:
         opening, self._opening = self._opening, None
         if opening is not None:
             opening.cancel()
-            try:
-                # Acquisition may finish after cancellation was requested. The
-                # result is still owned here even if start() never received it.
+            # Acquisition may finish after cancellation was requested. The
+            # result is still owned here even if start() never received it.
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 connection = await opening
-            except (asyncio.CancelledError, Exception):
-                pass
         if self._reader is not None:
             self._reader.cancel()
         tasks = (*self._host_tasks, *self._sdk_tool_tasks)

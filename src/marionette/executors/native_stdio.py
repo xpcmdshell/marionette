@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import contextlib
 import io
 import os
 import secrets
@@ -317,10 +318,8 @@ class _State:
         self.notify()
 
     def notify(self) -> None:
-        try:
+        with contextlib.suppress(OSError):
             self.wake.send(b"\0")
-        except OSError:
-            pass
 
 
 def _wait_for_process(process: subprocess.Popen[bytes], state: _State) -> None:
@@ -413,10 +412,8 @@ def _relay_host_input(
         while True:
             chunk = os.read(descriptor, wire.CHUNK_BYTES)
             if not chunk:
-                try:
+                with contextlib.suppress(OSError):
                     control.shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
                 return
             decoder.feed(chunk)
             while True:

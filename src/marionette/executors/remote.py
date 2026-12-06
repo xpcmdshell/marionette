@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Literal
@@ -118,10 +119,8 @@ class RemoteWorkerConnection:
         if self._closed:
             return
         self._closed = True
-        try:
+        with contextlib.suppress(TimeoutError, ConnectionClosed, OSError):
             await asyncio.wait_for(self.websocket.close(), timeout=2.0)
-        except (TimeoutError, ConnectionClosed, OSError):
-            pass
 
 
 @dataclass(frozen=True, slots=True)

@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import math
 import os
 import sys
 from pathlib import Path
@@ -11,11 +10,17 @@ from typing import Any
 from uuid import uuid4
 
 from marionette import ContainerRunPlan
-from marionette.executors.deno import Pyodide
+from marionette.cli._shared import (
+    LOCAL_STARTUP_TIMEOUT,
+    add_executor_options,
+    build_microsandbox_executor,
+    build_pyodide_executor,
+    validate_executor_options,
+    validate_startup_timeout,
+)
 from marionette.executors.local import LocalPython
 from marionette.redis_storage import RedisStorage
 from marionette.runtime import Runtime
-from marionette.sandbox import Sandbox
 from marionette.satellite import SatelliteServer
 from marionette.storage import FileStorage
 from marionette.tool_config import ToolConfig
@@ -89,66 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve.add_argument("--work-root", type=Path)
     serve.add_argument("--python", type=Path, help="Existing Python executable for local workers.")
-    serve.add_argument(
-        "--startup-timeout",
-        type=float,
-        help="Executor startup deadline in seconds; defaults to 30 (local) or 120 (pyodide and microsandbox).",
-    )
-    serve.add_argument(
-        "--deno-executable",
-        help="Host Deno binary for Pyodide or Microsandbox; defaults to 'deno'.",
-    )
-    serve.add_argument(
-        "--deno-dir", type=Path, help="Host Deno cache directory for Pyodide or Microsandbox."
-    )
-    serve.add_argument(
-        "--sandbox-fs",
-        choices=("vfs", "real"),
-        help=(
-            "Pyodide filesystem: private vfs (default) or real paths shared with native tools. "
-            "Real exposes the local host for Pyodide, only the VM for Microsandbox."
-        ),
-    )
-    serve.add_argument(
-        "--sandbox-network",
-        choices=("deny", "deps-only", "allow"),
-        help="Deno script network access; defaults to deny. Use deps-only for package downloads.",
-    )
-    serve.add_argument(
-        "--sandbox-commands",
-        choices=("deny", "allow"),
-        help="Deno script subprocess access; defaults to deny. Explicit tools are not restricted by this flag.",
-    )
-    serve.add_argument(
-        "--microsandbox-image",
-        help="Microsandbox guest image; defaults to 'python:3.13-slim'.",
-    )
-    serve.add_argument(
-        "--microsandbox-cpus",
-        type=int,
-        help="Positive virtual CPU count for the Microsandbox guest; defaults to 1.",
-    )
-    serve.add_argument(
-        "--microsandbox-memory-mb",
-        type=int,
-        help="Positive guest memory allocation in MiB for Microsandbox; defaults to 1024.",
-    )
-    serve.add_argument(
-        "--microsandbox-network",
-        choices=("public", "none"),
-        help="Microsandbox guest network policy; defaults to 'public'.",
-    )
-    serve.add_argument(
-        "--microsandbox-workspace",
-        type=Path,
-        help="Source directory copied to each microVM's private tool workspace.",
-    )
-    serve.add_argument(
-        "--microsandbox-env",
-        action="append",
-        metavar="NAME",
-        help="Copy this named environment variable into each microVM. May be repeated.",
-    )
+    add_executor_options(serve)
     serve.add_argument("--auth-token")
     serve.add_argument("--insecure-local-dev", action="store_true")
     serve.add_argument("--max-timeout", type=float)
@@ -183,86 +129,26 @@ def validate_serve_args(args: argparse.Namespace) -> None:
         raise ConfigError(
             "an explicit executor is required: pass --executor local, pyodide, or microsandbox"
         )
-    if args.tool_factory is not None and args.tools:
-        raise ConfigError("--tool-factory and --tools are mutually exclusive")
-    if args.startup_timeout is not None and (
-        not math.isfinite(args.startup_timeout) or args.startup_timeout <= 0
-    ):
-        raise ConfigError("--startup-timeout must be a finite positive number of seconds")
-    local_flags = args.work_root is not None or args.python is not None
-    deno_flags = args.deno_executable is not None or args.deno_dir is not None
-    sandbox_flags = any(
-        value is not None
-        for value in (args.sandbox_fs, args.sandbox_network, args.sandbox_commands)
+    validate_startup_timeout(args.startup_timeout, ConfigError)
+    validate_executor_options(
+        args,
+        local_flags=args.work_root is not None or args.python is not None,
+        local_flag_names="--work-root and --python",
+        error_cls=ConfigError,
     )
-    microsandbox_flags = (
-        args.microsandbox_image is not None
-        or args.microsandbox_cpus is not None
-        or args.microsandbox_memory_mb is not None
-        or args.microsandbox_network is not None
-        or args.microsandbox_workspace is not None
-        or args.microsandbox_env is not None
-    )
-    if args.executor == "pyodide" and local_flags:
-        raise ConfigError(
-            "--work-root and --python configure local Python workers and cannot be combined with --executor pyodide"
-        )
-    if args.executor == "local" and deno_flags:
-        raise ConfigError(
-            "--deno-executable and --deno-dir require --executor pyodide or microsandbox"
-        )
-    if args.executor == "local" and sandbox_flags:
-        raise ConfigError("--sandbox-* options require --executor pyodide or microsandbox")
-    if args.executor != "microsandbox" and microsandbox_flags:
-        raise ConfigError("--microsandbox-* options require --executor microsandbox")
-    if args.executor == "microsandbox":
-        if local_flags:
-            raise ConfigError(
-                "--work-root and --python configure local Python workers and cannot be combined with --executor microsandbox"
-            )
-        if args.microsandbox_cpus is not None and args.microsandbox_cpus <= 0:
-            raise ConfigError("--microsandbox-cpus must be a positive integer")
-        if args.microsandbox_memory_mb is not None and args.microsandbox_memory_mb <= 0:
-            raise ConfigError("--microsandbox-memory-mb must be a positive integer")
-        for name in args.microsandbox_env or ():
-            if name not in os.environ:
-                raise ConfigError(f"Guest environment variable is not set: {name}")
 
 
 def _executor_from_args(args: argparse.Namespace, work_root: Path) -> Any:
-    sandbox = Sandbox(
-        fs=args.sandbox_fs or "vfs",
-        network=args.sandbox_network or "deny",
-        commands=args.sandbox_commands or "deny",
-    )
     if args.executor == "pyodide":
-        return Pyodide(
-            deno_executable=args.deno_executable or "deno",
-            deno_dir=args.deno_dir,
-            sandbox=sandbox,
-            startup_timeout=120.0 if args.startup_timeout is None else args.startup_timeout,
-        )
+        return build_pyodide_executor(args)
     if args.executor == "microsandbox":
-        from marionette.executors.microsandbox import MicrosandboxPython
-
-        return MicrosandboxPython(
-            image=args.microsandbox_image or "python:3.13-slim",
-            cpus=1 if args.microsandbox_cpus is None else args.microsandbox_cpus,
-            memory_mb=(
-                1024 if args.microsandbox_memory_mb is None else args.microsandbox_memory_mb
-            ),
-            network=args.microsandbox_network or "public",
-            sandbox=sandbox,
-            workspace=args.microsandbox_workspace,
-            env={name: os.environ[name] for name in args.microsandbox_env or ()},
-            deno_executable=args.deno_executable or "deno",
-            deno_dir=args.deno_dir,
-            startup_timeout=120.0 if args.startup_timeout is None else args.startup_timeout,
-        )
+        return build_microsandbox_executor(args)
     return LocalPython(
         workdir=work_root / f"worker-{uuid4().hex}",
         python=args.python,
-        startup_timeout=30.0 if args.startup_timeout is None else args.startup_timeout,
+        startup_timeout=(
+            LOCAL_STARTUP_TIMEOUT if args.startup_timeout is None else args.startup_timeout
+        ),
     )
 
 

@@ -46,7 +46,7 @@ async def _terminate_process(
     else:
         with contextlib.suppress(ProcessLookupError):
             process.terminate()
-    with contextlib.suppress(asyncio.TimeoutError):
+    with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(process.wait(), timeout=grace)
 
     # The leader can exit while a child ignores SIGTERM.  Escalate the saved

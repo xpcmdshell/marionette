@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import socket
 import subprocess
@@ -54,10 +55,8 @@ async def _wait_for_server(marker: Path, *, running: bool) -> int:
     port: int | None = None
     while time.monotonic() < deadline:
         if port is None:
-            try:
+            with contextlib.suppress(OSError, ValueError):
                 port = int(marker.read_text())
-            except (OSError, ValueError):
-                pass
         if port is not None and _server_accepts(port) is running:
             return port
         await asyncio.sleep(0.05)

@@ -278,6 +278,34 @@ class RemoteSession:
                 events.append(event)
         return collect_events(events)
 
+    def _decode_stream_event(self, message: dict[str, Any]) -> tuple[RunEvent, bool]:
+        kind = message.get("type")
+        if kind == "event":
+            event = RunEvent(
+                kind=str(message.get("kind") or ""),
+                data=dict(message.get("data") or {}),
+                **({"timestamp": str(message["timestamp"])} if message.get("timestamp") else {}),
+            )
+            finished = event.kind == "run.completed"
+            if finished and str(event.data.get("status")) in {"timeout", "interrupted"}:
+                self._state = "closed"
+            return event, finished
+        if kind == "error":
+            return (
+                RunEvent(
+                    kind="run.completed",
+                    data={
+                        "status": "error",
+                        "value": None,
+                        "stdout": "",
+                        "stderr": "",
+                        "error": dict(message.get("error") or {}),
+                    },
+                ),
+                True,
+            )
+        raise RemoteRuntimeError(f"Unexpected stream message: {message!r}")
+
     @asynccontextmanager
     async def stream(
         self, code: str, *, timeout: float | None = None
@@ -305,47 +333,14 @@ class RemoteSession:
                         if finished:
                             return
                         raise RemoteRuntimeError("Remote session stream disconnected") from exc
-                    message = _decode_message(payload)
-                    if message.get("type") == "event":
-                        event = RunEvent(
-                            kind=str(message.get("kind") or ""),
-                            data=dict(message.get("data") or {}),
-                            **(
-                                {"timestamp": str(message["timestamp"])}
-                                if message.get("timestamp")
-                                else {}
-                            ),
-                        )
-                        if event.kind == "run.completed":
-                            finished = True
-                            if str(event.data.get("status")) in {"timeout", "interrupted"}:
-                                self._state = "closed"
-                        yield event
-                        if finished:
-                            return
-                        continue
-                    if message.get("type") == "error":
-                        error = dict(message.get("error") or {})
+                    event, is_terminal = self._decode_stream_event(_decode_message(payload))
+                    if is_terminal:
                         finished = True
-                        yield RunEvent(
-                            kind="run.completed",
-                            data={
-                                "status": "error",
-                                "value": None,
-                                "stdout": "",
-                                "stderr": "",
-                                "error": error,
-                            },
-                        )
+                    yield event
+                    if finished:
                         return
-                    raise RemoteRuntimeError(f"Unexpected stream message: {message!r}")
 
             yield events()
-        except BaseException:
-            if not finished and self.is_running:
-                with contextlib.suppress(Exception):
-                    await self.cancel()
-            raise
         finally:
             if not finished and self.is_running:
                 with contextlib.suppress(Exception):

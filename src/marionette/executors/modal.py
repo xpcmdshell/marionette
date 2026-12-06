@@ -172,7 +172,7 @@ class ModalPython:
     memory: int | tuple[int, int] = (1024, 1024)
     sandbox_timeout: int = 900
     startup_timeout: float = 300.0
-    sandbox: Sandbox = Sandbox.locked()
+    sandbox: Sandbox = field(default_factory=Sandbox.locked)
     workspace: Path | str | None = None
     env: Mapping[str, str] = field(default_factory=dict, repr=False)
 

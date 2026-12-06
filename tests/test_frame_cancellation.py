@@ -88,7 +88,7 @@ async def test_finished_guest_drains_started_reply_before_session_reuse(tmp_path
 
 @pytest.mark.asyncio
 async def test_execution_deadline_retires_a_stalled_reply(tmp_path, monkeypatch):
-    async with paused_reply(tmp_path, monkeypatch) as (session, code, started, finished, release):
+    async with paused_reply(tmp_path, monkeypatch) as (session, code, started, finished, _release):
         result = await asyncio.wait_for(session.run(code, timeout=0.5), 5)
         assert started.is_set() and finished.is_set()
         assert result.status == "timeout"

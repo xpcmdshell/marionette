@@ -4,28 +4,26 @@
 
 ## GitHub Copilot SDK
 
-[`../examples/copilot_sdk_agent/`](../examples/copilot_sdk_agent/) exposes one `marionette_python` tool to GitHub Copilot SDK. The example opens a scoped Session, borrows it with `session.as_tool()`, and returns serialized `RunResult` data to Copilot: a compact payload with `include_events=True` because the adapter reports event-count telemetry. Its deterministic smoke path consumes the same session's scoped stream.
+[`../examples/copilot_sdk_agent/`](../examples/copilot_sdk_agent/) exposes a single `marionette_python` tool to GitHub Copilot SDK by borrowing an open session via `session.as_tool()`.
 
-The integration supports:
+The example supports:
 
-- local `Runtime` with `LocalPython` and inline providers grouped with audit middleware in `ToolConfig.local`;
-- an authenticated hosted `RuntimeClient` (`--remote-url`);
-- file or Redis-backed state; and
-- the deterministic `--smoke` path without calling Copilot.
+- Local `Runtime` with `LocalPython` and inline providers plus audit middleware via `ToolConfig.local`.
+- Hosted `RuntimeClient` (`--remote-url`).
+- File or Redis storage.
+- A deterministic `--smoke` mode that runs the full workflow without calling Copilot.
 
-Startup validates configuration before allocating the runbook server, storage, or Runtime, and tears down partial startup on failure. The Copilot turn ends on the SDK's terminal events (`SessionErrorData`, `SessionShutdownData`, aborted idle) with a meaningful error instead of waiting for idle forever.
+### Run locally (smoke mode)
 
-### Run the local smoke path
-
-Run this command from the repository root:
+Run from the repository root:
 
 ```bash
 uv run --extra copilot python examples/copilot_sdk_agent/agent.py --smoke
 ```
 
-### Use a hosted RuntimeClient
+### Connect to a hosted `SatelliteServer`
 
-The hosted-client path expects a server configured with the same incident tools. Run this command from the repository root:
+Run from the repository root against a server started with `--serve-satellite`:
 
 ```bash
 uv run --extra copilot python examples/copilot_sdk_agent/agent.py \
@@ -33,5 +31,3 @@ uv run --extra copilot python examples/copilot_sdk_agent/agent.py \
   --auth-token "$MARIONETTE_AUTH_TOKEN" \
   --smoke
 ```
-
-No Copilot, Redis, container, or vendor-specific executor is implied by the core runtime; install only the extras used by the example.

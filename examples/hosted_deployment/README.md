@@ -1,28 +1,29 @@
 # Hosted Marionette runtime deployment
 
-This example is a small authenticated container deployment shape:
+An authenticated container deployment of `marionette-satellite` with Redis persistence:
 
-- `Dockerfile` builds an image with the Redis extra and runs
-  `marionette-satellite serve`;
-- `compose.yaml` starts Redis and the runtime service; and
-- `smoke.py` prints the resolved deployment plan without requiring Docker or Redis.
+- `Dockerfile`: builds an image with `marionette[redis]` and launches `marionette-satellite serve`.
+- `compose.yaml`: runs Redis alongside the satellite service.
+- `smoke.py`: prints the resolved redacted command and environment wiring offline.
 
-Set the token before starting the stack:
+## Start with Docker Compose
+
+Set a bearer token and start the stack:
 
 ```bash
 export MARIONETTE_AUTH_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 docker compose -f examples/hosted_deployment/compose.yaml up --build
 ```
 
-The public health probe is:
+Verify the health endpoint:
 
 ```bash
 curl http://127.0.0.1:8080/health
 ```
 
-Runtime operations and the authenticated worker channel require the same bearer
-token. A Python application connecting to this hosted Runtime uses the whole
-`RuntimeClient`, not the local `RemotePython` worker executor:
+## Connect from Python (`RuntimeClient`)
+
+All Runtime and worker endpoints require the bearer token:
 
 ```python
 import asyncio
@@ -45,19 +46,9 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-The client never chooses an executor: the server's `executor_factory` decides where
-interpreters run, and the server applies its own `sync_deps` policy when a session
-opens. Client sessions expose the same `start()`/`close()` lifecycle and
-`as_tool()` borrowing as local sessions.
+The server's executor factory selects where sessions run and applies its own `sync_deps` policy. State persists in Redis under `MARIONETTE_REDIS_URL`, `MARIONETTE_REDIS_PREFIX`, and `MARIONETTE_WORKSPACE_ID` (change the workspace ID before sharing a Redis instance across apps).
 
-The service persists artifacts, workflows, dependency state, and vector indexes in
-Redis using `MARIONETTE_REDIS_URL`, `MARIONETTE_REDIS_PREFIX`, and
-`MARIONETTE_WORKSPACE_ID`. The default Compose values are intentionally scoped to
-this example; change the workspace ID before sharing a Redis instance.
-If `--storage-root` is also supplied, it provides the local configuration and worker
-root; Redis remains the durable storage backend.
-
-To inspect the command and environment wiring without external services:
+## Preview wiring offline
 
 ```bash
 python examples/hosted_deployment/smoke.py \
@@ -66,8 +57,3 @@ python examples/hosted_deployment/smoke.py \
   --image marionette-runtime:local \
   --workspace-id hosted-demo
 ```
-
-This smoke command prints a redacted plan; it does not claim that Docker or Redis
-is running. The server's worker factory uses native `LocalPython` by default. A
-container runtime can add deployment isolation, but Marionette does not advertise a
-vendor-specific gVisor adapter.

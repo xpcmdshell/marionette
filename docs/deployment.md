@@ -81,7 +81,7 @@ remote tool calls always require a session.
 
 ## Run the satellite service
 
-The CLI preserves a useful container deployment shape:
+Start the service with Redis storage:
 
 ```bash
 MARIONETTE_AUTH_TOKEN=change-me \
@@ -96,6 +96,9 @@ MARIONETTE_AUTH_TOKEN=change-me \
 
 `--executor local`, `--executor pyodide`, or `--executor microsandbox` is required, with the same
 flag-compatibility rules as `marionette-mcp`; `/health` reports the selected executor.
+
+To capture server-side worker startup or relay failures, configure Python logging on the
+`marionette` logger (silent by default via `NullHandler`). See [logging](runtime.md#logging).
 
 To isolate satellite sessions and their tools in local microVMs, install the optional extra and
 Deno 2.9.6 on the satellite host, then select Microsandbox:
@@ -128,7 +131,7 @@ offline bootstrap, and native-tool versus Pyodide package support.
 
 ## Generate a container invocation plan
 
-For an explicit Docker or Podman invocation plan rather than starting the service:
+Print a Docker or Podman invocation command as JSON without starting a container:
 
 ```bash
 marionette-satellite plan \
@@ -139,6 +142,4 @@ marionette-satellite plan \
   --auth-token "$MARIONETTE_AUTH_TOKEN"
 ```
 
-The plan is configuration output; it does not start a container or provide a new execution adapter.
-
-See [`../examples/hosted_deployment/`](../examples/hosted_deployment/) for Docker Compose plus Redis. The environment variables `MARIONETTE_REDIS_URL`, `MARIONETTE_REDIS_PREFIX`, `MARIONETTE_WORKSPACE_ID`, and `MARIONETTE_AUTH_TOKEN` are retained for deployment configuration.
+See [`../examples/hosted_deployment/`](../examples/hosted_deployment/) for a complete Dockerfile and Docker Compose stack with Redis. Supported environment variables are `MARIONETTE_REDIS_URL`, `MARIONETTE_REDIS_PREFIX`, `MARIONETTE_WORKSPACE_ID`, and `MARIONETTE_AUTH_TOKEN`.

@@ -2,11 +2,53 @@ from __future__ import annotations
 
 import importlib
 import inspect
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-from marionette.tools import ToolMiddleware, ToolProvider, ToolRegistry, load_tool_providers
+from marionette.tools import (
+    PythonToolProvider,
+    ToolMiddleware,
+    ToolProvider,
+    ToolRegistry,
+    load_tool_providers,
+)
+from marionette.tools.providers import _tool_metadata
+
+
+def _normalize_local_providers(
+    providers: ToolProvider | Callable[..., Any] | Sequence[ToolProvider | Callable[..., Any]],
+) -> tuple[ToolProvider, ...]:
+    if isinstance(providers, ToolProvider) or _tool_metadata(providers) is not None:
+        items: Sequence[Any] = (providers,)
+    elif isinstance(providers, (str, bytes)) or not isinstance(providers, Sequence):
+        raise TypeError(
+            "providers must be a ToolProvider, a @tool-decorated function, "
+            "or a sequence of providers and @tool-decorated functions"
+        )
+    else:
+        items = providers
+
+    resolved: list[ToolProvider] = []
+    grouped: dict[str, PythonToolProvider] = {}
+    for item in items:
+        meta = _tool_metadata(item)
+        if meta is not None and callable(item):
+            provider = grouped.get(meta.namespace)
+            if provider is None:
+                provider = PythonToolProvider(meta.namespace)
+                grouped[meta.namespace] = provider
+                resolved.append(provider)
+            provider._register(meta.name, item, description=meta.description, tags=meta.tags)
+        elif isinstance(item, ToolProvider):
+            resolved.append(item)
+        else:
+            raise TypeError(
+                f"ToolConfig.local() entries must be ToolProvider instances or @tool-decorated "
+                f"functions, got {type(item).__name__}"
+            )
+    return tuple(resolved)
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,16 +67,17 @@ class ToolConfig:
     @classmethod
     def local(
         cls,
-        providers: Sequence[ToolProvider] = (),
+        providers: ToolProvider
+        | Callable[..., Any]
+        | Sequence[ToolProvider | Callable[..., Any]] = (),
         *,
         middleware: Sequence[ToolMiddleware] = (),
     ) -> ToolConfig:
-        """Keep live providers and middleware in the application process."""
-        if isinstance(providers, (str, bytes)) or not isinstance(providers, Sequence):
-            raise TypeError("providers must be a sequence of ToolProvider instances")
+        """Keep live providers, @tool functions, and middleware in the application process."""
+        normalized_providers = _normalize_local_providers(providers)
         if isinstance(middleware, (str, bytes)) or not isinstance(middleware, Sequence):
             raise TypeError("middleware must be a sequence of ToolMiddleware callables")
-        return cls(_providers=tuple(providers), _middleware=tuple(middleware))
+        return cls(_providers=normalized_providers, _middleware=tuple(middleware))
 
     @classmethod
     def directory(cls, path: str | Path, *additional_paths: str | Path) -> ToolConfig:

@@ -21,11 +21,9 @@ from marionette import (
     MCPToolProvider,
     PolicyDecision,
     PythonToolProvider,
-    ToolContext,
-    ToolRequest,
     policy_middleware,
 )
-from marionette.tools import ToolRegistry
+from marionette.tools import ToolContext, ToolRegistry, ToolRequest
 
 
 class _HTTPTools(HTTPToolProvider):

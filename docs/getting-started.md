@@ -61,46 +61,41 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-A run's `value` is the value of its final expression; printed output arrives separately as `stdout`. `raise_for_status()` returns `None` on success and raises the public `marionette.RunError` otherwise. The exception carries the full result for inspection.
+A run's `value` is the value of its final expression; printed output arrives separately as `stdout`. `raise_for_status()` returns the `RunResult` on success (so `(await session.run("value * 3")).raise_for_status().value` chains directly) and raises `marionette.RunError` otherwise. The exception carries the full result for inspection.
 
 ## Add a Python tool and dependencies
 
-Keep ordinary Python callables inline. `ToolConfig.local` groups their providers and any tool
-middleware in one configuration for `LocalPython` or local `Pyodide` sessions.
+Keep ordinary Python callables inline with `@tool` (default namespace `"app"`, or `@tool("ops")` for a custom namespace) and pass them to `ToolConfig.local` for `LocalPython` or local `Pyodide` sessions.
 
 ```python
 import asyncio
 
-from marionette import LocalPython, PythonToolProvider, Runtime, ToolConfig
+from marionette import LocalPython, Runtime, ToolConfig, tool
 
 
+@tool("ops")
 async def current_status(service: str) -> dict:
+    """Return current health for a service."""
     return {"service": service, "state": "healthy"}
 
 
 async def main() -> None:
     runtime = Runtime(
-        tools=ToolConfig.local(
-            [
-                PythonToolProvider(
-                    namespace="ops",
-                    functions={"current_status": current_status},
-                )
-            ]
-        ),
+        tools=ToolConfig.local([current_status]),
         deps=["packaging"],  # installed into the interpreter when the session starts
     )
     async with runtime:
         async with runtime.session(executor=LocalPython()) as session:
-            result = await session.run(
-                """
+            value = (
+                await session.run(
+                    """
 import packaging.version
 status = await tools.ops.current_status(service="checkout")
 {"service": status["service"], "state": status["state"], "major": packaging.version.Version("24.0").major}
 """
-            )
-            result.raise_for_status()
-            print(result.value)
+                )
+            ).raise_for_status().value
+            print(value)
 
 
 asyncio.run(main())

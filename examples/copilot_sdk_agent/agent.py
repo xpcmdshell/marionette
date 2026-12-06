@@ -26,7 +26,6 @@ from marionette import (
     SatelliteServer,
     ToolConfig,
 )
-from marionette.results import collect_events
 
 INCIDENTS = [
     {
@@ -351,13 +350,10 @@ report
 
 
 async def run_smoke(session: Any, audit_log: list[dict[str, Any]]) -> dict[str, Any]:
-    events = []
     async with session.stream(MARIONETTE_SOLUTION_CODE, timeout=60.0) as stream:
-        async for event in stream:
-            events.append(event)
-    result = collect_events(events)
-    if result.status != "ok":
-        raise RuntimeError(result.error.message if result.error else "Marionette smoke run failed")
+        async for _ in stream:
+            pass
+    result = stream.result.raise_for_status()
     report = dict(result.value)
     report["marionette_event_kinds"] = [event.kind for event in result.events]
     report["audit_log"] = audit_log

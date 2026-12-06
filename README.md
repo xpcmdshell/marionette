@@ -102,20 +102,26 @@ See [MCP setup and flags](docs/mcp.md).
 
 ## Use the Python SDK
 
-Open a `Runtime` for durable state and tool configuration, then open an explicit `Session` on your chosen executor. Borrow the session as a callable agent tool with `session.as_tool()`:
+Open a `Runtime` for durable state and tool configuration, then open an `AgentSession` on your chosen executor for serialized execution, explicit reset after timeouts, and ready-to-use agent instructions:
 
 ```python
 import asyncio
-from marionette import LocalPython, Runtime
+from marionette import LocalPython, Runtime, ToolConfig, tool
+
+
+@tool("ops")
+async def current_status(service: str) -> dict:
+    """Return current health for a service."""
+    return {"service": service, "state": "healthy"}
 
 
 async def main() -> None:
-    async with Runtime() as runtime:
-        async with runtime.session(executor=LocalPython()) as session:
-            python_tool = session.as_tool()
-            await python_tool(code="values = [10, 20, 30]")
-            result = await python_tool(code="sum(values)")
-            print(result["value"])  # 60
+    async with Runtime(tools=ToolConfig.local([current_status])) as runtime:
+        async with runtime.agent_session(executor=LocalPython()) as agent:
+            python_tool, reset_tool = agent.as_tools()
+            system_prompt_appendix = agent.instructions  # pass to your LLM
+            result = await python_tool(code='await tools.ops.current_status(service="api")')
+            print(result["value"])  # {'service': 'api', 'state': 'healthy'}
 
 
 asyncio.run(main())

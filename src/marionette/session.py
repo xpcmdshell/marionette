@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import math
 import weakref
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Self
@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from marionette.boundary import BoundaryContext, BoundaryRequest, BoundaryResult, call_boundary
 from marionette.executors._process import _finish_cleanup
-from marionette.results import ErrorInfo, RunEvent, RunResult, collect_events
+from marionette.results import ErrorInfo, RunEvent, RunResult, RunStream
 from marionette.services import Tools
 from marionette.wire import EncodeError, decode_message, encode_message
 
@@ -253,13 +253,13 @@ class Session:
         await self.close()
 
     async def run(self, code: str, *, timeout: float | None = None) -> RunResult:
-        async with self.stream(code, timeout=timeout) as events:
-            return collect_events([event async for event in events])
+        async with self.stream(code, timeout=timeout) as stream:
+            async for _ in stream:
+                pass
+        return stream.result
 
     @asynccontextmanager
-    async def stream(
-        self, code: str, *, timeout: float | None = None
-    ) -> AsyncGenerator[AsyncIterator[RunEvent]]:
+    async def stream(self, code: str, *, timeout: float | None = None) -> AsyncGenerator[RunStream]:
         if not self.is_running:
             raise SessionClosedError("Session is not running; open a new session")
         if self._active is not None:
@@ -291,7 +291,7 @@ class Session:
             if not task.cancelled():
                 await task
 
-        events = iterate()
+        events = RunStream(iterate())
         try:
             yield events
         finally:

@@ -7,8 +7,7 @@ from threading import Lock
 from typing import Any
 from uuid import uuid4
 
-from marionette.boundary import BoundaryContext, BoundaryNext, BoundaryRequest, BoundaryResult
-from marionette.tools import ToolContext, ToolRequest, ToolResult
+from marionette.boundary import BoundaryRequest
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,98 +117,75 @@ class AuditLog:
             return [dict(entry) for entry in self._entries]
 
 
-Policy = Callable[[ToolRequest, ToolContext], PolicyDecision]
-ToolNext = Callable[[ToolRequest, ToolContext], Awaitable[ToolResult]]
-BoundaryPolicy = Callable[[BoundaryRequest, BoundaryContext], PolicyDecision]
+Policy = Callable[[Any, Any], PolicyDecision]
 BoundaryRedactor = Callable[[BoundaryRequest], dict[str, Any]]
 
 
 def policy_middleware(
-    policy: Policy, *, audit_log: AuditLog
-) -> Callable[[ToolRequest, ToolContext, ToolNext], Awaitable[ToolResult]]:
-    async def middleware(
-        request: ToolRequest, context: ToolContext, call_next: ToolNext
-    ) -> ToolResult:
+    policy: Policy,
+    *,
+    audit_log: AuditLog | None = None,
+    redact_arguments: BoundaryRedactor | None = None,
+) -> Callable[[Any, Any, Any], Awaitable[Any]]:
+    """Enforce a policy on either Runtime boundary calls or local ToolConfig calls.
+
+    Attaching the returned middleware to ``Runtime(middleware=[...])`` guards
+    code, artifacts, workflows, deps, and local tools via ``BoundaryRequest``.
+    Attaching it to ``ToolConfig.local(..., middleware=[...])`` guards tool
+    invocations via ``ToolRequest``.
+    """
+
+    def record(
+        kind: str,
+        request: Any,
+        context: Any,
+        decision: PolicyDecision,
+        *,
+        error: BaseException | None = None,
+        arguments: dict[str, Any] | None = None,
+    ) -> None:
+        if audit_log is not None:
+            audit_log.record(
+                kind=kind,
+                request=request,
+                context=context,
+                decision=decision,
+                error=error,
+                arguments=arguments,
+            )
+
+    async def middleware(request: Any, context: Any, call_next: Any) -> Any:
+        is_boundary = isinstance(request, BoundaryRequest)
+        prefix = "boundary" if is_boundary else "tool"
+        arguments = (
+            dict(request.arguments if redact_arguments is None else redact_arguments(request))
+            if is_boundary
+            else None
+        )
         decision = policy(request, context)
         if not decision.allowed:
-            audit_log.record(
-                kind="tool.policy.denied", request=request, context=context, decision=decision
-            )
+            record(f"{prefix}.policy.denied", request, context, decision, arguments=arguments)
+            if is_boundary:
+                raise BoundaryPolicyDeniedError(
+                    action=request.name, request_id=request.request_id, decision=decision
+                )
             raise PolicyDeniedError(
                 tool=request.name, request_id=request.request_id, decision=decision
             )
-        audit_log.record(
-            kind="tool.policy.allowed", request=request, context=context, decision=decision
-        )
+        record(f"{prefix}.policy.allowed", request, context, decision, arguments=arguments)
         try:
             result = await call_next(request, context)
         except Exception as exc:
-            audit_log.record(
-                kind="tool.call.failed",
-                request=request,
-                context=context,
-                decision=decision,
+            record(
+                f"{prefix}.call.failed",
+                request,
+                context,
+                decision,
                 error=exc,
+                arguments=arguments,
             )
             raise
-        audit_log.record(
-            kind="tool.call.completed", request=request, context=context, decision=decision
-        )
-        return result
-
-    return middleware
-
-
-def boundary_policy_middleware(
-    policy: BoundaryPolicy,
-    *,
-    audit_log: AuditLog,
-    redact_arguments: BoundaryRedactor | None = None,
-) -> Callable[[BoundaryRequest, BoundaryContext, BoundaryNext], Awaitable[BoundaryResult]]:
-    def audit_arguments(request: BoundaryRequest) -> dict[str, Any]:
-        return dict(request.arguments if redact_arguments is None else redact_arguments(request))
-
-    async def middleware(
-        request: BoundaryRequest, context: BoundaryContext, call_next: BoundaryNext
-    ) -> BoundaryResult:
-        decision = policy(request, context)
-        if not decision.allowed:
-            audit_log.record(
-                kind="boundary.policy.denied",
-                request=request,
-                context=context,
-                decision=decision,
-                arguments=audit_arguments(request),
-            )
-            raise BoundaryPolicyDeniedError(
-                action=request.name, request_id=request.request_id, decision=decision
-            )
-        audit_log.record(
-            kind="boundary.policy.allowed",
-            request=request,
-            context=context,
-            decision=decision,
-            arguments=audit_arguments(request),
-        )
-        try:
-            result = await call_next(request, context)
-        except Exception as exc:
-            audit_log.record(
-                kind="boundary.call.failed",
-                request=request,
-                context=context,
-                decision=decision,
-                error=exc,
-                arguments=audit_arguments(request),
-            )
-            raise
-        audit_log.record(
-            kind="boundary.call.completed",
-            request=request,
-            context=context,
-            decision=decision,
-            arguments=audit_arguments(request),
-        )
+        record(f"{prefix}.call.completed", request, context, decision, arguments=arguments)
         return result
 
     return middleware

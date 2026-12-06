@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from marionette import LocalPython, MCPToolProvider, Runtime, ToolConfig, load_tool_providers
+from marionette import LocalPython, MCPToolProvider, Runtime, ToolConfig
+from marionette.tools import load_tool_providers
 
 
 def _free_port() -> int:

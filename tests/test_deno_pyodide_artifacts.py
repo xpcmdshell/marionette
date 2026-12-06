@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from marionette import FileArtifactStore, Pyodide, Runtime
+from marionette import Pyodide, Runtime
+from marionette.artifacts import FileArtifactStore
 
 
 @pytest.mark.asyncio

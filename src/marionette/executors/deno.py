@@ -25,7 +25,7 @@ class Pyodide:
     tool_host: ClassVar[Literal["application"]] = "application"
 
     deno_executable: str = "deno"
-    deno_dir: Path | None = None
+    deno_dir: Path | str | None = None
     sandbox: Sandbox = field(default_factory=Sandbox.locked)
     startup_timeout: float = 120.0
 

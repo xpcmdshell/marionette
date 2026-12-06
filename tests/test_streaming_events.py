@@ -231,7 +231,7 @@ async def test_early_stream_context_exit_cancels_and_retires_session(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_raise_for_status_returns_none_on_success_and_preserves_full_result_on_failure(
+async def test_raise_for_status_returns_self_on_success_and_preserves_full_result_on_failure(
     tmp_path: Path,
 ) -> None:
     runtime = Runtime()
@@ -241,7 +241,7 @@ async def test_raise_for_status_returns_none_on_success_and_preserves_full_resul
             executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
         ) as session:
             ok = await session.run("6 * 7", timeout=10.0)
-            assert ok.raise_for_status() is None
+            assert ok.raise_for_status() is ok
 
             failed = await session.run("1 / 0", timeout=10.0)
             with pytest.raises(RunError) as excinfo:

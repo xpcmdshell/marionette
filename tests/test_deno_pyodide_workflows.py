@@ -4,16 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from marionette import (
-    FileWorkflowStore,
-    MemoryArtifactStore,
-    MemoryWorkflowStore,
-    Pyodide,
-    PythonToolProvider,
-    Runtime,
-    ToolConfig,
-    WorkflowLibrary,
-)
+from marionette import Pyodide, PythonToolProvider, Runtime, ToolConfig
+from marionette.artifacts import MemoryArtifactStore
+from marionette.workflows import FileWorkflowStore, MemoryWorkflowStore, WorkflowLibrary
 
 
 def uppercase(text: str) -> str:

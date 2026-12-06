@@ -67,16 +67,30 @@ Inside guest code, a final expression becomes `value`, while `print()` output is
 
 ## Borrow a session as an agent tool
 
-Use `session.as_tool()` to hand a session to an agent framework. `RemoteSession.as_tool()` works the same way for hosted runtimes. The borrowed `CodeExecutionTool`:
+For agent loops that need serialized calls, a built-in `reset_session` tool after timeouts, and a ready-to-append system prompt guide, open an `AgentSession` via `runtime.agent_session(executor=...)` (or `client.agent_session()` for hosted runtimes):
+
+```python
+async with runtime.agent_session(executor=LocalPython(), timeout=120.0) as agent:
+    python_tool, reset_tool = agent.as_tools()
+    prompt_guide = agent.instructions  # append to your agent's system prompt
+    payload = await python_tool(code="await tools.ops.current_status(service='api')")
+```
+
+`AgentSession` still retires the underlying interpreter on timeout rather than silently resetting state; callers or agents call `await agent.reset()` or `await reset_tool()` explicitly to start a fresh interpreter.
+
+To borrow a single unmanaged session directly instead, use `session.as_tool()` (or `RemoteSession.as_tool()`). The borrowed `CodeExecutionTool`:
 
 - Accepts only `code` in its input schema. The deadline is a host property: one timeout for every call, `60.0` seconds by default, and it must be a finite positive number. Agent input cannot extend it.
 - Returns a compact serialized result containing `status`, `value`, `stdout`, `stderr`, and `error`. Pass `include_events=True` when the caller needs the event log. Host code can produce the same payload with `marionette.agent_tool.serialize_run_result(result, include_events=True)`.
+- Exposes `tool.instructions` (and standalone `marionette.agent_instructions(tool_name=..., reset_tool_name=...)`) for embedding Marionette's namespace guide in your agent's prompt.
 - Never owns the session. Closing the session invalidates every borrowed tool. A call that exhausts the deadline retires the session like any other timeout, so the host must open a new session before making more tool calls.
 
 ```python
 python_tool = session.as_tool(name="marionette_python", timeout=120.0)
 payload = await python_tool(code="await tools.ops.current_status(service='api')")
 ```
+
+When streaming execution with `async with session.stream(code) as stream:`, iterate `RunEvent` objects with `async for event in stream:` and read the completed `RunResult` from `stream.result` once iteration finishes. `result.raise_for_status()` returns `result` on success, so `(await session.run("1 + 1")).raise_for_status().value` chains directly.
 
 ## Concurrency and async cleanup
 

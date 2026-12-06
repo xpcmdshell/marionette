@@ -15,7 +15,7 @@ from websockets.exceptions import ConnectionClosed
 
 from marionette.executors._process import _finish_cleanup
 from marionette.guest import decode_wire, encode_wire
-from marionette.results import RunEvent, RunResult, collect_events
+from marionette.results import RunEvent, RunResult, RunStream
 from marionette.services import Tools, make_services
 from marionette.session import SessionBusyError, SessionClosedError
 
@@ -112,6 +112,27 @@ class RuntimeClient:
 
     def session(self, *, timeout: float | None = None, sync_deps: bool = True) -> RemoteSession:
         return RemoteSession(self, timeout=timeout, sync_deps=sync_deps)
+
+    def agent_session(
+        self,
+        *,
+        timeout: float = 60.0,
+        include_events: bool = False,
+        tool_name: str = "python_code",
+        tool_description: str | None = None,
+        reset_tool_name: str = "reset_session",
+    ) -> Any:
+        """Configure a serialized, resettable remote session handle with agent tool adapters."""
+        from marionette.agent_tool import AgentSession
+
+        return AgentSession(
+            self,
+            timeout=timeout,
+            include_events=include_events,
+            tool_name=tool_name,
+            tool_description=tool_description,
+            reset_tool_name=reset_tool_name,
+        )
 
     async def call(
         self,
@@ -272,11 +293,10 @@ class RemoteSession:
             self._state = "closed"
 
     async def run(self, code: str, *, timeout: float | None = None) -> RunResult:
-        events: list[RunEvent] = []
         async with self.stream(code, timeout=timeout) as stream:
-            async for event in stream:
-                events.append(event)
-        return collect_events(events)
+            async for _ in stream:
+                pass
+        return stream.result
 
     def _decode_stream_event(self, message: dict[str, Any]) -> tuple[RunEvent, bool]:
         kind = message.get("type")
@@ -307,9 +327,7 @@ class RemoteSession:
         raise RemoteRuntimeError(f"Unexpected stream message: {message!r}")
 
     @asynccontextmanager
-    async def stream(
-        self, code: str, *, timeout: float | None = None
-    ) -> AsyncGenerator[AsyncIterator[RunEvent]]:
+    async def stream(self, code: str, *, timeout: float | None = None) -> AsyncGenerator[RunStream]:
         if not self.is_running:
             raise SessionClosedError("Remote session is not running; open a new session")
         if self._active:
@@ -340,7 +358,7 @@ class RemoteSession:
                     if finished:
                         return
 
-            yield events()
+            yield RunStream(events())
         finally:
             if not finished and self.is_running:
                 with contextlib.suppress(Exception):

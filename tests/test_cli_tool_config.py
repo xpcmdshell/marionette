@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from marionette import LocalPython, Runtime, ToolConfig, load_tool_providers
+from marionette import LocalPython, Runtime, ToolConfig
+from marionette.tools import load_tool_providers
 
 
 @pytest.mark.asyncio

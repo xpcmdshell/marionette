@@ -1,6 +1,6 @@
 # Marionette: getting started
 
-Marionette runs Python in a persistent interpreter. Send Python source to `run_code`. Variables, imports, and functions survive between calls in the same session. Top-level `await` is supported.
+Marionette runs Python in a persistent interpreter. Send Python source to `{tool_name}`. Variables, imports, and functions survive between calls in the same session. Top-level `await` is supported.
 
 ```python
 values = [10, 20, 30]
@@ -26,7 +26,7 @@ Discover relevant capabilities before calling them:
 await tools.search("release")
 ```
 
-Use `await tools.list()` to list namespaces and callables. Discovery describes the available tools and their inputs. These are **host tools callable from Python**, not Marionette’s MCP endpoints. An empty list means no host tools are configured.
+Use `await tools.list()` to list namespaces and callables. Discovery describes the available tools and their inputs. These are **host tools callable from Python** inside the interpreter. An empty list means no host tools are configured.
 
 Call a discovered tool by its name and arguments:
 
@@ -115,9 +115,6 @@ not a sandbox. A remote host controls whether dependency changes are permitted.
 
 - Check the execution result’s `status` and `error`. Ordinary Python exceptions do not reset the interpreter; earlier mutations or side effects may already have happened.
 - Host-enforced timeouts retire the session. Do not assume its variables survive or that
-  retrying restores them. MCP clients can call `reset_session` after a timeout, or for a
-  deliberate reset, to close the old session and start a fresh interpreter; variables
-  and imports are lost, while persisted artifacts and workflows remain. For Microsandbox, Modal,
-  and Sprite, reset also replaces the VM/container, native tool processes, and guest disk.
+  retrying restores them. {reset_guidance}
 - Await asynchronous work before finishing a call. Do not rely on background tasks continuing between executions.
 - Tool calls and artifact writes are not rolled back when later code fails. Check existing state before retrying operations with side effects.

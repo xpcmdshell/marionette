@@ -5,14 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from marionette import (
-    FileArtifactStore,
-    FileStorage,
-    LocalPython,
-    PythonToolProvider,
-    Runtime,
-    ToolConfig,
-)
+from marionette import FileStorage, LocalPython, PythonToolProvider, Runtime, ToolConfig
+from marionette.artifacts import FileArtifactStore
 
 
 def write_workspace(base: Path) -> None:

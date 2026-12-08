@@ -28,6 +28,7 @@ from marionette.executors import (
     SpritePython,
 )
 from marionette.mcp_server import create_mcp_server
+from marionette.pool import SessionPool
 from marionette.production import (
     AuditLog,
     AuditSink,
@@ -61,6 +62,7 @@ from marionette.tools import (
     ToolProvider,
     tool,
 )
+from marionette.workflows import LayeredWorkflowStore
 
 # Standard library-logging convention: emit nothing unless the host configures handlers.
 logging.getLogger(__name__).addHandler(logging.NullHandler())
@@ -84,6 +86,7 @@ __all__ = [
     "HTTPEndpoint",
     "HTTPToolProvider",
     "JsonlAuditSink",
+    "LayeredWorkflowStore",
     "LocalPython",
     "LoggingAuditSink",
     "MCPToolProvider",
@@ -113,6 +116,7 @@ __all__ = [
     "Session",
     "SessionBusyError",
     "SessionClosedError",
+    "SessionPool",
     "SpritePython",
     "Storage",
     "ToolConfig",

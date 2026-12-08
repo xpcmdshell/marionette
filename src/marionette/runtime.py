@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import glob
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 from uuid import uuid4
@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from marionette.agent_tool import AgentSession, OutputBudget
     from marionette.config import ConfiguredRuntime
     from marionette.executors.base import Executor
+    from marionette.pool import SessionPool
     from marionette.session import Session
 
 
@@ -235,6 +236,29 @@ class Runtime:
             reset_tool_name=reset_tool_name,
             context=context,
             output_budget=output_budget,
+        )
+
+    def session_pool(
+        self,
+        *,
+        executor_factory: Callable[[], Executor],
+        min_warm: int = 1,
+        max_warm: int | None = None,
+        idle_ttl: float | None = None,
+        timeout: float | None = None,
+        sync_deps: bool = True,
+    ) -> SessionPool:
+        """Create a warm pool of pristine, single-use sessions."""
+        from marionette.pool import SessionPool
+
+        return SessionPool(
+            self,
+            executor_factory=executor_factory,
+            min_warm=min_warm,
+            max_warm=max_warm,
+            idle_ttl=idle_ttl,
+            timeout=timeout,
+            sync_deps=sync_deps,
         )
 
     def _validate_executor(self, executor: Executor) -> None:

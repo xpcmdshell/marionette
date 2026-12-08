@@ -110,6 +110,23 @@ When a field exceeds its budget, Marionette saves the full payload as a durable 
 
 Use a declarative `marionette.toml` manifest to share workspace storage, explicit `[executor]`, `[sandbox]` path grants, `[tools]`, `[deps]`, `[policy]` rules/budgets/audit sinks, and `[output_budget]` across Python code (`Runtime.from_config("marionette.toml")`), `marionette-mcp --config marionette.toml`, and `marionette-satellite serve --config marionette.toml`. Strings support strict `${ENV_VAR}` expansion and fail closed if a referenced environment variable is unset.
 
+### Pre-warm pristine sessions with `SessionPool`
+
+For interactive applications where venv/Pyodide/VM startup adds unwanted first-turn latency, use `runtime.session_pool(executor_factory=..., min_warm=1, max_warm=4, idle_ttl=300)`:
+
+```python
+async with runtime.session_pool(
+    executor_factory=lambda: Pyodide(),
+    min_warm=2,
+    max_warm=4,
+    idle_ttl=300,
+) as pool:
+    async with pool.acquire(context={"user_id": "alice"}) as session:
+        result = (await session.run("1 + 1")).raise_for_status()
+```
+
+`SessionPool` only holds pristine, never-executed sessions, binds the caller's `context` once before first execution, destroys every claimed session on exit (never returning used state to the pool), and reclaims all idle warm sessions when closed.
+
 ## Concurrency and async cleanup
 
 Both native Python and Pyodide support guest-side `asyncio.gather`, `TaskGroup`, async context managers, and async generators. Concurrent tasks can call tools and invoke workflows within a single execution; the one-active-execution rule does not serialize those calls.

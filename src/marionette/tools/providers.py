@@ -2,17 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fnmatch
 import inspect
 import json
+import keyword
 import os
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any
+from pathlib import Path
+from typing import Annotated, Any, get_args, get_origin, get_type_hints
 from urllib.parse import quote, urlencode
 
 import httpx
+import yaml
 
 from marionette.executors._process import _terminate_process
 from marionette.tools.registry import ToolContext, ToolProvider, ToolRequest, ToolResult, ToolSpec
@@ -22,6 +26,70 @@ def _format_annotation(annotation: Any) -> str:
     if isinstance(annotation, str):
         return annotation
     return inspect.formatannotation(annotation)
+
+
+def _resolve_annotation(raw_hint: Any, *, globalns: dict[str, Any], localns: dict[str, Any]) -> Any:
+    if not isinstance(raw_hint, str):
+        return raw_hint
+    try:
+        return eval(raw_hint, globalns, localns)
+    except Exception:
+        return None
+
+
+def _extract_parameter_docs(
+    function: Callable[..., Any], parameter_names: Sequence[str]
+) -> dict[str, Any]:
+    """Extract descriptions from Annotated[...] and JSON schemas from Pydantic-like models."""
+    globalns = getattr(function, "__globals__", None)
+    localns: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        localns = dict(inspect.getclosurevars(function).nonlocals)
+    try:
+        hints: dict[str, Any] = dict(
+            get_type_hints(function, globalns, localns, include_extras=True)
+        )
+    except Exception:
+        target = function if inspect.isroutine(function) else type(function).__call__
+        fallback_globals = (
+            globalns if globalns is not None else (getattr(target, "__globals__", None) or {})
+        )
+        raw = getattr(function, "__annotations__", None)
+        if raw is None:
+            raw = getattr(target, "__annotations__", None) or {}
+        hints = {
+            name: _resolve_annotation(raw[name], globalns=fallback_globals, localns=localns)
+            for name in parameter_names
+            if name in raw
+        }
+    docs: dict[str, Any] = {}
+    for name in parameter_names:
+        hint = hints.get(name)
+        if hint is None:
+            continue
+        entry: dict[str, Any] = {}
+        base_type = hint
+        if get_origin(hint) is Annotated:
+            args = get_args(hint)
+            if args:
+                base_type = args[0]
+                for extra in args[1:]:
+                    if isinstance(extra, str) and extra.strip():
+                        entry.setdefault("description", extra.strip())
+                    else:
+                        desc = getattr(extra, "description", None)
+                        if isinstance(desc, str) and desc.strip():
+                            entry.setdefault("description", desc.strip())
+        # Duck-type Pydantic BaseModel (v2) without adding pydantic as a core dependency.
+        schema_fn = getattr(base_type, "model_json_schema", None)
+        if callable(schema_fn):
+            with contextlib.suppress(Exception):
+                schema = schema_fn()
+                if isinstance(schema, Mapping):
+                    entry["schema"] = dict(schema)
+        if entry:
+            docs[name] = entry
+    return docs
 
 
 def _format_signature(signature: inspect.Signature) -> str:
@@ -262,6 +330,7 @@ class PythonToolProvider:
             tags=_merge_tags(self.tags, extra_tags),
             namespace_description=self.description,
             signature=_format_signature(signature),
+            parameter_docs=_extract_parameter_docs(function, parameters),
         )
 
 
@@ -446,9 +515,9 @@ class HTTPToolProvider:
             if location == "path":
                 continue
             if location == "query":
-                query_params[key] = arguments[key]
+                query_params[str(spec.get("name") or key)] = arguments[key]
             elif location == "body":
-                body_params[key] = arguments[key]
+                body_params[str(spec.get("name") or key)] = arguments[key]
             elif location == "header":
                 headers[str(spec.get("header") or key)] = str(arguments[key])
             else:
@@ -517,6 +586,292 @@ class HTTPToolProvider:
         if query_params:
             url += "?" + urlencode(query_params, doseq=True)
         return url
+
+    @classmethod
+    def from_openapi(
+        cls,
+        namespace: str,
+        spec: Mapping[str, Any] | str | Path,
+        *,
+        base_url: str | None = None,
+        include: Sequence[str] = (),
+        exclude: Sequence[str] = (),
+        read_only: bool = False,
+        allow_all: bool = False,
+        operation_names: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        auth: HTTPAuthResolver | None = None,
+        description: str = "",
+        timeout: float = 30.0,
+        tags: Sequence[str] = ("http", "openapi"),
+    ) -> HTTPToolProvider:
+        """Build an HTTPToolProvider from an OpenAPI 3.x specification dict, file, or URL.
+
+        Requires at least one of ``include``, ``read_only=True``, or ``allow_all=True``
+        so large APIs are not accidentally exposed wholesale.
+        """
+        if isinstance(include, (str, bytes)) or not isinstance(include, Sequence):
+            raise TypeError("include must be a sequence of route patterns like 'GET /items/*'")
+        if isinstance(exclude, (str, bytes)) or not isinstance(exclude, Sequence):
+            raise TypeError("exclude must be a sequence of route patterns like 'DELETE *'")
+        if not include and not read_only and not allow_all:
+            raise ValueError(
+                "HTTPToolProvider.from_openapi requires include=[...], read_only=True, "
+                "or explicit allow_all=True to avoid exposing an entire OpenAPI spec accidentally"
+            )
+
+        document = _load_openapi_document(spec, timeout=timeout)
+        resolved_base = base_url
+        if resolved_base is None:
+            servers = document.get("servers")
+            if isinstance(servers, list) and servers and isinstance(servers[0], Mapping):
+                resolved_base = str(servers[0].get("url") or "").strip() or None
+        if not resolved_base:
+            raise ValueError(
+                "base_url is required when the OpenAPI spec does not define servers[0].url"
+            )
+
+        raw_info = document.get("info")
+        info = raw_info if isinstance(raw_info, Mapping) else {}
+        resolved_description = description or str(
+            info.get("description") or info.get("title") or ""
+        )
+        name_overrides = dict(operation_names or {})
+        paths = document.get("paths")
+        if not isinstance(paths, Mapping):
+            raise ValueError("OpenAPI spec must define a 'paths' mapping")
+
+        http_methods = ("get", "head", "post", "put", "patch", "delete")
+        endpoints: list[HTTPEndpoint] = []
+        seen_names: set[str] = set()
+        for route_path, raw_item in paths.items():
+            if not isinstance(route_path, str) or not isinstance(raw_item, Mapping):
+                continue
+            path_item = _resolve_openapi_ref(document, raw_item)
+            if not isinstance(path_item, Mapping):
+                continue
+            path_level_params = path_item.get("parameters") or []
+            for method in http_methods:
+                raw_op = path_item.get(method)
+                if not isinstance(raw_op, Mapping):
+                    continue
+                upper = method.upper()
+                if read_only and upper not in {"GET", "HEAD"}:
+                    continue
+                route_key = f"{upper} {route_path}"
+                if include and not any(
+                    fnmatch.fnmatchcase(route_key, pattern) for pattern in include
+                ):
+                    continue
+                if exclude and any(fnmatch.fnmatchcase(route_key, pattern) for pattern in exclude):
+                    continue
+
+                op = _resolve_openapi_ref(document, raw_op)
+                if not isinstance(op, Mapping):
+                    continue
+                op_id = str(op.get("operationId") or "").strip()
+                raw_name = (
+                    name_overrides.get(route_key)
+                    or (name_overrides.get(op_id) if op_id else None)
+                    or op_id
+                    or f"{method}_{route_path}"
+                )
+                endpoint_name = _normalize_openapi_identifier(raw_name, avoid=("list",))
+                if endpoint_name in seen_names:
+                    raise ValueError(
+                        f"Duplicate OpenAPI endpoint name {endpoint_name!r} for {route_key}; "
+                        "pass operation_names={...} to disambiguate"
+                    )
+                seen_names.add(endpoint_name)
+                endpoints.append(
+                    _openapi_operation_to_endpoint(
+                        document=document,
+                        name=endpoint_name,
+                        method=upper,
+                        route_path=route_path,
+                        path_params=path_level_params,
+                        operation=op,
+                    )
+                )
+
+        if not endpoints:
+            raise ValueError(
+                "No OpenAPI operations matched the configured include/exclude/read_only filters"
+            )
+        return cls(
+            namespace=namespace,
+            base_url=resolved_base,
+            endpoints=endpoints,
+            description=resolved_description,
+            headers=headers,
+            auth=auth,
+            timeout=timeout,
+            tags=tags,
+        )
+
+
+def _load_openapi_document(
+    spec: Mapping[str, Any] | str | Path, *, timeout: float
+) -> Mapping[str, Any]:
+    if isinstance(spec, Mapping):
+        return spec
+    if isinstance(spec, str) and spec.startswith(("http://", "https://")):
+        response = httpx.get(spec, timeout=timeout, follow_redirects=True)
+        response.raise_for_status()
+        raw_text = response.text
+    else:
+        path = Path(spec).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"OpenAPI spec file not found: {path}")
+        raw_text = path.read_text(encoding="utf-8")
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError:
+        parsed = yaml.safe_load(raw_text)
+    if not isinstance(parsed, Mapping):
+        raise ValueError("OpenAPI specification must decode to a mapping object")
+    return parsed
+
+
+def _resolve_openapi_ref(
+    document: Mapping[str, Any], value: Any, *, seen: frozenset[str] = frozenset()
+) -> Any:
+    if not isinstance(value, Mapping):
+        return value
+    ref = value.get("$ref")
+    if not isinstance(ref, str):
+        return value
+    if not ref.startswith("#/"):
+        raise ValueError(f"Only local OpenAPI $ref pointers (#/...) are supported, got {ref!r}")
+    if ref in seen:
+        return {}
+    current: Any = document
+    for raw_part in ref[2:].split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(current, Mapping) or part not in current:
+            raise ValueError(f"Unresolvable OpenAPI $ref: {ref!r}")
+        current = current[part]
+    return _resolve_openapi_ref(document, current, seen=seen | {ref})
+
+
+def _normalize_openapi_identifier(raw: str, *, avoid: Sequence[str] = ()) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]+", "_", raw.strip()).strip("_")
+    if not cleaned:
+        raise ValueError(f"Cannot derive a valid Python identifier from {raw!r}")
+    if cleaned[0].isdigit():
+        cleaned = f"op_{cleaned}"
+    while keyword.iskeyword(cleaned) or cleaned in avoid or cleaned.startswith("_"):
+        cleaned = cleaned.lstrip("_") or "param"
+        if keyword.iskeyword(cleaned) or cleaned in avoid:
+            cleaned = f"{cleaned}_"
+    return cleaned
+
+
+def _openapi_operation_to_endpoint(
+    *,
+    document: Mapping[str, Any],
+    name: str,
+    method: str,
+    route_path: str,
+    path_params: Sequence[Any],
+    operation: Mapping[str, Any],
+) -> HTTPEndpoint:
+    param_config: dict[str, dict[str, Any]] = {}
+    ordered_params: list[str] = []
+    required_params: list[str] = []
+    resolved_path = route_path
+
+    def allocate_param_name(candidate: str, *, location: str) -> str:
+        if candidate not in param_config:
+            return candidate
+        disambiguated = _normalize_openapi_identifier(f"{location}_{candidate}", avoid=("self",))
+        suffix = 2
+        while disambiguated in param_config:
+            disambiguated = f"{location}_{candidate}_{suffix}"
+            suffix += 1
+        return disambiguated
+
+    def add_param(
+        param_name: str,
+        *,
+        location: str,
+        required: bool,
+        wire_name: str,
+        header_name: str | None = None,
+    ) -> str:
+        final_name = allocate_param_name(param_name, location=location)
+        ordered_params.append(final_name)
+        spec_entry: dict[str, Any] = {"in": location}
+        if header_name is not None:
+            spec_entry["header"] = header_name
+        elif location in {"query", "body"} and wire_name != final_name:
+            spec_entry["name"] = wire_name
+        param_config[final_name] = spec_entry
+        if required and final_name not in required_params:
+            required_params.append(final_name)
+        return final_name
+
+    combined = [*path_params, *(operation.get("parameters") or ())]
+    for raw_param in combined:
+        param = _resolve_openapi_ref(document, raw_param)
+        if not isinstance(param, Mapping):
+            continue
+        location = str(param.get("in") or "")
+        if location not in {"path", "query", "header"}:
+            continue
+        wire_name = str(param.get("name") or "").strip()
+        if not wire_name:
+            continue
+        py_name = _normalize_openapi_identifier(wire_name, avoid=("self",))
+        is_required = location == "path" or bool(param.get("required", False))
+        final_name = add_param(
+            py_name,
+            location=location,
+            required=is_required,
+            wire_name=wire_name,
+            header_name=wire_name if location == "header" else None,
+        )
+        if location == "path" and final_name != wire_name:
+            resolved_path = resolved_path.replace("{" + wire_name + "}", "{" + final_name + "}")
+
+    raw_body = operation.get("requestBody")
+    if isinstance(raw_body, Mapping):
+        body = _resolve_openapi_ref(document, raw_body)
+        body_is_required = bool(body.get("required", False)) if isinstance(body, Mapping) else False
+        content = body.get("content") if isinstance(body, Mapping) else None
+        if isinstance(content, Mapping):
+            json_media = content.get("application/json")
+            if isinstance(json_media, Mapping):
+                schema = _resolve_openapi_ref(document, json_media.get("schema"))
+                if isinstance(schema, Mapping):
+                    body_required = set(schema.get("required") or ()) if body_is_required else set()
+                    properties = schema.get("properties")
+                    if isinstance(properties, Mapping):
+                        for prop_name in properties:
+                            if not isinstance(prop_name, str) or not prop_name.strip():
+                                continue
+                            py_name = _normalize_openapi_identifier(prop_name, avoid=("self",))
+                            add_param(
+                                py_name,
+                                location="body",
+                                required=prop_name in body_required,
+                                wire_name=prop_name,
+                            )
+
+    op_tags = tuple(
+        str(tag) for tag in (operation.get("tags") or ()) if isinstance(tag, str) and tag.strip()
+    )
+    summary = str(operation.get("summary") or operation.get("description") or "").strip()
+    return HTTPEndpoint(
+        name=name,
+        method=method,
+        path=resolved_path,
+        description=summary,
+        parameters=tuple(ordered_params),
+        required=tuple(required_params),
+        tags=_merge_tags(("http", "openapi"), op_tags),
+        param_config=param_config,
+    )
 
 
 class MCPToolProvider:

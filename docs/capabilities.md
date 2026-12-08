@@ -52,8 +52,26 @@ use `PythonToolProvider("ops", description="...", tags=(...))` with `@provider.t
 sequence/mapping of functions.
 
 Python function type annotations and defaults are preserved in `signature` metadata when
-agents inspect `await tools.list()` or `await tools.search(...)`. `ToolConfig.local`
-accepts `@tool` functions alongside Python, CLI, HTTP, and MCP providers and optional
+agents inspect `await tools.list()` or `await tools.search(...)`. Descriptions attached via
+`typing.Annotated[str, "Customer ID"]` (or Pydantic `Field(description=...)`) and Pydantic
+`BaseModel` parameter schemas are also surfaced in `parameter_docs`.
+
+To onboard an existing HTTP API from an OpenAPI 3.x spec (dict, local JSON/YAML file, or URL),
+use `HTTPToolProvider.from_openapi(...)` with explicit route filtering (`include=[...]` or
+`read_only=True`):
+
+```python
+from marionette import HTTPToolProvider
+
+billing = HTTPToolProvider.from_openapi(
+    "billing",
+    "https://api.internal/openapi.json",
+    include=["GET /invoices/*", "POST /invoices"],
+    auth=resolve_billing_headers,
+)
+```
+
+`ToolConfig.local` accepts `@tool` functions alongside Python, CLI, HTTP, and MCP providers and optional
 `middleware=[...]`. It keeps these Python objects in the application process and works with
 `LocalPython` and local `Pyodide`. See the [Python tool example](getting-started.md#add-a-python-tool-and-dependencies)
 for calling the same tool from an agent script.
@@ -288,6 +306,27 @@ runtime = Runtime(workflows=library)
 ```
 
 `FileStorage` and `RedisStorage` also provide durable vector stores via `storage.vector_store()`.
+
+## Promote approved workflows and invoke deterministically
+
+To keep human-reviewed workflows read-only while letting agents iterate on drafts, combine two
+`WorkflowStore` instances with `LayeredWorkflowStore(base=approved_store, overlay=draft_store)`:
+
+```python
+from marionette import LayeredWorkflowStore, Runtime
+from marionette.workflows import FileWorkflowStore, WorkflowLibrary
+
+store = LayeredWorkflowStore(
+    base=FileWorkflowStore("./approved-workflows"),  # read-only, Git-managed
+    overlay=FileWorkflowStore("./draft-workflows"),  # writable by agents
+)
+runtime = Runtime(workflows=WorkflowLibrary(store=store))
+```
+
+Base workflows are tagged `provenance["tier"] == "approved"` and reject agent updates or deletes
+with `PermissionError`. To execute any workflow deterministically from application code, CI, or
+cron without an LLM in the loop, call `await session.invoke_workflow("name", **kwargs)` (supported
+on both `Session` and `RemoteSession`).
 
 ## Apply policy, approvals, budgets, and audit sinks
 

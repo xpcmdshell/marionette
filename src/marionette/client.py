@@ -18,7 +18,7 @@ from marionette.executors._process import _finish_cleanup
 from marionette.guest import decode_wire, encode_wire
 from marionette.results import RunEvent, RunResult, RunStream
 from marionette.services import Tools, make_services
-from marionette.session import SessionBusyError, SessionClosedError
+from marionette.session import SessionBusyError, SessionClosedError, _workflow_invoke_code
 
 
 class RemoteRuntimeError(RuntimeError):
@@ -312,6 +312,18 @@ class RemoteSession:
             async for _ in stream:
                 pass
         return stream.result
+
+    async def invoke_workflow(
+        self,
+        name: str,
+        arguments: Mapping[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> RunResult:
+        """Invoke a persisted workflow deterministically on the hosted satellite."""
+        merged = {**dict(arguments or {}), **kwargs}
+        return await self.run(_workflow_invoke_code(name, merged), timeout=timeout)
 
     def _decode_stream_event(self, message: dict[str, Any]) -> tuple[RunEvent, bool]:
         kind = message.get("type")

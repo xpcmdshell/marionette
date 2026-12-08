@@ -11,7 +11,7 @@ import shutil
 import time
 from collections.abc import Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar, Protocol, runtime_checkable
@@ -293,6 +293,116 @@ class FileWorkflowStore:
         if not metadata_path.exists():
             return {}
         return json.loads(metadata_path.read_text())
+
+
+class LayeredWorkflowStore:
+    """Combine a read-only approved base WorkflowStore with a writable draft overlay.
+
+    Base workflows cannot be overwritten, updated, or deleted through this store,
+    and shadow any overlay entry sharing the same name.
+    """
+
+    def __init__(self, *, base: WorkflowStore, overlay: WorkflowStore) -> None:
+        self.base = base
+        self.overlay = overlay
+
+    @staticmethod
+    def _tag(workflow: Workflow, *, tier: str, read_only: bool) -> Workflow:
+        provenance = {**(workflow.provenance or {}), "tier": tier, "read_only": read_only}
+        return replace(workflow, provenance=provenance)
+
+    def _reject_if_in_base(self, name: str) -> None:
+        if self.base.load(name) is not None:
+            raise PermissionError(
+                f"Workflow {name!r} is read-only in the approved base layer and cannot be modified"
+            )
+
+    def save(self, workflow: Workflow) -> None:
+        self._reject_if_in_base(workflow.name)
+        self.overlay.save(workflow)
+
+    def save_with_expected_version(self, workflow: Workflow, expected_version: int) -> None:
+        self._reject_if_in_base(workflow.name)
+        updater = getattr(self.overlay, "save_with_expected_version", None)
+        if callable(updater):
+            updater(workflow, expected_version)
+            return
+        current = self.overlay.load(workflow.name)
+        if current is None:
+            raise ValueError(f"Workflow not found: {workflow.name}")
+        if current.version != expected_version:
+            raise RuntimeError(
+                f"Cannot update workflow {workflow.name!r}: expected version {expected_version}, "
+                f"current version {current.version}"
+            )
+        self.overlay.save(workflow)
+
+    def replace(self, workflow: Workflow) -> None:
+        self._reject_if_in_base(workflow.name)
+        replacer = getattr(self.overlay, "replace", None)
+        if callable(replacer):
+            replacer(workflow)
+            return
+        self.overlay.delete(workflow.name)
+        self.overlay.save(workflow)
+
+    def load(self, name: str) -> Workflow | None:
+        approved = self.base.load(name)
+        if approved is not None:
+            return self._tag(approved, tier="approved", read_only=True)
+        draft = self.overlay.load(name)
+        if draft is not None:
+            return self._tag(draft, tier="draft", read_only=False)
+        return None
+
+    def load_version(self, name: str, version: int) -> Workflow | None:
+        base_loader = getattr(self.base, "load_version", None)
+        if self.base.load(name) is not None:
+            loaded = base_loader(name, version) if callable(base_loader) else self.base.load(name)
+            if isinstance(loaded, Workflow) and loaded.version == version:
+                return self._tag(loaded, tier="approved", read_only=True)
+            return None
+        overlay_loader = getattr(self.overlay, "load_version", None)
+        if callable(overlay_loader):
+            loaded = overlay_loader(name, version)
+            if isinstance(loaded, Workflow):
+                return self._tag(loaded, tier="draft", read_only=False)
+            return None
+        current = self.overlay.load(name)
+        if current is not None and current.version == version:
+            return self._tag(current, tier="draft", read_only=False)
+        return None
+
+    def history(self, name: str) -> builtins.list[Workflow]:
+        if self.base.load(name) is not None:
+            base_history = getattr(self.base, "history", None)
+            items = base_history(name) if callable(base_history) else [self.base.load(name)]
+            return [
+                self._tag(item, tier="approved", read_only=True)
+                for item in items
+                if isinstance(item, Workflow)
+            ]
+        overlay_history = getattr(self.overlay, "history", None)
+        if callable(overlay_history):
+            return [
+                self._tag(item, tier="draft", read_only=False)
+                for item in overlay_history(name)
+                if isinstance(item, Workflow)
+            ]
+        current = self.overlay.load(name)
+        return [] if current is None else [self._tag(current, tier="draft", read_only=False)]
+
+    def delete(self, name: str) -> bool:
+        self._reject_if_in_base(name)
+        return self.overlay.delete(name)
+
+    def list(self) -> builtins.list[Workflow]:
+        merged: dict[str, Workflow] = {}
+        for item in self.overlay.list():
+            merged[item.name] = self._tag(item, tier="draft", read_only=False)
+        for item in self.base.list():
+            merged[item.name] = self._tag(item, tier="approved", read_only=True)
+        return [merged[name] for name in sorted(merged)]
 
 
 @runtime_checkable

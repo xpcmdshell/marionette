@@ -129,6 +129,7 @@ class RuntimeClient:
         tool_description: str | None = None,
         reset_tool_name: str = "reset_session",
         context: Mapping[str, Any] | None = None,
+        output_budget: Any | None = None,
     ) -> Any:
         """Configure a serialized, resettable remote session handle with agent tool adapters."""
         from marionette.agent_tool import AgentSession
@@ -141,6 +142,7 @@ class RuntimeClient:
             tool_description=tool_description,
             reset_tool_name=reset_tool_name,
             context=context,
+            output_budget=output_budget,
         )
 
     async def call(
@@ -390,11 +392,17 @@ class RemoteSession:
         description: str | None = None,
         timeout: float = 60.0,
         include_events: bool = False,
+        output_budget: Any | None = None,
     ) -> Any:
         from marionette.agent_tool import CodeExecutionTool
 
         return CodeExecutionTool(
-            self, name=name, description=description, timeout=timeout, include_events=include_events
+            self,
+            name=name,
+            description=description,
+            timeout=timeout,
+            include_events=include_events,
+            output_budget=output_budget,
         )
 
 

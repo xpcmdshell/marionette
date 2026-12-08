@@ -82,6 +82,20 @@ On a satellite, paths refer to the satellite's execution host, not the connectin
 network and subprocess access denied. Explicit tools retain their native authority in either
 filesystem mode, so configure tool access separately.
 
+For scoped host directory access without opening the entire filesystem, stay in `fs="vfs"` and
+pass `read_paths` (read-only) and/or `write_paths` (read-write) on POSIX hosts:
+
+```python
+sandbox = Sandbox(
+    fs="vfs",
+    read_paths=["./datasets"],
+    write_paths=["./exports"],
+)
+```
+
+Deno enforces `--allow-read` / `--allow-write` at the runtime boundary and Pyodide mounts only
+those directories; writes to `read_paths` raise `PermissionError`.
+
 Real mode shares existing ordinary top-level directories, including `/tmp`, `/etc`, and workspace
 directories. It is intended for file handoff, not full native filesystem parity:
 

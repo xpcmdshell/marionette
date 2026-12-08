@@ -17,6 +17,7 @@ from marionette.cli._shared import (
     validate_executor_options,
     validate_startup_timeout,
 )
+from marionette.config import WorkspaceConfig
 from marionette.executors import ContainerRunPlan
 from marionette.executors.local import LocalPython
 from marionette.redis_storage import RedisStorage
@@ -64,6 +65,11 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     serve = subparsers.add_parser("serve", help="Run the authenticated satellite Runtime server.")
+    serve.add_argument(
+        "--config",
+        type=Path,
+        help="Path to a marionette.toml workspace manifest defining workspace, executor, tools, and policy.",
+    )
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8080)
     serve.add_argument(
@@ -114,15 +120,53 @@ def build_parser() -> argparse.ArgumentParser:
 
 def validate_serve_args(args: argparse.Namespace) -> None:
     args.auth_token = args.auth_token or os.environ.get("MARIONETTE_AUTH_TOKEN")
+    if not args.auth_token and not args.insecure_local_dev:
+        raise ConfigError("satellite auth token is required unless --insecure-local-dev is set")
+    if args.auth_token and args.insecure_local_dev:
+        raise ConfigError("--auth-token and --insecure-local-dev are mutually exclusive")
+    if args.config is not None:
+        conflicting = [
+            flag
+            for flag, attr in (
+                ("--executor", "executor"),
+                ("--storage-root", "storage_root"),
+                ("--redis-url", "redis_url"),
+                ("--redis-prefix", "redis_prefix"),
+                ("--workspace-id", "workspace_id"),
+                ("--tools", "tools"),
+                ("--tool-factory", "tool_factory"),
+                ("--work-root", "work_root"),
+                ("--python", "python"),
+                ("--startup-timeout", "startup_timeout"),
+                ("--deno-executable", "deno_executable"),
+                ("--deno-dir", "deno_dir"),
+                ("--sandbox-fs", "sandbox_fs"),
+                ("--sandbox-network", "sandbox_network"),
+                ("--sandbox-commands", "sandbox_commands"),
+                ("--microsandbox-image", "microsandbox_image"),
+                ("--microsandbox-cpus", "microsandbox_cpus"),
+                ("--microsandbox-memory-mb", "microsandbox_memory_mb"),
+                ("--microsandbox-network", "microsandbox_network"),
+                ("--microsandbox-workspace", "microsandbox_workspace"),
+                ("--microsandbox-env", "microsandbox_env"),
+            )
+            if getattr(args, attr, None) is not None
+        ]
+        if conflicting:
+            raise ConfigError(
+                f"{', '.join(conflicting)} cannot be combined with --config; "
+                "configure workspace, executor, and tools inside the manifest file"
+            )
+        try:
+            WorkspaceConfig.from_file(args.config)
+        except (OSError, ValueError) as exc:
+            raise ConfigError(str(exc)) from exc
+        return
     args.redis_url = args.redis_url or os.environ.get("MARIONETTE_REDIS_URL")
     args.redis_prefix = (
         args.redis_prefix or os.environ.get("MARIONETTE_REDIS_PREFIX") or "marionette"
     )
     args.workspace_id = args.workspace_id or os.environ.get("MARIONETTE_WORKSPACE_ID") or "default"
-    if not args.auth_token and not args.insecure_local_dev:
-        raise ConfigError("satellite auth token is required unless --insecure-local-dev is set")
-    if args.auth_token and args.insecure_local_dev:
-        raise ConfigError("--auth-token and --insecure-local-dev are mutually exclusive")
     if args.storage_root is None and args.redis_url is None:
         raise ConfigError("--storage-root or --redis-url is required")
     if args.executor is None:
@@ -152,7 +196,39 @@ def _executor_from_args(args: argparse.Namespace, work_root: Path) -> Any:
     )
 
 
-async def serve(args: argparse.Namespace) -> None:
+def build_server_from_args(args: argparse.Namespace) -> SatelliteServer:
+    if args.config is not None:
+        config = WorkspaceConfig.from_file(args.config)
+        runtime = config.build_runtime()
+        try:
+            storage = runtime.storage
+            if isinstance(storage, RedisStorage):
+                storage_kind = "redis"
+            elif isinstance(storage, FileStorage):
+                storage_kind = "file"
+            else:
+                storage_kind = "memory"
+            return SatelliteServer(
+                runtime,
+                executor_factory=config.executor_factory(),
+                auth_token=args.auth_token,
+                insecure=args.insecure_local_dev,
+                host=args.host,
+                port=args.port,
+                max_timeout=args.max_timeout,
+                health_metadata={
+                    "auth": "disabled-local-dev" if args.insecure_local_dev else "bearer-token",
+                    "workspace_id": str(config.workspace.get("workspace_id", "default")),
+                    "storage": storage_kind,
+                    "executor": config.executor_type,
+                    "tools": {"scope": "session"},
+                },
+            )
+        except BaseException:
+            close_storage = getattr(runtime.storage, "close", None)
+            if callable(close_storage):
+                close_storage()
+            raise
     storage_root = args.storage_root or Path.cwd() / ".marionette-satellite"
     work_root = args.work_root or storage_root / "sessions"
     base = (storage_root / "workspace" if args.redis_url else storage_root).expanduser().resolve()
@@ -180,7 +256,7 @@ async def serve(args: argparse.Namespace) -> None:
     def executor_factory() -> Any:
         return _executor_from_args(args, work_root)
 
-    server = SatelliteServer(
+    return SatelliteServer(
         runtime,
         executor_factory=executor_factory,
         auth_token=args.auth_token,
@@ -196,6 +272,12 @@ async def serve(args: argparse.Namespace) -> None:
             "tools": {"scope": "session"},
         },
     )
+
+
+async def serve(args: argparse.Namespace) -> None:
+    server = build_server_from_args(args)
+    runtime = server.runtime
+    storage = runtime.storage
     try:
         await server.start()
         await asyncio.Event().wait()

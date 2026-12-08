@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib.resources import files
 from typing import Any, Protocol, Self
+from uuid import uuid4
 
+from marionette.guest import encode_wire
 from marionette.results import ErrorInfo, RunEvent, RunResult
 
 TOOL_TIMEOUT_SECONDS: float = 60.0
@@ -72,6 +75,180 @@ def agent_instructions(
     return template.replace("{tool_name}", tool_name).replace("{reset_guidance}", reset_guidance)
 
 
+def _positive_int(value: int | None, *, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer or None")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class OutputBudget:
+    """Opt-in byte budgets for CodeExecutionTool outputs with automatic artifact spilling."""
+
+    max_value_bytes: int | None = None
+    max_stdout_bytes: int | None = None
+    max_stderr_bytes: int | None = None
+    artifact_prefix: str = "_outputs"
+    preview_chars: int = 1000
+
+    def __post_init__(self) -> None:
+        _positive_int(self.max_value_bytes, name="max_value_bytes")
+        _positive_int(self.max_stdout_bytes, name="max_stdout_bytes")
+        _positive_int(self.max_stderr_bytes, name="max_stderr_bytes")
+        _positive_int(self.preview_chars, name="preview_chars")
+        prefix = self.artifact_prefix.strip("/")
+        if not prefix or ".." in prefix.split("/"):
+            raise ValueError("artifact_prefix must be a non-empty relative path without '..'")
+        object.__setattr__(self, "artifact_prefix", prefix)
+
+
+def _truncate_text(text: str, *, max_chars: int, max_bytes: int) -> str:
+    limit_chars = min(max_chars, max_bytes)
+    suffix = "..."
+    if limit_chars <= len(suffix):
+        return text[:limit_chars]
+    candidate = text[: limit_chars - len(suffix)] + suffix
+    while len(candidate.encode("utf-8")) > max_bytes and len(candidate) > len(suffix):
+        candidate = candidate[: max(0, len(candidate) - len(suffix) - 1)] + suffix
+    return candidate
+
+
+def _value_preview(
+    value: Any, *, artifact_name: str | None, byte_size: int, preview_chars: int
+) -> dict[str, Any]:
+    base: dict[str, Any] = {"_truncated": True, "type": type(value).__name__, "bytes": byte_size}
+    if artifact_name:
+        base["artifact"] = artifact_name
+    if isinstance(value, list):
+        sample: list[Any] = []
+        used = 0
+        for item in value[:3]:
+            rendered = json.dumps(encode_wire(item), default=str)
+            if used + len(rendered) > preview_chars:
+                break
+            sample.append(item)
+            used += len(rendered)
+        base["length"] = len(value)
+        if sample:
+            base["sample"] = sample
+        elif value:
+            base["preview"] = _truncate_text(
+                json.dumps(encode_wire(value[0]), default=str),
+                max_chars=preview_chars,
+                max_bytes=preview_chars,
+            )
+        return base
+    if isinstance(value, dict):
+        keys: list[str] = []
+        used = 0
+        for raw_key in list(value)[:20]:
+            key = str(raw_key)
+            if used + len(key) > preview_chars and keys:
+                break
+            if len(key) > preview_chars:
+                keys.append(_truncate_text(key, max_chars=preview_chars, max_bytes=preview_chars))
+                break
+            keys.append(key)
+            used += len(key)
+        base["key_count"] = len(value)
+        base["keys"] = keys
+        return base
+    base["preview"] = _truncate_text(str(value), max_chars=preview_chars, max_bytes=preview_chars)
+    return base
+
+
+def _artifacts_facade(session: Any) -> Any:
+    runtime = getattr(session, "runtime", None)
+    if runtime is not None and hasattr(runtime, "artifacts"):
+        return runtime.artifacts
+    client = getattr(session, "client", None)
+    if client is not None and hasattr(client, "artifacts"):
+        return client.artifacts
+    return None
+
+
+async def _apply_output_budget(
+    payload: dict[str, Any],
+    result: RunResult,
+    budget: OutputBudget,
+    *,
+    session: Any,
+) -> dict[str, Any]:
+    artifacts = _artifacts_facade(session)
+    run_tag = uuid4().hex[:12]
+    spilled: dict[str, dict[str, Any]] = {}
+
+    async def spill_field(
+        field_name: str, raw_data: Any, *, byte_size: int, extension: str
+    ) -> str | None:
+        artifact_name = f"{budget.artifact_prefix}/{run_tag}-{field_name}.{extension}"
+        if artifacts is None:
+            spilled[field_name] = {
+                "error": "No durable artifact store is available on this session",
+                "bytes": byte_size,
+            }
+            return None
+        try:
+            await artifacts.save(
+                artifact_name,
+                raw_data,
+                description=f"Auto-spilled {field_name} exceeding output budget ({byte_size} bytes)",
+            )
+        except Exception as exc:
+            spilled[field_name] = {"error": str(exc), "bytes": byte_size}
+            return None
+        spilled[field_name] = {
+            "artifact": artifact_name,
+            "bytes": byte_size,
+            "hint": f"await artifacts.load({artifact_name!r})",
+        }
+        return artifact_name
+
+    if budget.max_value_bytes is not None and result.value is not None:
+        encoded_value = json.dumps(
+            encode_wire(result.value), separators=(",", ":"), default=str
+        ).encode("utf-8")
+        if len(encoded_value) > budget.max_value_bytes:
+            if isinstance(result.value, bytes):
+                extension = "bin"
+                spill_payload: Any = result.value
+            elif isinstance(result.value, (dict, list)):
+                extension = "json"
+                spill_payload = encode_wire(result.value)
+            else:
+                extension = "txt"
+                spill_payload = result.value
+            artifact_name = await spill_field(
+                "value", spill_payload, byte_size=len(encoded_value), extension=extension
+            )
+            payload["value"] = _value_preview(
+                result.value,
+                artifact_name=artifact_name,
+                byte_size=len(encoded_value),
+                preview_chars=budget.preview_chars,
+            )
+
+    for stream_name, limit in (
+        ("stdout", budget.max_stdout_bytes),
+        ("stderr", budget.max_stderr_bytes),
+    ):
+        if limit is None:
+            continue
+        text = str(payload.get(stream_name) or "")
+        encoded = text.encode("utf-8")
+        if len(encoded) > limit:
+            await spill_field(stream_name, text, byte_size=len(encoded), extension="txt")
+            payload[stream_name] = _truncate_text(
+                text, max_chars=budget.preview_chars, max_bytes=limit
+            )
+
+    if spilled:
+        payload["spilled"] = spilled
+    return payload
+
+
 @dataclass(slots=True)
 class CodeExecutionTool:
     """A framework adapter borrowing an already-open session; it never owns resources.
@@ -85,6 +262,7 @@ class CodeExecutionTool:
     description: str | None = None
     timeout: float = TOOL_TIMEOUT_SECONDS
     include_events: bool = False
+    output_budget: OutputBudget | None = None
 
     def __post_init__(self) -> None:
         if self.description is None:
@@ -111,9 +289,13 @@ class CodeExecutionTool:
         return await self.call(code=code)
 
     async def call(self, *, code: str) -> dict[str, Any]:
-        return serialize_run_result(
-            await self.session.run(code, timeout=self.timeout), include_events=self.include_events
-        )
+        result = await self.session.run(code, timeout=self.timeout)
+        payload = serialize_run_result(result, include_events=self.include_events)
+        if self.output_budget is not None:
+            payload = await _apply_output_budget(
+                payload, result, self.output_budget, session=self.session
+            )
+        return payload
 
 
 @dataclass(slots=True)
@@ -167,12 +349,14 @@ class AgentSession:
         tool_description: str | None = None,
         reset_tool_name: str = "reset_session",
         context: Mapping[str, Any] | None = None,
+        output_budget: OutputBudget | None = None,
     ) -> None:
         from marionette.boundary import validate_session_context
         from marionette.client import RuntimeClient
 
         self.timeout = _validated_timeout(timeout)
         self.context = validate_session_context(context)
+        self.output_budget = output_budget
         if isinstance(runtime_or_client, RuntimeClient):
             if executor is not None:
                 raise ValueError(
@@ -204,6 +388,7 @@ class AgentSession:
             description=tool_description,
             timeout=self.timeout,
             include_events=include_events,
+            output_budget=output_budget,
         )
         self._reset_tool = ResetSessionTool(self, name=reset_tool_name)
 

@@ -31,7 +31,8 @@ from marionette.tools import (
 from marionette.workflows import MemoryWorkflowStore, WorkflowLibrary
 
 if TYPE_CHECKING:
-    from marionette.agent_tool import AgentSession
+    from marionette.agent_tool import AgentSession, OutputBudget
+    from marionette.config import ConfiguredRuntime
     from marionette.executors.base import Executor
     from marionette.session import Session
 
@@ -130,6 +131,13 @@ class Runtime:
             middleware=middleware,
         )
 
+    @classmethod
+    def from_config(cls, path: str | Path) -> ConfiguredRuntime:
+        """Load a workspace manifest (``marionette.toml``) into a ConfiguredRuntime."""
+        from marionette.config import ConfiguredRuntime, WorkspaceConfig
+
+        return ConfiguredRuntime(WorkspaceConfig.from_file(path))
+
     @property
     def is_running(self) -> bool:
         return self._state == "open"
@@ -210,6 +218,7 @@ class Runtime:
         tool_description: str | None = None,
         reset_tool_name: str = "reset_session",
         context: Mapping[str, Any] | None = None,
+        output_budget: OutputBudget | None = None,
     ) -> AgentSession:
         """Configure a serialized, resettable session handle with agent tool adapters."""
         from marionette.agent_tool import AgentSession
@@ -225,6 +234,7 @@ class Runtime:
             tool_description=tool_description,
             reset_tool_name=reset_tool_name,
             context=context,
+            output_budget=output_budget,
         )
 
     def _validate_executor(self, executor: Executor) -> None:

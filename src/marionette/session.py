@@ -25,7 +25,7 @@ from marionette.services import Tools
 from marionette.wire import EncodeError, decode_message, encode_message
 
 if TYPE_CHECKING:
-    from marionette.agent_tool import CodeExecutionTool
+    from marionette.agent_tool import CodeExecutionTool, OutputBudget
     from marionette.executors.base import Executor, WorkerConnection
     from marionette.runtime import Runtime
 
@@ -758,10 +758,16 @@ class Session:
         description: str | None = None,
         timeout: float = 60.0,
         include_events: bool = False,
+        output_budget: OutputBudget | None = None,
     ) -> CodeExecutionTool:
         """Borrow this session as an agent tool with a host-controlled time limit."""
         from marionette.agent_tool import CodeExecutionTool
 
         return CodeExecutionTool(
-            self, name=name, description=description, timeout=timeout, include_events=include_events
+            self,
+            name=name,
+            description=description,
+            timeout=timeout,
+            include_events=include_events,
+            output_budget=output_budget,
         )

@@ -201,6 +201,144 @@ function mountNativeDirectories(runtime: PyodideInterface): void {
   FS.chdir(Deno.cwd());
 }
 
+type ScopedMounts = { read: string[]; write: string[] };
+
+const RESERVED_MOUNT_ROOTS = new Set(["/", "/lib", "/dev", "/proc", "/sys", "/marionette"]);
+
+function isWithinDirectory(path: string, directory: string): boolean {
+  const normalizedDir = directory.endsWith("/") ? directory.slice(0, -1) : directory;
+  if (!normalizedDir) return false;
+  return path === normalizedDir || path.startsWith(`${normalizedDir}/`);
+}
+
+function mountScopedDirectories(runtime: PyodideInterface, mounts: ScopedMounts): void {
+  // deno-lint-ignore no-explicit-any
+  const FS = runtime.FS as any;
+  const writeRoots = mounts.write.map((dir) => Deno.realPathSync(dir));
+  const allDirs = Array.from(new Set([...mounts.read, ...mounts.write]));
+  for (const mountpoint of allDirs) {
+    if (!mountpoint.startsWith("/")) continue;
+    const nativeRoot = Deno.realPathSync(mountpoint);
+    if (
+      RESERVED_MOUNT_ROOTS.has(mountpoint) ||
+      RESERVED_MOUNT_ROOTS.has(nativeRoot) ||
+      mountpoint.startsWith("/marionette/")
+    ) {
+      throw new Error(`Refusing to mount reserved directory: ${mountpoint}`);
+    }
+    FS.mkdirTree(mountpoint);
+    FS.mount(FS.filesystems.NODEFS, { root: nativeRoot }, mountpoint);
+  }
+  const readOnlyRoots = mounts.read
+    .map((dir) => Deno.realPathSync(dir))
+    .filter((dir) => !writeRoots.some((writable) => isWithinDirectory(dir, writable)));
+  if (readOnlyRoots.length === 0) return;
+
+  // Deno --allow-write enforces read-only paths at the runtime boundary, but Deno's
+  // NotCapable error lacks a POSIX errno so Emscripten treats it as a fatal WASM crash.
+  // Reject mutating VFS syscalls on read-only mounts with EACCES so Python receives a
+  // normal PermissionError while Deno still enforces the hard capability boundary.
+  const eacces = () => new FS.ErrnoError(2);
+  const resolveVfsPath = (pathOrNode: unknown, dontResolveLastLink: boolean): string | null => {
+    if (typeof pathOrNode === "string") {
+      try {
+        const info = FS.analyzePath(pathOrNode, dontResolveLastLink);
+        if (typeof info?.path === "string" && info.path) {
+          return info.path;
+        }
+        if (typeof info?.parentPath === "string" && info.parentPath) {
+          const base = info.parentPath.endsWith("/")
+            ? info.parentPath.slice(0, -1)
+            : info.parentPath;
+          return info.name ? `${base}/${info.name}` : info.parentPath;
+        }
+      } catch {
+        // Fall through to normalize raw path relative to cwd.
+      }
+      return pathOrNode;
+    }
+    if (pathOrNode && typeof pathOrNode === "object" && typeof FS.getPath === "function") {
+      try {
+        return FS.getPath(pathOrNode);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+  const checkWritable = (pathOrNode: unknown, dontResolveLastLink = false) => {
+    const resolved = resolveVfsPath(pathOrNode, dontResolveLastLink);
+    if (typeof resolved !== "string") return;
+    const checkPaths = [resolved];
+    try {
+      const realHost = Deno.realPathSync(resolved);
+      if (realHost && realHost !== resolved) checkPaths.push(realHost);
+    } catch {
+      // Target may not exist yet; check its resolved parent directory on host too.
+      const slash = resolved.lastIndexOf("/");
+      if (slash > 0) {
+        try {
+          const parentReal = Deno.realPathSync(resolved.slice(0, slash));
+          checkPaths.push(`${parentReal}/${resolved.slice(slash + 1)}`);
+        } catch {
+          // Ignore when parent is in VFS-only tree.
+        }
+      }
+    }
+    for (const candidate of checkPaths) {
+      if (
+        readOnlyRoots.some((ro) => isWithinDirectory(candidate, ro)) &&
+        !writeRoots.some((rw) => isWithinDirectory(candidate, rw))
+      ) {
+        throw eacces();
+      }
+    }
+  };
+
+  const origOpen = FS.open.bind(FS);
+  FS.open = (path: string, flags: number | string, mode?: number) => {
+    const numericFlags = typeof flags === "string" ? FS.flagStringToNumber?.(flags) ?? 0 : flags;
+    const isWriteFlag = typeof flags === "string"
+      ? /[wa+]/.test(flags)
+      : (numericFlags & 3) !== 0 || (numericFlags & 64) !== 0 || (numericFlags & 512) !== 0;
+    if (isWriteFlag) checkWritable(path, false);
+    return origOpen(path, flags, mode);
+  };
+  for (const op of ["mkdir", "mknod", "truncate", "chmod", "chown", "utime"]) {
+    if (typeof FS[op] === "function") {
+      const original = FS[op].bind(FS);
+      FS[op] = (path: unknown, ...rest: unknown[]) => {
+        checkWritable(path, false);
+        return original(path, ...rest);
+      };
+    }
+  }
+  for (const op of ["unlink", "rmdir", "lchmod", "lchown"]) {
+    if (typeof FS[op] === "function") {
+      const original = FS[op].bind(FS);
+      FS[op] = (path: unknown, ...rest: unknown[]) => {
+        checkWritable(path, true);
+        return original(path, ...rest);
+      };
+    }
+  }
+  if (typeof FS.symlink === "function") {
+    const origSymlink = FS.symlink.bind(FS);
+    FS.symlink = (oldPath: string, newPath: string) => {
+      checkWritable(newPath, true);
+      return origSymlink(oldPath, newPath);
+    };
+  }
+  if (typeof FS.rename === "function") {
+    const origRename = FS.rename.bind(FS);
+    FS.rename = (oldPath: string, newPath: string) => {
+      checkWritable(oldPath, true);
+      checkWritable(newPath, true);
+      return origRename(oldPath, newPath);
+    };
+  }
+}
+
 async function initialize(): Promise<PyodideInterface> {
   if (pyodide) return pyodide;
   if (initialization) return await initialization;
@@ -212,19 +350,28 @@ async function initialize(): Promise<PyodideInterface> {
     if (fsMode !== "vfs" && fsMode !== "real") {
       throw new Error("Missing or unsupported filesystem mode");
     }
-    const nativeHome = Deno.args[2];
+    const nativeHome = fsMode === "real" ? Deno.args[2] : undefined;
     if (fsMode === "real" && !nativeHome) {
       throw new Error("Missing execution-host home directory");
     }
+    const scopedMounts: ScopedMounts | null = fsMode === "vfs" && Deno.args[2]
+      ? JSON.parse(Deno.args[2])
+      : null;
     const runtime = await loadPyodide({
       indexURL: pyodidePackageDir,
-      env: fsMode === "real" ? { HOME: nativeHome } : {},
+      env: fsMode === "real" ? { HOME: nativeHome! } : {},
       packageBaseUrl: "https://cdn.jsdelivr.net/pyodide/v0.29.3/full/",
       packageCacheDir,
       stdout: noop,
       stderr: noop,
     });
-    if (fsMode === "real") mountNativeDirectories(runtime);
+    if (fsMode === "real") {
+      mountNativeDirectories(runtime);
+    } else if (
+      scopedMounts && (scopedMounts.read.length > 0 || scopedMounts.write.length > 0)
+    ) {
+      mountScopedDirectories(runtime, scopedMounts);
+    }
     runtime.globals.set(
       "__MARIONETTE_ARTIFACT_PATH__",
       fsMode === "real"

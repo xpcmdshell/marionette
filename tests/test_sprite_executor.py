@@ -385,3 +385,167 @@ async def test_tool_and_setup_failures_never_fall_back_to_caller_tools(
             with pytest.raises((EOFError, RuntimeError)):
                 async with runtime.session(executor=SpritePython(client=client, **options)):
                     pytest.fail("Invalid backend configuration was accepted")
+
+
+@pytest.mark.asyncio
+async def test_sprite_session_pool_context_binding_scoped_sandbox_workflow_and_approval(
+    client: SpritesClient, tmp_path: Path
+) -> None:
+    from marionette import LayeredWorkflowStore
+    from marionette.workflows import FileWorkflowStore, Workflow, WorkflowLibrary
+
+    workspace = tmp_path / "workspace"
+    (workspace / "ro").mkdir(parents=True)
+    (workspace / "rw").mkdir(parents=True)
+    (workspace / "ro" / "fixture.txt").write_text("hello-from-sprite-ro", encoding="utf-8")
+    (workspace / "sprite_gov_tools.py").write_text(
+        """
+from marionette import PolicyDecision, policy_middleware
+from marionette.approvals import MemoryApprovalStore
+from marionette.tools import ToolContext, ToolRegistry, ToolRequest, ToolResult, ToolSpec
+
+
+class ContextAwareProvider:
+    namespace = "backend"
+
+    async def specs(self):
+        return [
+            ToolSpec(
+                name="backend.whoami",
+                parameters=(),
+                required=(),
+                description="Return session context seen by backend tool_host",
+            ),
+            ToolSpec(
+                name="backend.dangerous",
+                parameters=("target",),
+                required=("target",),
+                description="Action requiring durable approval inside backend tool_host",
+            ),
+        ]
+
+    async def call(self, request: ToolRequest, context: ToolContext):
+        if request.name == "backend.whoami":
+            return ToolResult(
+                value={
+                    "caller": context.caller,
+                    "execution_id": context.execution_id,
+                    "metadata": dict(context.metadata),
+                }
+            )
+        return ToolResult(value={"acted_on": request.arguments["target"]})
+
+
+def make_tools() -> ToolRegistry:
+    store = MemoryApprovalStore()
+
+    def policy(request: ToolRequest, context: ToolContext) -> PolicyDecision:
+        del context
+        if request.name == "backend.dangerous":
+            return PolicyDecision.require_approval(
+                rule_id="sprite-approval",
+                reason="Sprite backend tool requires approval",
+            )
+        return PolicyDecision.allow(rule_id="ok", reason="allowed")
+
+    return ToolRegistry(
+        [ContextAwareProvider()],
+        [policy_middleware(policy, approval_store=store)],
+    )
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    approved = FileWorkflowStore(tmp_path / "approved")
+    drafts = FileWorkflowStore(tmp_path / "drafts")
+    approved.save(
+        Workflow.from_source(
+            name="sprite_report",
+            source='''"""Report running on Sprite."""
+
+async def run(label: str) -> dict:
+    who = await tools.backend.whoami()
+    return {"label": label, "user": who["metadata"].get("user_id")}
+''',
+        )
+    )
+    library = WorkflowLibrary(store=LayeredWorkflowStore(base=approved, overlay=drafts))
+    sandbox = Sandbox(
+        fs="vfs",
+        network="deps-only",
+        commands="deny",
+        read_paths=("/opt/marionette/workspace/ro",),
+        write_paths=("/opt/marionette/workspace/rw",),
+    )
+
+    async with Runtime(
+        tools=ToolConfig.factory("sprite_gov_tools:make_tools"),
+        workflows=library,
+        deps=["packaging"],
+    ) as runtime:
+        async with runtime.session_pool(
+            executor_factory=lambda: SpritePython(
+                client=client,
+                workspace=workspace,
+                sandbox=sandbox,
+                startup_timeout=300.0,
+            ),
+            min_warm=1,
+            max_warm=2,
+            sync_deps=True,
+        ) as pool:
+            async with pool.acquire(context={"user_id": "alice", "tenant_id": "acme"}) as alice:
+                who = (
+                    (await alice.run("import packaging\nawait tools.backend.whoami()", timeout=30))
+                    .raise_for_status()
+                    .value
+                )
+                assert who["metadata"] == {"user_id": "alice", "tenant_id": "acme"}
+                assert who["execution_id"] is not None
+
+                fs_res = (
+                    (
+                        await alice.run(
+                            """
+from pathlib import Path
+ro = Path("/opt/marionette/workspace/ro/fixture.txt").read_text()
+ro_blocked = False
+try:
+    Path("/opt/marionette/workspace/ro/hack.txt").write_text("no")
+except PermissionError:
+    ro_blocked = True
+Path("/opt/marionette/workspace/rw/sprite_ok.txt").write_text("wrote-ok")
+{
+    "ro": ro,
+    "ro_blocked": ro_blocked,
+    "rw": Path("/opt/marionette/workspace/rw/sprite_ok.txt").read_text(),
+}
+""",
+                            timeout=30,
+                        )
+                    )
+                    .raise_for_status()
+                    .value
+                )
+                assert fs_res == {
+                    "ro": "hello-from-sprite-ro",
+                    "ro_blocked": True,
+                    "rw": "wrote-ok",
+                }
+
+                wf = (
+                    (await alice.invoke_workflow("sprite_report", label="v1", timeout=30))
+                    .raise_for_status()
+                    .value
+                )
+                assert wf == {"label": "v1", "user": "alice"}
+
+                gated = await alice.run(
+                    'await tools.backend.dangerous(target="prod-db")', timeout=30
+                )
+                assert gated.status == "approval_required"
+                assert gated.pending_approval is not None
+                assert gated.pending_approval["action"] == "backend.dangerous"
+                assert gated.pending_approval["arguments"] == {"target": "prod-db"}
+
+        assert pool.warm_count == 0

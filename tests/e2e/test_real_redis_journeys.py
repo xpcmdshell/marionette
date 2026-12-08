@@ -10,7 +10,15 @@ from pathlib import Path
 
 import pytest
 
-from marionette import FileStorage, LocalPython, RedisStorage, Runtime, RuntimeClient
+from marionette import (
+    FileStorage,
+    LocalPython,
+    OutputBudget,
+    RedisStorage,
+    Runtime,
+    RuntimeClient,
+)
+from marionette.approvals import ApprovalManager
 from marionette.workflows import Workflow
 
 from .conftest import RedisContainer, free_port, run_module, terminate_process, wait_for_json_url
@@ -292,3 +300,126 @@ async def run(prefix: str) -> str:
     return f"{prefix}:{report['source']}"
 '''
     )
+
+
+@pytest.mark.asyncio
+async def test_real_redis_approval_store_atomic_contention_and_manifest_satellite(
+    tmp_path: Path, redis_container: RedisContainer
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    # 1. Real multi-connection WATCH/MULTI atomic single-use approval consumption on Redis.
+    seed_storage = RedisStorage(url=redis_container.url, prefix="e2e-approvals", workspace_id="ops")
+    try:
+        mgr = ApprovalManager(seed_storage.approval_store())
+        req = mgr.create(
+            action="billing.refund",
+            arguments={"charge_id": "ch_real_redis", "amount": 5000},
+            rule_id="finance",
+            reason="Requires finance sign-off",
+            caller="interpreter",
+            session_id="s-seed",
+            context={"tenant_id": "acme"},
+        )
+        mgr.approve(req.id, approver="finance@acme.com", note="Verified")
+
+        def attempt_consume(_index: int) -> bool:
+            conn = RedisStorage(url=redis_container.url, prefix="e2e-approvals", workspace_id="ops")
+            try:
+                return (
+                    ApprovalManager(conn.approval_store()).consume_matching(
+                        action="billing.refund",
+                        arguments={"charge_id": "ch_real_redis", "amount": 5000},
+                        context={"tenant_id": "acme"},
+                        match_context_keys=("tenant_id",),
+                    )
+                    is not None
+                )
+            finally:
+                conn.close()
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            winners = list(pool.map(attempt_consume, range(8)))
+        assert sum(winners) == 1
+        final = mgr.get(req.id)
+        assert final is not None and final.status == "consumed"
+    finally:
+        seed_storage.close()
+
+    # 2. Live marionette-satellite serve --config marionette.toml backed by real Redis.
+    manifest = tmp_path / "marionette.toml"
+    manifest.write_text(
+        f"""
+[workspace]
+storage = "redis"
+redis_url = "${{E2E_MANIFEST_REDIS_URL}}"
+redis_prefix = "e2e-manifest"
+workspace_id = "prod"
+
+[executor]
+type = "local"
+python = "{sys.executable}"
+
+[deps]
+sync_on_start = false
+
+[policy]
+max_tool_calls_per_run = 10
+
+[[policy.rules]]
+action = "artifacts.delete"
+effect = "deny"
+rule_id = "no-delete"
+reason = "Blocked by Redis manifest"
+
+[output_budget]
+max_value_bytes = 200
+artifact_prefix = "_redis_spilled"
+""".lstrip(),
+        encoding="utf-8",
+    )
+    port = free_port()
+    token = "real-redis-manifest-token"
+    env = {**os.environ, "E2E_MANIFEST_REDIS_URL": redis_container.url}
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "marionette.cli.satellite",
+            "serve",
+            "--config",
+            str(manifest),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--auth-token",
+            token,
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        health = wait_for_json_url(f"http://127.0.0.1:{port}/health")
+        assert health["storage"] == "redis"
+
+        async with RuntimeClient.connect(f"http://127.0.0.1:{port}", token=token) as client:
+            async with client.agent_session(
+                output_budget=OutputBudget(max_value_bytes=200, artifact_prefix="_redis_spilled")
+            ) as agent:
+                py_tool, _ = agent.as_tools()
+                spilled = await py_tool(code='[{"i": i, "v": "x" * 20} for i in range(25)]')
+                assert spilled["status"] == "ok"
+                artifact_name = spilled["spilled"]["value"]["artifact"]
+                assert artifact_name.startswith("_redis_spilled/")
+
+                reloaded = await py_tool(code=f"len(await artifacts.load({artifact_name!r}))")
+                assert reloaded["status"] == "ok"
+                assert reloaded["value"] == 25
+
+                denied = await py_tool(code=f"await artifacts.delete({artifact_name!r})")
+                assert denied["status"] == "error"
+                assert "no-delete" in denied["error"]["message"]
+    finally:
+        terminate_process(process)

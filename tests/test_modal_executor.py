@@ -375,3 +375,162 @@ async def test_modal_incompatible_native_python_fails_before_allocating_sandbox(
                 pytest.fail("incompatible native Python created a session")
     running = {sb.object_id async for sb in modal.Sandbox.list.aio(app_id=modal_app.app_id)}
     assert running == existing
+
+
+@pytest.mark.asyncio
+async def test_modal_session_pool_context_binding_scoped_sandbox_workflow_and_approval(
+    modal_app, tmp_path: Path
+):
+    from marionette import LayeredWorkflowStore
+    from marionette.workflows import FileWorkflowStore, Workflow, WorkflowLibrary
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "ro_fixture.txt").write_text("hello-from-modal-ro", encoding="utf-8")
+    (workspace / "modal_gov_tools.py").write_text(
+        """
+from marionette import PolicyDecision, policy_middleware
+from marionette.approvals import MemoryApprovalStore
+from marionette.tools import ToolContext, ToolRegistry, ToolRequest, ToolResult, ToolSpec
+
+
+class ContextAwareProvider:
+    namespace = "backend"
+
+    async def specs(self):
+        return [
+            ToolSpec(
+                name="backend.whoami",
+                parameters=(),
+                required=(),
+                description="Return session context seen by backend tool_host",
+            ),
+            ToolSpec(
+                name="backend.dangerous",
+                parameters=("target",),
+                required=("target",),
+                description="Action requiring durable approval inside backend tool_host",
+            ),
+        ]
+
+    async def call(self, request: ToolRequest, context: ToolContext):
+        if request.name == "backend.whoami":
+            return ToolResult(
+                value={
+                    "caller": context.caller,
+                    "execution_id": context.execution_id,
+                    "metadata": dict(context.metadata),
+                }
+            )
+        return ToolResult(value={"acted_on": request.arguments["target"]})
+
+
+def make_tools() -> ToolRegistry:
+    store = MemoryApprovalStore()
+
+    def policy(request: ToolRequest, context: ToolContext) -> PolicyDecision:
+        del context
+        if request.name == "backend.dangerous":
+            return PolicyDecision.require_approval(
+                rule_id="backend-approval",
+                reason="Backend tool requires approval",
+            )
+        return PolicyDecision.allow(rule_id="ok", reason="allowed")
+
+    return ToolRegistry(
+        [ContextAwareProvider()],
+        [policy_middleware(policy, approval_store=store)],
+    )
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    approved = FileWorkflowStore(tmp_path / "approved")
+    drafts = FileWorkflowStore(tmp_path / "drafts")
+    approved.save(
+        Workflow.from_source(
+            name="modal_report",
+            source='''"""Report running on Modal."""
+
+async def run(label: str) -> dict:
+    who = await tools.backend.whoami()
+    return {"label": label, "user": who["metadata"].get("user_id")}
+''',
+        )
+    )
+    library = WorkflowLibrary(store=LayeredWorkflowStore(base=approved, overlay=drafts))
+    sandbox = Sandbox(
+        fs="vfs",
+        network="deps-only",
+        commands="deny",
+        read_paths=("/opt/marionette/workspace",),
+        write_paths=("/var/tmp",),
+    )
+
+    existing = {sb.object_id async for sb in modal.Sandbox.list.aio(app_id=modal_app.app_id)}
+    async with Runtime(
+        tools=ToolConfig.factory("modal_gov_tools:make_tools"),
+        workflows=library,
+        deps=["packaging"],
+    ) as runtime:
+        async with runtime.session_pool(
+            executor_factory=lambda: ModalPython(
+                app_name=modal_app.name,
+                workspace=workspace,
+                sandbox=sandbox,
+                sandbox_timeout=300,
+                startup_timeout=300.0,
+            ),
+            min_warm=1,
+            max_warm=2,
+            sync_deps=True,
+        ) as pool:
+            async with pool.acquire(context={"user_id": "alice", "tenant_id": "acme"}) as alice:
+                who = (
+                    (await alice.run("import packaging\nawait tools.backend.whoami()", timeout=30))
+                    .raise_for_status()
+                    .value
+                )
+                assert who["metadata"] == {"user_id": "alice", "tenant_id": "acme"}
+                assert who["execution_id"] is not None
+
+                fs_res = (
+                    (
+                        await alice.run(
+                            """
+from pathlib import Path
+ro = Path("/opt/marionette/workspace/ro_fixture.txt").read_text()
+ro_blocked = False
+try:
+    Path("/opt/marionette/workspace/hack.txt").write_text("no")
+except PermissionError:
+    ro_blocked = True
+Path("/var/tmp/modal_ok.txt").write_text("wrote-ok")
+{"ro": ro, "ro_blocked": ro_blocked, "rw": Path("/var/tmp/modal_ok.txt").read_text()}
+""",
+                            timeout=30,
+                        )
+                    )
+                    .raise_for_status()
+                    .value
+                )
+                assert fs_res == {"ro": "hello-from-modal-ro", "ro_blocked": True, "rw": "wrote-ok"}
+
+                wf = (
+                    (await alice.invoke_workflow("modal_report", label="v1", timeout=30))
+                    .raise_for_status()
+                    .value
+                )
+                assert wf == {"label": "v1", "user": "alice"}
+
+                gated = await alice.run(
+                    'await tools.backend.dangerous(target="prod-db")', timeout=30
+                )
+                assert gated.status == "approval_required"
+                assert gated.pending_approval is not None
+                assert gated.pending_approval["action"] == "backend.dangerous"
+                assert gated.pending_approval["arguments"] == {"target": "prod-db"}
+
+        assert pool.warm_count == 0
+    running = {sb.object_id async for sb in modal.Sandbox.list.aio(app_id=modal_app.app_id)}
+    assert running == existing

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any, get_args, get_origin, get_type_hints
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 import httpx
 import yaml
@@ -621,11 +621,26 @@ class HTTPToolProvider:
             )
 
         document = _load_openapi_document(spec, timeout=timeout)
+        if document.get("swagger") is not None and document.get("openapi") is None:
+            raise ValueError(
+                "HTTPToolProvider.from_openapi supports OpenAPI 3.x specs; Swagger 2.0 is not supported"
+            )
         resolved_base = base_url
         if resolved_base is None:
             servers = document.get("servers")
             if isinstance(servers, list) and servers and isinstance(servers[0], Mapping):
-                resolved_base = str(servers[0].get("url") or "").strip() or None
+                server_url = str(servers[0].get("url") or "").strip()
+                if server_url:
+                    parsed_server = urlsplit(server_url)
+                    if parsed_server.scheme in {"http", "https"} and parsed_server.netloc:
+                        resolved_base = server_url
+                    elif isinstance(spec, str) and spec.startswith(("http://", "https://")):
+                        resolved_base = urljoin(spec, server_url)
+                    else:
+                        raise ValueError(
+                            f"base_url is required when servers[0].url ({server_url!r}) is relative "
+                            "and spec is not an HTTP(S) URL"
+                        )
         if not resolved_base:
             raise ValueError(
                 "base_url is required when the OpenAPI spec does not define servers[0].url"

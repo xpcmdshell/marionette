@@ -19,6 +19,7 @@ from marionette.cli._shared import (
     validate_startup_timeout,
 )
 from marionette.client import RuntimeClient
+from marionette.config import WorkspaceConfig
 from marionette.mcp_server import create_mcp_server, streamable_http_app
 from marionette.redis_storage import RedisStorage
 from marionette.runtime import Runtime
@@ -27,6 +28,7 @@ from marionette.tool_config import ToolConfig
 # Flags that configure a local workspace/executor and are meaningless when the
 # MCP server fronts a hosted satellite, which configures its own.
 REMOTE_INAPPLICABLE_FLAGS = (
+    ("--config", "config"),
     ("--base", "base"),
     ("--redis", "redis"),
     ("--redis-prefix", "redis_prefix"),
@@ -71,6 +73,11 @@ def main(argv: list[str] | None = None) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Expose Marionette through the official MCP SDK.")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        help="Path to a marionette.toml workspace manifest defining workspace, executor, tools, policy, and output budget.",
+    )
     parser.add_argument(
         "--base",
         type=Path,
@@ -168,6 +175,31 @@ def validate_args(args: argparse.Namespace) -> None:
             raise ConfigError(
                 f"{', '.join(provided)} cannot be combined with --remote-url; the hosted satellite "
                 "configures its own workspace and executor (configure the executor on the satellite server)"
+            )
+        return
+    if args.config is not None:
+        conflicting = [
+            flag
+            for flag, attr in REMOTE_INAPPLICABLE_FLAGS
+            if attr != "config" and getattr(args, attr) is not None
+        ]
+        if conflicting:
+            raise ConfigError(
+                f"{', '.join(conflicting)} cannot be combined with --config; "
+                "configure workspace, executor, and tools inside the manifest file"
+            )
+        if args.auth_token is not None:
+            raise ConfigError(
+                "--auth-token requires --remote-url; local runtimes are not reached through a bearer token"
+            )
+        try:
+            config = WorkspaceConfig.from_file(args.config)
+        except (OSError, ValueError) as exc:
+            raise ConfigError(str(exc)) from exc
+        if args.transport == "http" and config.executor.get("venv_path") is not None:
+            raise ConfigError(
+                "[executor] venv_path cannot be combined with --transport http; "
+                "omit it to create a temporary local worker environment for each HTTP client"
             )
         return
     if args.redis is None and (args.redis_prefix is not None or args.workspace_id is not None):
@@ -291,6 +323,24 @@ async def _serve(args: argparse.Namespace) -> None:
             raise ConfigError("--http-auth-token and --insecure-local-dev are mutually exclusive")
         if not args.http_auth_token and not args.insecure_local_dev:
             raise ConfigError("MCP HTTP auth token is required unless --insecure-local-dev is set")
+    if args.config is not None:
+        config = WorkspaceConfig.from_file(args.config)
+        runtime = config.build_runtime()
+        try:
+            await runtime.start()
+            executor = config.build_executor()
+            server = create_mcp_server(
+                runtime,
+                executor=executor,
+                execution_timeout=args.execution_timeout,
+                sync_deps=config.sync_deps,
+                output_budget=config.output_budget,
+            )
+            await _serve_transport(server, args)
+        finally:
+            await runtime.close()
+            close_runtime_resources(runtime)
+        return
     runtime = runtime_from_args(args)
     try:
         if isinstance(runtime, RuntimeClient):

@@ -19,6 +19,12 @@ Or invoke `marionette-mcp` directly when Marionette is installed in your environ
 marionette-mcp --executor local --base /absolute/path/to/workspace
 ```
 
+Or load workspace, executor, tools, policy rules, audit sinks, and output budget from a `marionette.toml` manifest:
+
+```bash
+marionette-mcp --config /absolute/path/to/marionette.toml
+```
+
 The workspace holds tool definitions, workflows, artifacts, and `requirements.txt`. Use an absolute path so the same workspace is selected regardless of where your agent starts.
 
 Choose the executor explicitly:

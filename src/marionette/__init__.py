@@ -5,6 +5,7 @@ import logging
 from marionette.agent_tool import (
     AgentSession,
     CodeExecutionTool,
+    OutputBudget,
     ResetSessionTool,
     agent_instructions,
 )
@@ -16,6 +17,7 @@ from marionette.client import (
     RemoteSession,
     RuntimeClient,
 )
+from marionette.config import ConfiguredRuntime, PolicyRule, WorkspaceConfig
 from marionette.executors import (
     Executor,
     LocalPython,
@@ -75,6 +77,7 @@ __all__ = [
     "CLICommand",
     "CLIToolProvider",
     "CodeExecutionTool",
+    "ConfiguredRuntime",
     "ErrorInfo",
     "Executor",
     "FileStorage",
@@ -87,8 +90,10 @@ __all__ = [
     "MicrosandboxPython",
     "ModalPython",
     "OpenTelemetryAuditSink",
+    "OutputBudget",
     "PolicyDecision",
     "PolicyDeniedError",
+    "PolicyRule",
     "Pyodide",
     "PythonToolProvider",
     "RedisStorage",
@@ -113,6 +118,7 @@ __all__ = [
     "ToolConfig",
     "ToolMiddleware",
     "ToolProvider",
+    "WorkspaceConfig",
     "agent_instructions",
     "call_budget_middleware",
     "check_runtime_health",

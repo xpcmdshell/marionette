@@ -92,6 +92,24 @@ payload = await python_tool(code="await tools.ops.current_status(service='api')"
 
 When streaming execution with `async with session.stream(code) as stream:`, iterate `RunEvent` objects with `async for event in stream:` and read the completed `RunResult` from `stream.result` once iteration finishes. `result.raise_for_status()` returns `result` on success, so `(await session.run("1 + 1")).raise_for_status().value` chains directly.
 
+### Opt-in output budgeting with artifact auto-spill
+
+To protect LLM context windows from oversized return values or stdout dumps, pass an explicit `OutputBudget` to `runtime.agent_session(..., output_budget=...)`, `session.as_tool(..., output_budget=...)`, or `create_mcp_server(..., output_budget=...)`:
+
+```python
+from marionette import OutputBudget
+
+budget = OutputBudget(max_value_bytes=32_768, max_stdout_bytes=16_384)
+async with runtime.agent_session(executor=LocalPython(), output_budget=budget) as agent:
+    ...
+```
+
+When a field exceeds its budget, Marionette saves the full payload as a durable artifact (preserving structured Python data for `value`) and returns a shape-aware preview plus an `artifacts.load(...)` hint under `payload["spilled"]`.
+
+### Configure workspaces with `marionette.toml`
+
+Use a declarative `marionette.toml` manifest to share workspace storage, explicit `[executor]`, `[sandbox]` path grants, `[tools]`, `[deps]`, `[policy]` rules/budgets/audit sinks, and `[output_budget]` across Python code (`Runtime.from_config("marionette.toml")`), `marionette-mcp --config marionette.toml`, and `marionette-satellite serve --config marionette.toml`. Strings support strict `${ENV_VAR}` expansion and fail closed if a referenced environment variable is unset.
+
 ## Concurrency and async cleanup
 
 Both native Python and Pyodide support guest-side `asyncio.gather`, `TaskGroup`, async context managers, and async generators. Concurrent tasks can call tools and invoke workflows within a single execution; the one-active-execution rule does not serialize those calls.

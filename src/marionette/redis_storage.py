@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import builtins
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
@@ -377,7 +378,7 @@ class RedisVectorStore:
         return list(map(float, json.loads(_text(raw))["vector"]))
 
     def set(
-        self, *, workflow_name: str, part: str, fingerprint: str, vector: builtins.list[float]
+        self, *, workflow_name: str, part: str, fingerprint: str, vector: Sequence[float]
     ) -> None:
         self.client.hset(
             self.key,

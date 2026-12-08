@@ -10,6 +10,7 @@ from mcp.types import CallToolResult, TextContent
 from marionette.agent_tool import (
     TOOL_TIMEOUT_SECONDS,
     AgentSession,
+    OutputBudget,
     _validated_timeout,
     agent_instructions,
 )
@@ -60,6 +61,7 @@ def create_mcp_server(
     executor: Any | None = None,
     execution_timeout: float = TOOL_TIMEOUT_SECONDS,
     sync_deps: bool = True,
+    output_budget: OutputBudget | None = None,
 ) -> FastMCP:
     """Create an SDK-backed MCP server over an already-open Runtime facade.
 
@@ -95,6 +97,7 @@ def create_mcp_server(
             sync_deps=sync_deps,
             tool_name="run_code",
             reset_tool_name="reset_session",
+            output_budget=output_budget,
         )
         try:
             await execution.start()

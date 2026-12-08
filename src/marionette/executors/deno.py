@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import shutil
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Literal
@@ -14,7 +16,7 @@ from marionette.executors.base import (
     SubprocessWorkerConnection,
     WorkerConnection,
 )
-from marionette.sandbox import Sandbox
+from marionette.sandbox import _RESERVED_MOUNT_ROOTS, Sandbox
 from marionette.tool_config import ToolConfig
 
 
@@ -32,8 +34,12 @@ class Pyodide:
     async def open(self, *, tools: ToolConfig | None = None) -> WorkerConnection:
         if tools is not None:
             raise ValueError("Pyodide tools must be configured on Runtime, not executor.open()")
-        if self.sandbox.fs == "real" and os.name == "nt":
-            raise RuntimeError("Pyodide's real filesystem mode requires a POSIX execution host")
+        if (
+            self.sandbox.fs == "real" or self.sandbox.read_paths or self.sandbox.write_paths
+        ) and os.name == "nt":
+            raise RuntimeError("Pyodide's native filesystem mounts require a POSIX execution host")
+        resolved_read = self._resolve_scoped_paths(self.sandbox.read_paths, label="read_paths")
+        resolved_write = self._resolve_scoped_paths(self.sandbox.write_paths, label="write_paths")
         executable = Path(self.deno_executable)
         if shutil.which(self.deno_executable) is None and not executable.exists():
             raise RuntimeError(f"Deno executable not found: {self.deno_executable}")
@@ -56,7 +62,13 @@ class Pyodide:
                 self.deno_executable, deno_dir, package_cache, self.startup_timeout
             )
             process = await asyncio.create_subprocess_exec(
-                *self._run_argv(runner, deno_dir, package_cache),
+                *self._run_argv(
+                    runner,
+                    deno_dir,
+                    package_cache,
+                    read_paths=resolved_read,
+                    write_paths=resolved_write,
+                ),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -93,7 +105,31 @@ class Pyodide:
             },
         }
 
-    def _run_argv(self, runner: Path, deno_dir: Path, package_cache: Path) -> list[str]:
+    @staticmethod
+    def _resolve_scoped_paths(paths: Sequence[Path | str], *, label: str) -> tuple[str, ...]:
+        resolved: list[str] = []
+        for raw in paths:
+            target = Path(raw).expanduser().resolve()
+            text = str(target)
+            if text in _RESERVED_MOUNT_ROOTS or text.startswith("/marionette/"):
+                raise ValueError(f"Sandbox {label} cannot mount reserved path: {target}")
+            if not target.is_dir():
+                raise ValueError(
+                    f"Sandbox mounted path does not exist or is not a directory: {target}"
+                )
+            if text not in resolved:
+                resolved.append(text)
+        return tuple(resolved)
+
+    def _run_argv(
+        self,
+        runner: Path,
+        deno_dir: Path,
+        package_cache: Path,
+        *,
+        read_paths: tuple[str, ...] = (),
+        write_paths: tuple[str, ...] = (),
+    ) -> list[str]:
         argv = [
             self.deno_executable,
             "run",
@@ -116,20 +152,25 @@ class Pyodide:
             source_dir = runner.parents[2]
             guest_source = source_dir / "guest.py"
             wire_source = source_dir / "wire.py"
+            read_grants = [
+                runner.parent,
+                guest_source,
+                wire_source,
+                deno_dir,
+                package_cache,
+                *(Path(path) for path in read_paths),
+                *(Path(path) for path in write_paths),
+            ]
+            write_grants = [
+                package_cache,
+                *(Path(path) for path in write_paths),
+            ]
             argv.extend(
                 [
                     "--allow-read="
-                    + ",".join(
-                        str(path).replace(",", ",,")
-                        for path in (
-                            runner.parent,
-                            guest_source,
-                            wire_source,
-                            deno_dir,
-                            package_cache,
-                        )
-                    ),
-                    f"--allow-write={str(package_cache).replace(',', ',,')}",
+                    + ",".join(str(path).replace(",", ",,") for path in read_grants),
+                    "--allow-write="
+                    + ",".join(str(path).replace(",", ",,") for path in write_grants),
                 ]
             )
         if self.sandbox.network == "deny":
@@ -141,6 +182,15 @@ class Pyodide:
         argv.extend((str(runner), str(package_cache), self.sandbox.fs))
         if self.sandbox.fs == "real":
             argv.append(str(Path.home()))
+        elif read_paths or write_paths:
+            argv.append(
+                json.dumps(
+                    {
+                        "read": list(read_paths),
+                        "write": list(write_paths),
+                    }
+                )
+            )
         return argv
 
 

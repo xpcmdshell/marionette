@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Self
@@ -13,6 +13,7 @@ import httpx
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
+from marionette.boundary import validate_session_context
 from marionette.executors._process import _finish_cleanup
 from marionette.guest import decode_wire, encode_wire
 from marionette.results import RunEvent, RunResult, RunStream
@@ -110,8 +111,14 @@ class RuntimeClient:
         if errors:
             raise BaseExceptionGroup("Failed to close remote sessions", errors)
 
-    def session(self, *, timeout: float | None = None, sync_deps: bool = True) -> RemoteSession:
-        return RemoteSession(self, timeout=timeout, sync_deps=sync_deps)
+    def session(
+        self,
+        *,
+        timeout: float | None = None,
+        sync_deps: bool = True,
+        context: Mapping[str, Any] | None = None,
+    ) -> RemoteSession:
+        return RemoteSession(self, timeout=timeout, sync_deps=sync_deps, context=context)
 
     def agent_session(
         self,
@@ -121,6 +128,7 @@ class RuntimeClient:
         tool_name: str = "python_code",
         tool_description: str | None = None,
         reset_tool_name: str = "reset_session",
+        context: Mapping[str, Any] | None = None,
     ) -> Any:
         """Configure a serialized, resettable remote session handle with agent tool adapters."""
         from marionette.agent_tool import AgentSession
@@ -132,6 +140,7 @@ class RuntimeClient:
             tool_name=tool_name,
             tool_description=tool_description,
             reset_tool_name=reset_tool_name,
+            context=context,
         )
 
     async def call(
@@ -156,7 +165,9 @@ class RuntimeClient:
         return result.get("value") if isinstance(result, dict) and result.get("ok") else result
 
     async def _open_session(self, session: RemoteSession) -> None:
-        payload = {"timeout": session.timeout, "sync_deps": session.sync_deps}
+        payload: dict[str, Any] = {"timeout": session.timeout, "sync_deps": session.sync_deps}
+        if session.context:
+            payload["context"] = dict(session.context)
         result = await self._request("POST", "/sessions", payload)
         session._session_id = str(result["session_id"])
         session._state = "open"
@@ -231,12 +242,14 @@ class RemoteSession:
     client: RuntimeClient
     timeout: float | None = None
     sync_deps: bool = True
+    context: Mapping[str, Any] | None = None
     _session_id: str | None = field(default=None, init=False, repr=False)
     _state: str = field(default="new", init=False, repr=False)
     _active: bool = field(default=False, init=False, repr=False)
     tools: Tools = field(init=False)
 
     def __post_init__(self) -> None:
+        self.context = validate_session_context(self.context)
         self.tools = Tools(self._call_tools)
 
     async def _call_tools(self, target: str, method: str, arguments: dict[str, Any]) -> Any:

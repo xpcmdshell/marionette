@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -16,6 +17,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from marionette.boundary import validate_session_context
 from marionette.executors.base import Executor, WorkerConnection
 from marionette.guest import decode_wire, encode_wire
 from marionette.runtime import Runtime
@@ -31,7 +33,14 @@ class SatelliteServer:
 
     runtime: Runtime
     executor_factory: Callable[[], Executor]
-    auth_token: str | None
+    auth_token: str | None = None
+    authenticate: (
+        Callable[
+            [dict[str, str]],
+            Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None],
+        ]
+        | None
+    ) = None
     insecure: bool = False
     host: str = "127.0.0.1"
     port: int = 0
@@ -47,10 +56,12 @@ class SatelliteServer:
     app: Starlette = field(init=False)
 
     def __post_init__(self) -> None:
-        if self.insecure and self.auth_token:
-            raise ValueError("auth_token and insecure are mutually exclusive")
-        if not self.insecure and not self.auth_token:
-            raise ValueError("auth_token is required unless insecure=True")
+        if self.auth_token and self.authenticate is not None:
+            raise ValueError("auth_token and authenticate are mutually exclusive")
+        if self.insecure and (self.auth_token or self.authenticate is not None):
+            raise ValueError("auth_token/authenticate and insecure are mutually exclusive")
+        if not self.insecure and not self.auth_token and self.authenticate is None:
+            raise ValueError("auth_token or authenticate is required unless insecure=True")
         if self.max_timeout is not None and self.max_timeout <= 0:
             raise ValueError("max_timeout must be positive")
         self._uvicorn: uvicorn.Server | None = None
@@ -170,7 +181,7 @@ class SatelliteServer:
         )
 
     async def _call_endpoint(self, request: Request) -> JSONResponse:
-        denied = self._authorize_http(request)
+        denied, auth_context = await self._authorize_http(request)
         if denied is not None:
             return denied
         try:
@@ -185,30 +196,40 @@ class SatelliteServer:
                 session = self._sessions.get(str(session_id))
                 if session is None:
                     raise LookupError("Session not found")
+                if not self._principal_owns_session(auth_context, session):
+                    return self._forbidden_response()
                 value = await session._call_tools(target, method, arguments)
             else:
+                metadata = auth_context
+                if metadata is None and session_id is not None:
+                    existing = self._sessions.get(str(session_id))
+                    if existing is not None:
+                        metadata = existing.context
                 value = await self.runtime.call(
                     target,
                     method,
                     arguments,
                     session_id=str(session_id) if session_id is not None else None,
                     caller=str(payload.get("caller") or "sdk"),
+                    metadata=metadata,
                 )
             return JSONResponse(encode_wire({"ok": True, "value": value}))
         except Exception as exc:
             return self._error_response(exc)
 
     async def _create_session_endpoint(self, request: Request) -> JSONResponse:
-        denied = self._authorize_http(request)
+        denied, auth_context = await self._authorize_http(request)
         if denied is not None:
             return denied
         try:
             payload = await self._json_body(request)
             timeout = self._request_timeout(payload.get("timeout"))
+            session_context = auth_context if auth_context is not None else payload.get("context")
             session = self.runtime.session(
                 executor=self.executor_factory(),
                 timeout=timeout,
                 sync_deps=bool(payload.get("sync_deps", True)),
+                context=session_context,
             )
             await session.start()
             async with self._session_lock:
@@ -218,7 +239,7 @@ class SatelliteServer:
             return self._error_response(exc)
 
     async def _delete_session_endpoint(self, request: Request) -> JSONResponse:
-        denied = self._authorize_http(request)
+        denied, auth_context = await self._authorize_http(request)
         if denied is not None:
             return denied
         session_id = request.path_params["session_id"]
@@ -227,6 +248,8 @@ class SatelliteServer:
             return JSONResponse(
                 {"error": _error_info("not_found", "Session not found")}, status_code=404
             )
+        if not self._principal_owns_session(auth_context, session):
+            return self._forbidden_response()
         try:
             await session.close()
         except Exception as exc:
@@ -235,7 +258,7 @@ class SatelliteServer:
         return JSONResponse({"closed": True})
 
     async def _cancel_endpoint(self, request: Request) -> JSONResponse:
-        denied = self._authorize_http(request)
+        denied, auth_context = await self._authorize_http(request)
         if denied is not None:
             return denied
         session = self._sessions.get(request.path_params["session_id"])
@@ -243,6 +266,8 @@ class SatelliteServer:
             return JSONResponse(
                 {"error": _error_info("not_found", "Session not found")}, status_code=404
             )
+        if not self._principal_owns_session(auth_context, session):
+            return self._forbidden_response()
         try:
             await session.cancel()
             return JSONResponse({"cancelled": True})
@@ -250,8 +275,15 @@ class SatelliteServer:
             return self._error_response(exc)
 
     async def _worker_endpoint(self, websocket: WebSocket) -> None:
-        if not self._authorize_headers(websocket.headers):
+        authorized, _ = await self._authenticate_headers(websocket.headers)
+        if not authorized:
             await websocket.close(code=4401)
+            return
+        if self.authenticate is not None:
+            await websocket.close(
+                code=1008,
+                reason="Per-principal authenticate requires RuntimeClient sessions, not /worker",
+            )
             return
         await websocket.accept()
         executor = None
@@ -392,12 +424,16 @@ class SatelliteServer:
             await asyncio.gather(event_task, receive_task, return_exceptions=True)
 
     async def _stream_endpoint(self, websocket: WebSocket) -> None:
-        if not self._authorize_headers(websocket.headers):
+        authorized, auth_context = await self._authenticate_headers(websocket.headers)
+        if not authorized:
             await websocket.close(code=4401)
             return
         session = self._sessions.get(websocket.path_params["session_id"])
         if session is None:
             await websocket.close(code=4404)
+            return
+        if not self._principal_owns_session(auth_context, session):
+            await websocket.close(code=4403)
             return
         await websocket.accept()
         completed = False
@@ -451,19 +487,48 @@ class SatelliteServer:
         async with self._session_lock:
             return self._sessions.pop(session_id, None)
 
-    def _authorize_http(self, request: Request) -> JSONResponse | None:
-        if self._authorize_headers(request.headers):
-            return None
-        return JSONResponse(
-            {"error": _error_info("unauthorized", "Bearer authentication required")},
-            status_code=401,
-            headers={"www-authenticate": "Bearer"},
+    async def _authorize_http(
+        self, request: Request
+    ) -> tuple[JSONResponse | None, Mapping[str, Any] | None]:
+        authorized, context = await self._authenticate_headers(request.headers)
+        if authorized:
+            return None, context
+        return (
+            JSONResponse(
+                {"error": _error_info("unauthorized", "Bearer authentication required")},
+                status_code=401,
+                headers={"www-authenticate": "Bearer"},
+            ),
+            None,
         )
 
-    def _authorize_headers(self, headers: Any) -> bool:
+    async def _authenticate_headers(self, headers: Any) -> tuple[bool, Mapping[str, Any] | None]:
         if self.insecure:
+            return True, None
+        if self.authenticate is not None:
+            normalized = {str(k).lower(): str(v) for k, v in headers.items()}
+            try:
+                result = self.authenticate(normalized)
+                if inspect.isawaitable(result):
+                    result = await result
+            except PermissionError:
+                return False, None
+            if result is None:
+                return False, None
+            return True, validate_session_context(result)
+        return headers.get("authorization") == f"Bearer {self.auth_token}", None
+
+    def _principal_owns_session(self, auth_context: Mapping[str, Any] | None, session: Any) -> bool:
+        if self.authenticate is None:
             return True
-        return headers.get("authorization") == f"Bearer {self.auth_token}"
+        return auth_context is not None and dict(session.context) == dict(auth_context)
+
+    @staticmethod
+    def _forbidden_response() -> JSONResponse:
+        return JSONResponse(
+            {"error": _error_info("forbidden", "Authenticated principal does not own session")},
+            status_code=403,
+        )
 
     @staticmethod
     def _error_response(exc: Exception) -> JSONResponse:

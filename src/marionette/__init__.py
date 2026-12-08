@@ -8,6 +8,7 @@ from marionette.agent_tool import (
     ResetSessionTool,
     agent_instructions,
 )
+from marionette.approvals import ApprovalManager, ApprovalRequest, ApprovalRequiredError
 from marionette.boundary import BoundaryMiddleware
 from marionette.client import (
     RemoteRuntimeError,
@@ -27,10 +28,16 @@ from marionette.executors import (
 from marionette.mcp_server import create_mcp_server
 from marionette.production import (
     AuditLog,
+    AuditSink,
     BoundaryPolicyDeniedError,
+    JsonlAuditSink,
+    LoggingAuditSink,
+    OpenTelemetryAuditSink,
     PolicyDecision,
     PolicyDeniedError,
+    call_budget_middleware,
     check_runtime_health,
+    opentelemetry_middleware,
     policy_middleware,
 )
 from marionette.redis_storage import RedisStorage
@@ -58,7 +65,11 @@ logging.getLogger(__name__).addHandler(logging.NullHandler())
 
 __all__ = [
     "AgentSession",
+    "ApprovalManager",
+    "ApprovalRequest",
+    "ApprovalRequiredError",
     "AuditLog",
+    "AuditSink",
     "BoundaryMiddleware",
     "BoundaryPolicyDeniedError",
     "CLICommand",
@@ -69,10 +80,13 @@ __all__ = [
     "FileStorage",
     "HTTPEndpoint",
     "HTTPToolProvider",
+    "JsonlAuditSink",
     "LocalPython",
+    "LoggingAuditSink",
     "MCPToolProvider",
     "MicrosandboxPython",
     "ModalPython",
+    "OpenTelemetryAuditSink",
     "PolicyDecision",
     "PolicyDeniedError",
     "Pyodide",
@@ -100,9 +114,11 @@ __all__ = [
     "ToolMiddleware",
     "ToolProvider",
     "agent_instructions",
+    "call_budget_middleware",
     "check_runtime_health",
     "collect_events",
     "create_mcp_server",
+    "opentelemetry_middleware",
     "policy_middleware",
     "tool",
 ]

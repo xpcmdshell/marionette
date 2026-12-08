@@ -21,7 +21,7 @@ repos:
         always_run: true
       - id: deno-check
         name: Deno TypeScript check
-        entry: deno check src/marionette/executors/deno_runner/main.ts src/marionette/executors/deno_runner/worker.ts src/marionette/executors/deno_runner/prepare.ts
+        entry: deno check --no-config --node-modules-dir=none src/marionette/executors/deno_runner/main.ts src/marionette/executors/deno_runner/worker.ts src/marionette/executors/deno_runner/prepare.ts
         language: system
         pass_filenames: false
         always_run: true

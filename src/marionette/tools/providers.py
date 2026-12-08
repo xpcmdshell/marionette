@@ -6,7 +6,7 @@ import inspect
 import json
 import os
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
@@ -358,6 +358,12 @@ class HTTPEndpoint:
         return self.parameters if self.required is None else self.required
 
 
+HTTPAuthResolver = Callable[
+    [ToolRequest, ToolContext],
+    Mapping[str, str] | Awaitable[Mapping[str, str]],
+]
+
+
 class HTTPToolProvider:
     def __init__(
         self,
@@ -367,6 +373,7 @@ class HTTPToolProvider:
         endpoints: Sequence[HTTPEndpoint],
         description: str = "",
         headers: Mapping[str, str] | None = None,
+        auth: HTTPAuthResolver | None = None,
         timeout: float = 30.0,
         tags: Sequence[str] = ("http",),
     ) -> None:
@@ -375,6 +382,7 @@ class HTTPToolProvider:
         self.endpoints = {endpoint.name: endpoint for endpoint in endpoints}
         self.description = description
         self.headers = dict(headers or {})
+        self.auth = auth
         self.timeout = timeout
         self.tags = tuple(tags)
         self._client = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
@@ -403,16 +411,26 @@ class HTTPToolProvider:
         ]
 
     async def call(self, request: ToolRequest, context: ToolContext) -> ToolResult:
-        del context
         endpoint_name = _local_tool_name(self.namespace, request.name)
         try:
             endpoint = self.endpoints[endpoint_name]
         except KeyError as exc:
             raise LookupError(f"Tool not found: {request.name}") from exc
         arguments = {**dict(endpoint.preset), **request.arguments}
-        return ToolResult(value=await self._call(endpoint, arguments))
+        dynamic_headers: Mapping[str, str] = {}
+        if self.auth is not None:
+            resolved = self.auth(request, context)
+            if inspect.isawaitable(resolved):
+                resolved = await resolved
+            dynamic_headers = dict(resolved)
+        return ToolResult(value=await self._call(endpoint, arguments, dynamic_headers))
 
-    async def _call(self, endpoint: HTTPEndpoint, arguments: dict[str, Any]) -> Any:
+    async def _call(
+        self,
+        endpoint: HTTPEndpoint,
+        arguments: dict[str, Any],
+        dynamic_headers: Mapping[str, str] | None = None,
+    ) -> Any:
         self._validate_http_arguments(endpoint, arguments)
         body = None
         method = endpoint.method.upper()
@@ -420,7 +438,7 @@ class HTTPToolProvider:
         query_params = (
             dict(arguments.get("query_params") or {}) if endpoint.include_query_params else {}
         )
-        headers = dict(self.headers)
+        headers = httpx.Headers(self.headers)
         for key, spec in endpoint.param_config.items():
             if key not in arguments or arguments[key] is None:
                 continue
@@ -437,6 +455,10 @@ class HTTPToolProvider:
                 raise ValueError(
                     f"HTTP endpoint {endpoint.name!r} has unsupported parameter location {location!r}"
                 )
+        # Apply dynamically resolved auth headers last (case-insensitively) so endpoint
+        # header parameters cannot overwrite per-session credentials.
+        for key, value in dict(dynamic_headers or {}).items():
+            headers[str(key)] = str(value)
         url = self._url(endpoint, arguments, query_params)
         if method in {"POST", "PUT", "PATCH"} and body_params:
             body = json.dumps(body_params).encode()

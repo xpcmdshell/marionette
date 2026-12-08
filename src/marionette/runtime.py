@@ -3,11 +3,12 @@ from __future__ import annotations
 import asyncio
 import glob
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 from uuid import uuid4
 
+from marionette.approvals import ApprovalManager, ApprovalStore
 from marionette.artifacts import ArtifactStore, MemoryArtifactStore
 from marionette.boundary import (
     BoundaryContext,
@@ -46,6 +47,7 @@ class Runtime:
         artifacts: ArtifactStore | None = None,
         workflows: WorkflowLibrary | None = None,
         deps: DependencyManager | Sequence[str] | None = None,
+        approvals: ApprovalManager | ApprovalStore | None = None,
         middleware: Sequence[BoundaryMiddleware] = (),
     ) -> None:
         if tools is not None and not isinstance(tools, ToolConfig):
@@ -82,6 +84,15 @@ class Runtime:
             )
         self._tool_config = tools
         self._registry: ToolRegistry | None = None
+        if isinstance(approvals, ApprovalManager):
+            self.approvals = approvals
+        elif approvals is not None:
+            self.approvals = ApprovalManager(approvals)
+        else:
+            approval_store_factory = getattr(storage, "approval_store", None)
+            self.approvals = ApprovalManager(
+                approval_store_factory() if callable(approval_store_factory) else None
+            )
         self.middleware = tuple(middleware)
         self.artifacts, self.workflows, self.deps = make_services(self.call)
         self._sessions: set[Session] = set()
@@ -165,7 +176,12 @@ class Runtime:
             raise BaseExceptionGroup("Failed to close runtime sessions", errors)
 
     def session(
-        self, *, executor: Executor, timeout: float | None = None, sync_deps: bool = True
+        self,
+        *,
+        executor: Executor,
+        timeout: float | None = None,
+        sync_deps: bool = True,
+        context: Mapping[str, Any] | None = None,
     ) -> Session:
         """Configure an interpreter, provisioning approved dependencies when started.
 
@@ -179,7 +195,9 @@ class Runtime:
                 "Choose an executor explicitly: LocalPython, Pyodide, MicrosandboxPython, "
                 "ModalPython, SpritePython, or RemotePython"
             )
-        return Session(self, executor=executor, timeout=timeout, sync_deps=sync_deps)
+        return Session(
+            self, executor=executor, timeout=timeout, sync_deps=sync_deps, context=context
+        )
 
     def agent_session(
         self,
@@ -191,6 +209,7 @@ class Runtime:
         tool_name: str = "python_code",
         tool_description: str | None = None,
         reset_tool_name: str = "reset_session",
+        context: Mapping[str, Any] | None = None,
     ) -> AgentSession:
         """Configure a serialized, resettable session handle with agent tool adapters."""
         from marionette.agent_tool import AgentSession
@@ -205,6 +224,7 @@ class Runtime:
             tool_name=tool_name,
             tool_description=tool_description,
             reset_tool_name=reset_tool_name,
+            context=context,
         )
 
     def _validate_executor(self, executor: Executor) -> None:
@@ -248,10 +268,17 @@ class Runtime:
         *,
         session_id: str,
         caller: str,
+        execution_id: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
     ) -> Any:
         self._require_open()
         request = BoundaryRequest("tools", method, dict(arguments), request_id=str(uuid4()))
-        context = BoundaryContext(caller=caller, session_id=session_id)
+        context = BoundaryContext(
+            caller=caller,
+            session_id=session_id,
+            execution_id=execution_id,
+            metadata=metadata if metadata is not None else {},
+        )
         return (await call_boundary(self.middleware, request, context, self._dispatch)).value
 
     def _require_open(self) -> None:
@@ -268,12 +295,19 @@ class Runtime:
         *,
         session_id: str | None = None,
         caller: str = "sdk",
+        execution_id: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
     ) -> Any:
         self._require_open()
         if target == "tools":
             raise ValueError("Tool operations require a session; use session.tools")
         request = BoundaryRequest(target, method, dict(arguments), request_id=str(uuid4()))
-        context = BoundaryContext(caller=caller, session_id=session_id or "workspace")
+        context = BoundaryContext(
+            caller=caller,
+            session_id=session_id or "workspace",
+            execution_id=execution_id,
+            metadata=metadata if metadata is not None else {},
+        )
         return (await call_boundary(self.middleware, request, context, self._dispatch)).value
 
     async def _dispatch(self, request: BoundaryRequest, context: BoundaryContext) -> BoundaryResult:
@@ -297,7 +331,12 @@ class Runtime:
                         dict(args.get("arguments") or {}),
                         request_id=request.request_id,
                     ),
-                    ToolContext(caller=context.caller, session_id=context.session_id),
+                    ToolContext(
+                        caller=context.caller,
+                        session_id=context.session_id,
+                        execution_id=context.execution_id,
+                        metadata=context.metadata,
+                    ),
                 )
                 return BoundaryResult(value)
         elif target == "artifacts":

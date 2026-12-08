@@ -3,9 +3,12 @@ from __future__ import annotations
 import asyncio
 import inspect
 import keyword
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
+
+_EMPTY_METADATA: Mapping[str, Any] = MappingProxyType({})
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,6 +22,8 @@ class ToolRequest:
 class ToolContext:
     caller: str
     session_id: str
+    execution_id: str | None = None
+    metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_METADATA)
 
 
 @dataclass(frozen=True, slots=True)

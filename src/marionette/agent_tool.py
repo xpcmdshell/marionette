@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib.resources import files
 from typing import Any, Protocol, Self
@@ -165,10 +166,13 @@ class AgentSession:
         tool_name: str = "python_code",
         tool_description: str | None = None,
         reset_tool_name: str = "reset_session",
+        context: Mapping[str, Any] | None = None,
     ) -> None:
+        from marionette.boundary import validate_session_context
         from marionette.client import RuntimeClient
 
         self.timeout = _validated_timeout(timeout)
+        self.context = validate_session_context(context)
         if isinstance(runtime_or_client, RuntimeClient):
             if executor is not None:
                 raise ValueError(
@@ -269,9 +273,13 @@ class AgentSession:
         from marionette.client import RuntimeClient
 
         session = (
-            self.runtime.session()
+            self.runtime.session(context=self.context or None)
             if isinstance(self.runtime, RuntimeClient)
-            else self.runtime.session(executor=self.executor, sync_deps=self.sync_deps)
+            else self.runtime.session(
+                executor=self.executor,
+                sync_deps=self.sync_deps,
+                context=self.context or None,
+            )
         )
         await session.start()
         self._session = session
@@ -292,6 +300,8 @@ def serialize_run_result(result: RunResult, *, include_events: bool = False) -> 
         "stderr": result.stderr,
         "error": serialize_error(result.error),
     }
+    if result.pending_approval is not None:
+        payload["pending_approval"] = dict(result.pending_approval)
     if include_events:
         payload["events"] = [serialize_event(event) for event in result.events]
     return payload

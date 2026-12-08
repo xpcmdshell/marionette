@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import socket
+import subprocess
 import sys
 import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -572,3 +576,143 @@ async def test_openapi_wire_names_keywords_collisions_and_callable_parameter_doc
 
     docs = _extract_parameter_docs(_CallableTool(), ("customer",))
     assert docs == {"customer": {"description": "Callable customer ID"}}
+
+    # Swagger 2.0 and relative servers[0].url on non-URL specs fail closed with clear messages.
+    with pytest.raises(ValueError, match="Swagger 2.0"):
+        HTTPToolProvider.from_openapi("legacy", {"swagger": "2.0", "paths": {}}, allow_all=True)
+    with pytest.raises(ValueError, match="relative"):
+        HTTPToolProvider.from_openapi(
+            "rel",
+            {"openapi": "3.0.3", "servers": [{"url": "/api/v3"}], "paths": {}},
+            allow_all=True,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    os.environ.get("MARIONETTE_RUN_NETWORK_E2E") != "1",
+    reason="Set MARIONETTE_RUN_NETWORK_E2E=1 to exercise live public OpenAPI specs",
+)
+async def test_openapi_live_petstore3_resolves_relative_server_url_and_executes(
+    tmp_path: Path,
+) -> None:
+    # Petstore3 defines relative servers: [{"url": "/api/v3"}] — must resolve automatically!
+    petstore = HTTPToolProvider.from_openapi(
+        "petstore",
+        "https://petstore3.swagger.io/api/v3/openapi.json",
+        include=["GET /pet/findByStatus"],
+        timeout=30.0,
+    )
+    assert petstore.base_url == "https://petstore3.swagger.io/api/v3"
+
+    async with Runtime(tools=ToolConfig.local(petstore)) as runtime:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
+        ) as session:
+            result = (
+                (
+                    await session.run(
+                        'pets = await tools.petstore.findPetsByStatus(status="available")\n'
+                        '{"is_list": isinstance(pets, list), "count": len(pets)}'
+                    )
+                )
+                .raise_for_status()
+                .value
+            )
+    assert result["is_list"] is True
+    assert result["count"] > 0
+
+
+@pytest.mark.asyncio
+async def test_marionette_mcp_config_http_transport_binary_end_to_end(tmp_path: Path) -> None:
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    manifest = tmp_path / "marionette.toml"
+    manifest.write_text(
+        f"""
+[workspace]
+storage = "file"
+path = "./state"
+
+[executor]
+type = "local"
+python = "{sys.executable}"
+
+[deps]
+sync_on_start = false
+
+[policy]
+audit_jsonl = "./state/audit.jsonl"
+
+[[policy.rules]]
+action = "artifacts.delete"
+effect = "deny"
+rule_id = "http-mcp-no-delete"
+reason = "Blocked via manifest over HTTP MCP"
+
+[output_budget]
+max_value_bytes = 150
+artifact_prefix = "_http_spilled"
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "marionette.cli.mcp",
+            "--config",
+            str(manifest),
+            "--transport",
+            "http",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--http-auth-token",
+            "mcp-http-secret",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        for _ in range(50):
+            with socket.socket() as sock:
+                if sock.connect_ex(("127.0.0.1", port)) == 0:
+                    break
+            time.sleep(0.1)
+
+        async with streamablehttp_client(
+            f"http://127.0.0.1:{port}/mcp",
+            headers={"Authorization": "Bearer mcp-http-secret"},
+        ) as (read, write, _):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                res = await client.call_tool(
+                    "run_code", {"code": '[{"k": i, "v": "z" * 20} for i in range(20)]'}
+                )
+                assert not res.isError
+                assert res.structuredContent is not None
+                artifact = res.structuredContent["spilled"]["value"]["artifact"]
+                reloaded = await client.call_tool(
+                    "run_code", {"code": f"len(await artifacts.load({artifact!r}))"}
+                )
+                assert not reloaded.isError
+                assert reloaded.structuredContent is not None
+                assert reloaded.structuredContent["value"] == 20
+
+                denied = await client.call_tool(
+                    "run_code", {"code": f"await artifacts.delete({artifact!r})"}
+                )
+                assert denied.isError
+                assert denied.structuredContent is not None
+                assert "http-mcp-no-delete" in denied.structuredContent["error"]["message"]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)

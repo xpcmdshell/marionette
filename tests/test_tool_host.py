@@ -19,6 +19,13 @@ from marionette.executors.host_assets import stage_host_sources, tool_host_confi
 from marionette.wire import decode_message, encode_message
 
 _TOOL_WORKSPACE = Path(__file__).parent / "fixtures" / "execution_host"
+_SHARED_DENO_DIR: Path | None = None
+
+
+@pytest.fixture(autouse=True)
+def _bind_shared_deno_cache(deno_cache_dir: Path) -> None:
+    global _SHARED_DENO_DIR
+    _SHARED_DENO_DIR = deno_cache_dir
 
 
 @dataclass
@@ -42,6 +49,8 @@ class _HostExecutor:
             env=self.env,
         )
         settings["deno_executable"] = os.environ.get("MARIONETTE_DENO", "deno")
+        if _SHARED_DENO_DIR is not None:
+            settings["deno_dir"] = str(_SHARED_DENO_DIR)
         config.write_text(json.dumps(settings))
         process = await asyncio.create_subprocess_exec(
             sys.executable,

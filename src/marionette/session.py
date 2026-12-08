@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import math
 import weakref
 from collections.abc import AsyncGenerator, Coroutine, Mapping
@@ -20,6 +21,7 @@ from marionette.boundary import (
     validate_session_context,
 )
 from marionette.executors._process import _finish_cleanup
+from marionette.guest import encode_wire
 from marionette.results import ErrorInfo, RunEvent, RunResult, RunStream
 from marionette.services import Tools
 from marionette.wire import EncodeError, decode_message, encode_message
@@ -61,6 +63,30 @@ def _timeout(value: float | None) -> float | None:
     if value is not None and (not math.isfinite(value) or value <= 0):
         raise ValueError("timeout must be a finite positive number or None")
     return value
+
+
+def _workflow_invoke_code(name: str, arguments: Mapping[str, Any]) -> str:
+    if not isinstance(name, str) or not name.isidentifier() or name.startswith("_"):
+        raise ValueError(f"Invalid workflow name: {name!r}")
+    encoded = json.dumps(encode_wire(dict(arguments)), separators=(",", ":"))
+    return (
+        "async def __mrn_invoke_workflow():\n"
+        "    import base64, json\n"
+        "    def _dec(v):\n"
+        "        if isinstance(v, dict):\n"
+        "            if set(v) == {'__marionette_bytes__'}:\n"
+        "                return base64.b64decode(v['__marionette_bytes__'].encode('ascii'))\n"
+        "            return {k: _dec(x) for k, x in v.items()}\n"
+        "        if isinstance(v, list):\n"
+        "            return [_dec(x) for x in v]\n"
+        "        return v\n"
+        f"    return await workflows.invoke({name!r}, **_dec(json.loads({encoded!r})))\n"
+        "try:\n"
+        "    __mrn_wf_result = await __mrn_invoke_workflow()\n"
+        "finally:\n"
+        "    globals().pop('__mrn_invoke_workflow', None)\n"
+        "globals().pop('__mrn_wf_result')\n"
+    )
 
 
 class _ExecutionClock:
@@ -149,6 +175,10 @@ class Session:
         self.id = str(uuid4())
         self.timeout = _timeout(timeout)
         self.context = validate_session_context(context)
+        self._context_bound = bool(self.context)
+        self._binding = False
+        self._has_executed = False
+        self._startup_sync_active = False
         self._sync_deps = sync_deps
         self._state = "new"
         self._start_lock = asyncio.Lock()
@@ -237,9 +267,16 @@ class Session:
                         raise SessionClosedError("Session was closed during initialization")
                     self._state = "open"
                     if self._sync_deps and self.runtime._deps.list():
-                        result = await self.run(
-                            "await deps.sync()", timeout=self.executor.startup_timeout
-                        )
+                        self._startup_sync_active = True
+                        try:
+                            result = await self.run(
+                                "await deps.sync()", timeout=self.executor.startup_timeout
+                            )
+                        finally:
+                            self._startup_sync_active = False
+                            # Startup dependency sync does not count as user execution;
+                            # a newly synced warm session may still bind caller context once.
+                            self._has_executed = False
                         if result.status != "ok" or (
                             isinstance(result.value, dict) and result.value.get("failed")
                         ):
@@ -339,18 +376,60 @@ class Session:
     async def __aexit__(self, *_exc: object) -> None:
         await self.close()
 
+    async def bind_context(self, context: Mapping[str, Any]) -> None:
+        """Bind caller context once on a pristine, unexecuted open session (used by SessionPool)."""
+        if not self.is_running:
+            raise SessionClosedError("Session is not running; open a new session")
+        if self._has_executed:
+            raise RuntimeError("Cannot bind context after code has executed in this session")
+        if self._context_bound:
+            raise RuntimeError("Session context has already been bound")
+        if self._active is not None or self._binding:
+            raise SessionBusyError("Session already has an active operation")
+        validated = validate_session_context(context)
+        self._binding = True
+        try:
+            if self._tool_host == "executor":
+                try:
+                    reply = await self._request(
+                        {"type": "session.bind", "context": dict(validated)}
+                    )
+                    if reply.get("type") != "session.bound":
+                        raise RuntimeError(f"Tool host rejected context binding: {reply!r}")
+                except BaseException:
+                    await self._retire()
+                    raise
+            self.context = validated
+            self._context_bound = True
+        finally:
+            self._binding = False
+
     async def run(self, code: str, *, timeout: float | None = None) -> RunResult:
         async with self.stream(code, timeout=timeout) as stream:
             async for _ in stream:
                 pass
         return stream.result
 
+    async def invoke_workflow(
+        self,
+        name: str,
+        arguments: Mapping[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> RunResult:
+        """Invoke a persisted workflow deterministically without an LLM in the loop."""
+        merged = {**dict(arguments or {}), **kwargs}
+        return await self.run(_workflow_invoke_code(name, merged), timeout=timeout)
+
     @asynccontextmanager
     async def stream(self, code: str, *, timeout: float | None = None) -> AsyncGenerator[RunStream]:
         if not self.is_running:
             raise SessionClosedError("Session is not running; open a new session")
-        if self._active is not None:
+        if self._active is not None or self._binding:
             raise SessionBusyError("Session already has an active execution")
+        if not self._startup_sync_active:
+            self._has_executed = True
         deadline = _timeout(self.timeout if timeout is None else timeout)
         queue: asyncio.Queue[RunEvent | None] = asyncio.Queue()
         self._events = queue
@@ -486,13 +565,14 @@ class Session:
                 # Snapshot execution ContextVars (active OTel span, compute clock controls,
                 # caller correlation IDs) so host.call tasks spawned by the reader inherit them.
                 self._active_context = copy_context()
-                response = await self._request(
-                    {
-                        "type": "exec",
-                        "id": self._execution_id,
-                        "code": str(next_request.arguments["code"]),
-                    }
-                )
+                exec_msg: dict[str, Any] = {
+                    "type": "exec",
+                    "id": self._execution_id,
+                    "code": str(next_request.arguments["code"]),
+                }
+                if self._startup_sync_active:
+                    exec_msg["startup_sync"] = True
+                response = await self._request(exec_msg)
                 if response.get("type") != "exec.result":
                     raise RuntimeError(f"Unexpected worker response: {response!r}")
                 # Cancel unfinished tool work, but let started replies finish before

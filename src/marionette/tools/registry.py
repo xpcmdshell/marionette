@@ -40,6 +40,7 @@ class ToolSpec:
     tags: tuple[str, ...] = ()
     namespace_description: str = ""
     signature: str = ""
+    parameter_docs: dict[str, Any] = field(default_factory=dict)
 
 
 ToolMiddleware = Callable[
@@ -99,6 +100,8 @@ def _spec_record(spec: ToolSpec) -> dict[str, Any]:
     record = asdict(spec)
     if not record.get("signature"):
         record.pop("signature", None)
+    if not record.get("parameter_docs"):
+        record.pop("parameter_docs", None)
     return record
 
 

@@ -79,6 +79,8 @@ class _ToolHost:
         self.manifest: list[dict[str, Any]] = []
         self.session_id = ""
         self.session_context = validate_session_context(None)
+        self._context_bound = False
+        self._has_executed = False
         self.execution_id: str | None = None
         self.calls: set[asyncio.Task[None]] = set()
         self.guest_calls: set[asyncio.Task[None]] = set()
@@ -96,6 +98,7 @@ class _ToolHost:
             )
         self.session_id = str(message.get("session_id") or message["id"])
         self.session_context = validate_session_context(message.get("context"))
+        self._context_bound = bool(self.session_context)
         self.registry = await _registry(self.config)
         self.manifest = list((await self.registry.manifest())["tools"])
         executor = Pyodide(
@@ -231,9 +234,20 @@ class _ToolHost:
             if kind == "tools.request":
                 self._start_call(message, guest=False)
                 continue
+            if kind == "session.bind":
+                if self._context_bound or self._has_executed or self.execution_id is not None:
+                    raise RuntimeError(
+                        "Cannot bind context on a session that is already bound or has executed"
+                    )
+                self.session_context = validate_session_context(message.get("context"))
+                self._context_bound = True
+                await self.control.message({"type": "session.bound", "id": message["id"]})
+                continue
             if kind == "exec":
                 if self.execution_id is not None:
                     raise RuntimeError("Tool host already has an active execution")
+                if not message.get("startup_sync"):
+                    self._has_executed = True
                 self.execution_id = str(message["id"])
             elif kind != "host.result":
                 raise ValueError(f"Unexpected application message: {kind}")

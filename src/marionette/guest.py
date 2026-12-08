@@ -93,6 +93,9 @@ def _callable_summary(method: str, tool: Mapping[str, Any]) -> dict[str, Any]:
     signature = tool.get("signature")
     if signature:
         summary["signature"] = str(signature)
+    parameter_docs = tool.get("parameter_docs")
+    if isinstance(parameter_docs, Mapping) and parameter_docs:
+        summary["parameter_docs"] = dict(parameter_docs)
     return summary
 
 

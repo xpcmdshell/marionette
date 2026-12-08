@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
+from marionette.approvals import FileApprovalStore
 from marionette.artifacts import ArtifactStore, FileArtifactStore
 from marionette.dependencies import DependencyManager, DependencyStore, FileDependencyStore
 from marionette.workflows import (
@@ -54,6 +55,7 @@ class FileStorage:
         self.workflows_path.mkdir(parents=True, exist_ok=True)
         self.deps_path.mkdir(parents=True, exist_ok=True)
         self.vector_path.mkdir(parents=True, exist_ok=True)
+        self.approvals_path.mkdir(parents=True, exist_ok=True)
 
     @property
     def workspace_path(self) -> Path:
@@ -79,6 +81,10 @@ class FileStorage:
     def vector_path(self) -> Path:
         return self.workspace_path / "vectors"
 
+    @property
+    def approvals_path(self) -> Path:
+        return self.workspace_path / "approvals"
+
     def artifact_store(self) -> FileArtifactStore:
         return FileArtifactStore(self.artifacts_path)
 
@@ -98,6 +104,9 @@ class FileStorage:
 
     def vector_store(self) -> FileVectorStore:
         return FileVectorStore(self.vector_path)
+
+    def approval_store(self) -> FileApprovalStore:
+        return FileApprovalStore(self.approvals_path)
 
 
 def _validate_workspace_id(workspace_id: str) -> str:

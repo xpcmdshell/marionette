@@ -31,18 +31,19 @@ class RunResult:
     stderr: str = ""
     error: ErrorInfo | None = None
     events: Sequence[RunEvent] = ()
+    pending_approval: dict[str, Any] | None = None
 
     def completed_event(self) -> RunEvent:
-        return RunEvent(
-            kind="run.completed",
-            data={
-                "status": self.status,
-                "value": self.value,
-                "stdout": self.stdout,
-                "stderr": self.stderr,
-                "error": None if self.error is None else self.error.to_dict(),
-            },
-        )
+        data: dict[str, Any] = {
+            "status": self.status,
+            "value": self.value,
+            "stdout": self.stdout,
+            "stderr": self.stderr,
+            "error": None if self.error is None else self.error.to_dict(),
+        }
+        if self.pending_approval is not None:
+            data["pending_approval"] = dict(self.pending_approval)
+        return RunEvent(kind="run.completed", data=data)
 
     def raise_for_status(self) -> Self:
         """Return self when the run succeeded; raise RunError carrying this result otherwise."""
@@ -101,6 +102,7 @@ def collect_events(events: Sequence[RunEvent]) -> RunResult:
         )
     error_data = completed.data.get("error")
     error = None if error_data is None else ErrorInfo(**dict(error_data))
+    pending = completed.data.get("pending_approval")
     return RunResult(
         status=str(completed.data.get("status") or "error"),
         value=completed.data.get("value"),
@@ -108,6 +110,7 @@ def collect_events(events: Sequence[RunEvent]) -> RunResult:
         stderr=str(completed.data.get("stderr") or stderr),
         error=error,
         events=tuple(events),
+        pending_approval=dict(pending) if isinstance(pending, dict) else None,
     )
 
 

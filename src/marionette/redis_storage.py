@@ -3,11 +3,17 @@ from __future__ import annotations
 import base64
 import builtins
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
+from marionette.approvals import (
+    ApprovalRequest,
+    ApprovalStatus,
+    _context_matches,
+    _is_expired,
+)
 from marionette.artifacts import Artifact
 from marionette.dependencies import (
     DependencyManager,
@@ -16,6 +22,7 @@ from marionette.dependencies import (
     _normalize_package_spec,
     _package_base_name,
 )
+from marionette.guest import decode_wire, encode_wire
 from marionette.storage import _validate_workspace_id
 from marionette.workflows import (
     Workflow,
@@ -65,6 +72,9 @@ class RedisStorage:
 
     def vector_store(self) -> RedisVectorStore:
         return RedisVectorStore(self.client, f"{self.key_prefix}:vectors")
+
+    def approval_store(self) -> RedisApprovalStore:
+        return RedisApprovalStore(self.client, f"{self.key_prefix}:approvals")
 
     def close(self) -> None:
         if self._owns_client and hasattr(self.client, "close"):
@@ -435,3 +445,152 @@ def _text(value: Any) -> str:
 
 def _vector_key(workflow_name: str, part: str, fingerprint: str) -> str:
     return f"{workflow_name}:{part}:{fingerprint}"
+
+
+class RedisApprovalStore:
+    def __init__(self, client: Any, prefix: str) -> None:
+        self.client = client
+        self.prefix = prefix
+
+    @property
+    def _records_key(self) -> str:
+        return f"{self.prefix}:records"
+
+    def save(self, request: ApprovalRequest) -> None:
+        self.client.hset(
+            self._records_key,
+            request.id,
+            json.dumps(encode_wire(request.to_dict()), sort_keys=True),
+        )
+
+    def get(self, approval_id: str) -> ApprovalRequest | None:
+        raw = self.client.hget(self._records_key, approval_id)
+        if raw is None:
+            return None
+        return ApprovalRequest.from_dict(decode_wire(json.loads(_text(raw))))
+
+    def list(self, *, status: ApprovalStatus | None = None) -> builtins.list[ApprovalRequest]:
+        raw_map = self.client.hgetall(self._records_key) or {}
+        items = [
+            ApprovalRequest.from_dict(decode_wire(json.loads(_text(value))))
+            for value in raw_map.values()
+        ]
+        if status is not None:
+            items = [item for item in items if item.status == status]
+        return sorted(items, key=lambda item: item.created_at)
+
+    def decide(
+        self,
+        approval_id: str,
+        *,
+        status: Literal["approved", "denied"],
+        approver: str,
+        note: str | None = None,
+    ) -> ApprovalRequest:
+        now = datetime.now(UTC)
+        watch_errors = _redis_watch_errors()
+        for _ in range(16):
+            pipe = self.client.pipeline()
+            try:
+                pipe.watch(self._records_key)
+                raw = pipe.hget(self._records_key, approval_id)
+                if raw is None:
+                    pipe.unwatch()
+                    raise LookupError(f"Approval request not found: {approval_id}")
+                existing = ApprovalRequest.from_dict(decode_wire(json.loads(_text(raw))))
+                if status == "approved" and _is_expired(existing, now):
+                    expired = replace(existing, status="expired")
+                    pipe.multi()
+                    pipe.hset(
+                        self._records_key,
+                        approval_id,
+                        json.dumps(encode_wire(expired.to_dict()), sort_keys=True),
+                    )
+                    pipe.execute()
+                    raise ValueError(f"Approval request {approval_id} has expired")
+                if existing.status != "pending":
+                    pipe.unwatch()
+                    raise ValueError(
+                        f"Approval request {approval_id} cannot be {status} "
+                        f"from status {existing.status!r}"
+                    )
+                decided = replace(
+                    existing,
+                    status=status,
+                    approver=approver,
+                    decision_note=note,
+                    decided_at=now.isoformat(),
+                )
+                pipe.multi()
+                pipe.hset(
+                    self._records_key,
+                    approval_id,
+                    json.dumps(encode_wire(decided.to_dict()), sort_keys=True),
+                )
+                pipe.execute()
+                return decided
+            except watch_errors:
+                continue
+            finally:
+                pipe.reset()
+        raise RuntimeError("Failed to decide approval due to concurrent Redis modifications")
+
+    def consume_matching(
+        self,
+        *,
+        action: str,
+        arguments_hash: str,
+        context: dict[str, Any] | Any = None,
+        match_context_keys: Any = (),
+    ) -> ApprovalRequest | None:
+        now = datetime.now(UTC)
+        candidate_context = dict(context or {})
+        watch_errors = _redis_watch_errors()
+        for _ in range(16):
+            pipe = self.client.pipeline()
+            try:
+                pipe.watch(self._records_key)
+                raw_map = pipe.hgetall(self._records_key) or {}
+                items = [
+                    ApprovalRequest.from_dict(decode_wire(json.loads(_text(value))))
+                    for value in raw_map.values()
+                ]
+                selected: ApprovalRequest | None = None
+                expired_updates: list[ApprovalRequest] = []
+                for item in sorted(items, key=lambda entry: entry.created_at):
+                    if item.status != "approved":
+                        continue
+                    if item.action != action or item.arguments_hash != arguments_hash:
+                        continue
+                    if _is_expired(item, now):
+                        expired_updates.append(replace(item, status="expired"))
+                        continue
+                    if not _context_matches(item.context, candidate_context, match_context_keys):
+                        continue
+                    selected = item
+                    break
+                if selected is None and not expired_updates:
+                    pipe.unwatch()
+                    return None
+                pipe.multi()
+                for expired in expired_updates:
+                    pipe.hset(
+                        self._records_key,
+                        expired.id,
+                        json.dumps(encode_wire(expired.to_dict()), sort_keys=True),
+                    )
+                consumed: ApprovalRequest | None = None
+                if selected is not None:
+                    consumed = replace(selected, status="consumed", consumed_at=now.isoformat())
+                    pipe.hset(
+                        self._records_key,
+                        consumed.id,
+                        json.dumps(encode_wire(consumed.to_dict()), sort_keys=True),
+                    )
+                pipe.execute()
+                return consumed
+            except watch_errors:
+                continue
+            finally:
+                pipe.reset()
+        raise RuntimeError("Failed to consume approval due to concurrent Redis modifications")

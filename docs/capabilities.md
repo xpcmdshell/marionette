@@ -289,28 +289,55 @@ runtime = Runtime(workflows=library)
 
 `FileStorage` and `RedisStorage` also provide durable vector stores via `storage.vector_store()`.
 
-## Apply policy and audit middleware
+## Apply policy, approvals, budgets, and audit sinks
 
-`policy_middleware` enforces policy decisions on both Runtime boundary calls (`code`,
+`policy_middleware` enforces sync or async policy decisions on both Runtime boundary calls (`code`,
 `artifacts`, `workflows`, `deps`, and local `tools` via `Runtime(middleware=[...])`) and
 provider-level tool calls (`ToolConfig.local(providers, middleware=[...])`). Passing
-`audit_log=AuditLog()` is optional; omit it to enforce policy without retaining audit entries.
-For a portable Python factory, put the tool middleware on its returned `ToolRegistry`, so it
-runs with the providers and covers both script calls and direct `session.tools` calls:
+`audit_log=AuditLog()` is optional; supply `JsonlAuditSink(path)`, `LoggingAuditSink()`, or
+`OpenTelemetryAuditSink()` to stream structured audit records durably (with `retain_entries=False`
+for constant memory in long-lived servers). Pair `opentelemetry_middleware()` (requires
+`marionette[otel]`) with your application's OpenTelemetry `Tracer` to emit nested spans for
+`code.run`, tool calls, and storage operations with session/execution/principal attributes.
+
+Attach non-secret caller metadata (`user_id`, `tenant_id`, `roles`) per session with
+`runtime.session(executor=..., context={...})` or `SatelliteServer(..., authenticate=...)`.
+Marionette propagates that metadata and each run's `execution_id` onto `BoundaryContext`,
+`ToolContext`, and every `AuditLog` entry. Keep credentials out of `context`; resolve per-user
+headers dynamically on `HTTPToolProvider(..., auth=resolve_headers)` instead.
+
+For human-in-the-loop approvals, return `PolicyDecision.require_approval(...)` from your policy:
+
+- **Interactive approval (in-session):** pass `on_approval=async_approver` to `policy_middleware`.
+  Marionette pauses the active session's compute deadline while awaiting the human decision, so
+  a 30–60 second compute timeout does not kill an approval in progress.
+- **Durable async approval (minutes to days):** pass `approval_store=runtime.approvals` (backed
+  by `FileStorage` or `RedisStorage`) and optional `match_context_keys=("tenant_id",)`. The run
+  returns `RunResult(status="approval_required", pending_approval=...)` without killing the
+  interpreter so you can close the session/VM immediately. Later, call
+  `runtime.approvals.approve(approval_id, approver=...)`; the resulting single-use grant is
+  pinned to the exact canonical action and arguments hash.
+
+Use `call_budget_middleware(max_calls_per_run=..., per_namespace={...})` to cap tool fan-out
+within a single execution. For a portable Python factory, put tool middleware on its returned
+`ToolRegistry` so it runs with the providers and covers both script calls and direct
+`session.tools` calls:
 
 ```python
 from marionette import (
     AuditLog,
+    JsonlAuditSink,
     PolicyDecision,
     PythonToolProvider,
     Runtime,
     ToolConfig,
+    call_budget_middleware,
     policy_middleware,
 )
 
-audit = AuditLog()
+audit = AuditLog(sink=JsonlAuditSink(".marionette/audit.jsonl"))
 
-def evaluate(request, context):
+async def evaluate(request, context):
     if request.name == "ops.secret":
         return PolicyDecision.deny(rule_id="no-secrets", reason="Restricted tool")
     return PolicyDecision.allow(rule_id="allow-ops", reason="Approved tool")
@@ -318,7 +345,10 @@ def evaluate(request, context):
 runtime = Runtime(
     tools=ToolConfig.local(
         PythonToolProvider("ops", [status, secret]),
-        middleware=[policy_middleware(evaluate, audit_log=audit)],
+        middleware=[
+            policy_middleware(evaluate, audit_log=audit),
+            call_budget_middleware(max_calls_per_run=50, audit_log=audit),
+        ],
     )
 )
 ```

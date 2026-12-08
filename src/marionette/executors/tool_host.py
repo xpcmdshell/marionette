@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from marionette import wire
+from marionette.approvals import ApprovalRequiredError
+from marionette.boundary import validate_session_context
 from marionette.executors import native_stdio
 from marionette.executors._process import _finish_cleanup
 from marionette.executors.base import WorkerConnection
@@ -76,6 +78,7 @@ class _ToolHost:
         self.worker: WorkerConnection | None = None
         self.manifest: list[dict[str, Any]] = []
         self.session_id = ""
+        self.session_context = validate_session_context(None)
         self.execution_id: str | None = None
         self.calls: set[asyncio.Task[None]] = set()
         self.guest_calls: set[asyncio.Task[None]] = set()
@@ -92,6 +95,7 @@ class _ToolHost:
                 "Configure Runtime with ToolConfig.directory() or ToolConfig.factory() instead."
             )
         self.session_id = str(message.get("session_id") or message["id"])
+        self.session_context = validate_session_context(message.get("context"))
         self.registry = await _registry(self.config)
         self.manifest = list((await self.registry.manifest())["tools"])
         executor = Pyodide(
@@ -146,7 +150,12 @@ class _ToolHost:
                 dict(arguments.get("arguments") or {}),
                 request_id=request_id,
             ),
-            ToolContext(caller="interpreter" if guest else "sdk", session_id=self.session_id),
+            ToolContext(
+                caller="interpreter" if guest else "sdk",
+                session_id=self.session_id,
+                execution_id=self.execution_id if guest else None,
+                metadata=self.session_context,
+            ),
         )
 
     async def _call(self, message: dict[str, Any], *, guest: bool) -> None:
@@ -183,6 +192,14 @@ class _ToolHost:
                 method, arguments, guest=guest, request_id=str(message["id"])
             )
             packet = wire.encode_message({**response, "ok": True, "value": value})
+        except ApprovalRequiredError as exc:
+            error = {
+                "kind": "approval_required",
+                "message": str(exc),
+                "traceback": None,
+            }
+            packet = wire.encode_message({**response, "ok": False, "error": error})
+            await emit("approval_required", approval=exc.approval.to_dict(), error=error)
         except Exception as exc:
             error = {
                 "kind": str(getattr(exc, "kind", type(exc).__name__)),

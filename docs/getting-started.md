@@ -27,6 +27,7 @@ Marionette requires Python 3.13 or newer. Install the core package plus any opti
 | `marionette[modal]` | Managed Modal CPU sandboxes via `ModalPython` |
 | `marionette[sprites]` | Ephemeral Sprite VMs via `SpritePython` |
 | `marionette[semantic]` | Local sentence-transformer embeddings for `EmbeddingWorkflowSearch` |
+| `marionette[otel]` | OpenTelemetry span tracing (`opentelemetry_middleware`, `OpenTelemetryAuditSink`) |
 | `marionette[copilot]` | GitHub Copilot SDK agent example (`examples/copilot_sdk_agent/`) |
 
 ## Run the quickstart

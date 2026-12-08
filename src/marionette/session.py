@@ -4,13 +4,21 @@ import asyncio
 import contextlib
 import math
 import weakref
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Coroutine, Mapping
 from contextlib import asynccontextmanager
-from contextvars import ContextVar
+from contextvars import Context, ContextVar, copy_context
 from typing import TYPE_CHECKING, Any, Self
 from uuid import uuid4
 
-from marionette.boundary import BoundaryContext, BoundaryRequest, BoundaryResult, call_boundary
+from marionette.approvals import ApprovalRequiredError
+from marionette.boundary import (
+    BoundaryContext,
+    BoundaryRequest,
+    BoundaryResult,
+    _execution_clock_controls,
+    call_boundary,
+    validate_session_context,
+)
 from marionette.executors._process import _finish_cleanup
 from marionette.results import ErrorInfo, RunEvent, RunResult, RunStream
 from marionette.services import Tools
@@ -55,6 +63,74 @@ def _timeout(value: float | None) -> float | None:
     return value
 
 
+class _ExecutionClock:
+    """Compute deadline that can pause while host middleware awaits human approval."""
+
+    def __init__(self, deadline: float | None) -> None:
+        self._remaining = deadline
+        self._pause_count = 0
+        self._started_at: float | None = None
+        self._timer: asyncio.TimerHandle | None = None
+        self._task: asyncio.Task[Any] | None = None
+        self._timed_out = False
+
+    def _arm(self) -> None:
+        if self._remaining is None or self._task is None or self._task.done():
+            return
+        loop = asyncio.get_running_loop()
+        self._started_at = loop.time()
+        self._timer = loop.call_later(self._remaining, self._on_timeout)
+
+    def _disarm(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _on_timeout(self) -> None:
+        self._timer = None
+        self._timed_out = True
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+
+    def pause(self) -> None:
+        self._pause_count += 1
+        if self._pause_count == 1 and self._remaining is not None and self._started_at is not None:
+            elapsed = asyncio.get_running_loop().time() - self._started_at
+            self._remaining = max(0.0, self._remaining - elapsed)
+            self._started_at = None
+            self._disarm()
+
+    def resume(self) -> None:
+        if self._pause_count <= 0:
+            return
+        self._pause_count -= 1
+        if self._pause_count == 0 and not self._timed_out:
+            self._arm()
+
+    async def run(self, coro: Coroutine[Any, Any, Any]) -> Any:
+        token = _execution_clock_controls.set((self.pause, self.resume))
+        try:
+            if self._remaining is None:
+                return await coro
+            self._task = asyncio.create_task(coro)
+            self._arm()
+            try:
+                return await self._task
+            except asyncio.CancelledError:
+                if self._timed_out:
+                    raise TimeoutError("Execution timed out") from None
+                self._disarm()
+                if not self._task.done():
+                    self._task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await self._task
+                raise
+            finally:
+                self._disarm()
+        finally:
+            _execution_clock_controls.reset(token)
+
+
 class Session:
     """One interpreter. Forced termination retires it rather than hiding lost Python state."""
 
@@ -65,12 +141,14 @@ class Session:
         executor: Executor,
         timeout: float | None = None,
         sync_deps: bool = True,
+        context: Mapping[str, Any] | None = None,
     ) -> None:
         runtime._validate_executor(executor)
         self.runtime = runtime
         self.executor = executor
         self.id = str(uuid4())
         self.timeout = _timeout(timeout)
+        self.context = validate_session_context(context)
         self._sync_deps = sync_deps
         self._state = "new"
         self._start_lock = asyncio.Lock()
@@ -78,6 +156,9 @@ class Session:
         self._opening: asyncio.Task[WorkerConnection] | None = None
         self._reader: asyncio.Task[None] | None = None
         self._active: asyncio.Task[None] | None = None
+        self._active_clock: _ExecutionClock | None = None
+        self._active_context: Context | None = None
+        self._pending_approvals: dict[str, dict[str, Any]] = {}
         self._dispose_task: asyncio.Task[None] | None = None
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._host_tasks: set[asyncio.Task[None]] = set()
@@ -134,6 +215,7 @@ class Session:
                         {
                             "type": "init",
                             "session_id": self.id,
+                            "context": dict(self.context),
                             "manifest": {
                                 "tools": self.runtime._tool_manifest
                                 if self.executor.tool_host == "application"
@@ -246,7 +328,12 @@ class Session:
     async def _call_local_tools(self, method: str, arguments: dict[str, Any]) -> Any:
         self._enter_work()
         return await self.runtime._call_local_tools(
-            method, arguments, session_id=self.id, caller="sdk"
+            method,
+            arguments,
+            session_id=self.id,
+            caller="sdk",
+            execution_id=None,
+            metadata=self.context,
         )
 
     async def __aexit__(self, *_exc: object) -> None:
@@ -378,7 +465,13 @@ class Session:
         request = BoundaryRequest(
             "code", "run", {"code": code, "timeout": timeout}, request_id=self._execution_id
         )
-        context = BoundaryContext(caller="interpreter", session_id=self.id)
+        context = BoundaryContext(
+            caller="interpreter",
+            session_id=self.id,
+            execution_id=self._execution_id,
+            metadata=self.context,
+        )
+        self._pending_approvals = {}
         queue.put_nowait(RunEvent("run.started", {"code": code, "timeout": timeout}))
 
         async def execute(next_request: BoundaryRequest, _: BoundaryContext) -> BoundaryResult:
@@ -386,7 +479,13 @@ class Session:
             if executed:
                 raise RuntimeError("Execution middleware may invoke an execution only once")
             executed = True
-            async with asyncio.timeout(_timeout(next_request.arguments.get("timeout"))):
+            clock = _ExecutionClock(_timeout(next_request.arguments.get("timeout")))
+            self._active_clock = clock
+
+            async def run_worker() -> dict[str, Any]:
+                # Snapshot execution ContextVars (active OTel span, compute clock controls,
+                # caller correlation IDs) so host.call tasks spawned by the reader inherit them.
+                self._active_context = copy_context()
                 response = await self._request(
                     {
                         "type": "exec",
@@ -406,15 +505,31 @@ class Session:
                 await asyncio.gather(*tasks, return_exceptions=True)
                 if not self.is_running:
                     raise EOFError("Worker connection failed while finishing host replies")
+                return response
+
+            try:
+                response = await clock.run(run_worker())
+            finally:
+                self._active_clock = None
+                self._active_context = None
             finished = True
             error = response.get("error")
+            pending_approval = self._select_pending_approval(error)
+            status = str(response.get("status") or ("error" if error else "ok"))
+            if (
+                pending_approval is not None
+                and isinstance(error, dict)
+                and error.get("kind") == "approval_required"
+            ):
+                status = "approval_required"
             return BoundaryResult(
                 RunResult(
-                    status=str(response.get("status") or ("error" if error else "ok")),
+                    status=status,
                     value=response.get("value"),
                     stdout="".join(self._stdout),
                     stderr="".join(self._stderr),
                     error=ErrorInfo(**error) if error else None,
+                    pending_approval=pending_approval if status == "approval_required" else None,
                 )
             )
 
@@ -422,6 +537,14 @@ class Session:
             result = (await call_boundary(self.runtime.middleware, request, context, execute)).value
             if not isinstance(result, RunResult):
                 raise TypeError("Execution middleware must return a RunResult")
+        except ApprovalRequiredError as exc:
+            result = RunResult(
+                status="approval_required",
+                stdout="".join(self._stdout),
+                stderr="".join(self._stderr),
+                error=ErrorInfo("approval_required", str(exc)),
+                pending_approval=exc.approval.to_dict(),
+            )
         except asyncio.CancelledError:
             await self._retire()
             result = RunResult(
@@ -495,13 +618,20 @@ class Session:
                     self._stdout.append(str(event.data.get("text", "")))
                 elif event.kind == "stderr":
                     self._stderr.append(str(event.data.get("text", "")))
+                elif event.kind.endswith(".approval_required"):
+                    approval = event.data.get("approval")
+                    if isinstance(approval, dict) and approval.get("id"):
+                        self._pending_approvals[str(approval["id"])] = dict(approval)
                 self._events.put_nowait(event)
         elif kind == "host.call":
             if not self.is_running or self._active is None or self._active.done():
                 raise RuntimeError("Worker attempted a host operation outside execution")
             if self._tool_host == "executor" and message.get("target") == "tools":
                 raise RuntimeError("Backend attempted to execute a tool on the application host")
-            task = asyncio.create_task(self._host_call(message, connection))
+            task = asyncio.create_task(
+                self._host_call(message, connection),
+                context=self._active_context.copy() if self._active_context is not None else None,
+            )
             self._host_tasks.add(task)
             task.add_done_callback(self._host_tasks.discard)
         else:
@@ -511,6 +641,12 @@ class Session:
 
     async def _host_call(self, message: dict[str, Any], connection: WorkerConnection) -> None:
         self._enter_work()
+        clock = self._active_clock
+        clock_token = (
+            _execution_clock_controls.set((clock.pause, clock.resume))
+            if clock is not None
+            else None
+        )
         target, method = str(message["target"]), str(message["method"])
         arguments = dict(message.get("kwargs") or {})
         data = {
@@ -525,16 +661,42 @@ class Session:
         try:
             if target == "tools":
                 value = await self.runtime._call_local_tools(
-                    method, arguments, session_id=self.id, caller="interpreter"
+                    method,
+                    arguments,
+                    session_id=self.id,
+                    caller="interpreter",
+                    execution_id=self._execution_id,
+                    metadata=self.context,
                 )
             else:
                 value = await self.runtime.call(
-                    target, method, arguments, session_id=self.id, caller="interpreter"
+                    target,
+                    method,
+                    arguments,
+                    session_id=self.id,
+                    caller="interpreter",
+                    execution_id=self._execution_id,
+                    metadata=self.context,
                 )
             response = {"type": "host.result", "id": message["id"], "ok": True, "value": value}
             self._emit(RunEvent(f"{target}.{method}.completed", data))
         except asyncio.CancelledError:
             raise
+        except ApprovalRequiredError as exc:
+            approval_dict = exc.approval.to_dict()
+            self._pending_approvals[exc.approval.id] = approval_dict
+            error = {
+                "kind": "approval_required",
+                "message": str(exc),
+                "traceback": None,
+            }
+            response = {"type": "host.result", "id": message["id"], "ok": False, "error": error}
+            self._emit(
+                RunEvent(
+                    f"{target}.{method}.approval_required",
+                    {**data, "approval": approval_dict},
+                )
+            )
         except Exception as exc:
             error = {
                 "kind": str(getattr(exc, "kind", type(exc).__name__)),
@@ -543,6 +705,9 @@ class Session:
             }
             response = {"type": "host.result", "id": message["id"], "ok": False, "error": error}
             self._emit(RunEvent(f"{target}.{method}.failed", {**data, "error": error}))
+        finally:
+            if clock_token is not None:
+                _execution_clock_controls.reset(clock_token)
         task = asyncio.current_task()
         assert task is not None
         self._host_sending.add(task)
@@ -572,6 +737,15 @@ class Session:
                     future.set_exception(exc)
         finally:
             self._host_sending.discard(task)
+
+    def _select_pending_approval(self, error: Any) -> dict[str, Any] | None:
+        if not self._pending_approvals:
+            return None
+        message = str(error.get("message") or "") if isinstance(error, dict) else ""
+        for approval_id, record in self._pending_approvals.items():
+            if approval_id in message:
+                return dict(record)
+        return dict(next(reversed(self._pending_approvals.values())))
 
     def _emit(self, event: RunEvent) -> None:
         if self._events is not None:

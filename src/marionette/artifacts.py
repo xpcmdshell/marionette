@@ -2,10 +2,38 @@ from __future__ import annotations
 
 import builtins
 import json
+import os
+import tempfile
+import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+
+_RESERVED_ARTIFACT_FILES = frozenset({".artifacts.json", ".artifacts.lock"})
+
+
+@contextmanager
+def _artifact_file_lock(path: Path, *, timeout: float = 10.0) -> Generator[None]:
+    deadline = time.monotonic() + timeout
+    descriptor: int | None = None
+    while descriptor is None:
+        try:
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for artifact store lock: {path}") from None
+            time.sleep(0.01)
+    try:
+        os.close(descriptor)
+        descriptor = None
+        yield
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        path.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +81,7 @@ class FileArtifactStore:
         self.path = Path(path).resolve()
         self.path.mkdir(parents=True, exist_ok=True)
         self._index_path = self.path / ".artifacts.json"
+        self._lock_path = self.path / ".artifacts.lock"
 
     def save(
         self,
@@ -62,12 +91,15 @@ class FileArtifactStore:
         description: str = "",
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        artifact_path = self._safe_path(name)
-        artifact_path.parent.mkdir(parents=True, exist_ok=True)
-        data_type = self._write_data(artifact_path, data)
-        return self._track(
-            name, description=description, metadata={**(metadata or {}), "_data_type": data_type}
-        )
+        with _artifact_file_lock(self._lock_path):
+            artifact_path = self._safe_path(name)
+            artifact_path.parent.mkdir(parents=True, exist_ok=True)
+            data_type = self._write_data(artifact_path, data)
+            return self._track(
+                name,
+                description=description,
+                metadata={**(metadata or {}), "_data_type": data_type},
+            )
 
     def load(self, name: str) -> Any:
         artifact_path = self._safe_path(name)
@@ -82,33 +114,67 @@ class FileArtifactStore:
         return artifact_path.read_text()
 
     def exists(self, name: str) -> bool:
-        return name in self._load_index() and self._safe_path(name).exists()
+        try:
+            artifact_path = self._safe_path(name)
+        except ValueError:
+            return False
+        return name in self._load_index() and artifact_path.exists()
 
     def get(self, name: str) -> dict[str, Any] | None:
+        try:
+            artifact_path = self._safe_path(name)
+        except ValueError:
+            return None
         index = self._load_index()
-        if name not in index or not self._safe_path(name).exists():
+        if name not in index or not artifact_path.exists():
             return None
         return Artifact(name=name, path=name, **index[name]).to_dict()
 
     def list(self) -> builtins.list[dict[str, Any]]:
         index = self._load_index()
-        return [
-            Artifact(name=name, path=name, **entry).to_dict()
-            for name, entry in index.items()
-            if self._safe_path(name).exists()
-        ]
+        items: list[dict[str, Any]] = []
+        for name, entry in index.items():
+            try:
+                artifact_path = self._safe_path(name)
+            except ValueError:
+                continue
+            if artifact_path.exists():
+                items.append(Artifact(name=name, path=name, **entry).to_dict())
+        return items
 
     def delete(self, name: str) -> None:
-        artifact_path = self._safe_path(name)
-        if artifact_path.exists():
-            artifact_path.unlink()
-        index = self._load_index()
-        index.pop(name, None)
-        self._save_index(index)
+        with _artifact_file_lock(self._lock_path):
+            artifact_path = self._safe_path(name)
+            if artifact_path.exists():
+                artifact_path.unlink()
+            index = self._load_index()
+            index.pop(name, None)
+            self._save_index(index)
 
     def _safe_path(self, name: str) -> Path:
-        resolved = (self.path / name).resolve()
-        if not resolved.is_relative_to(self.path):
+        if not isinstance(name, str) or not name or "\x00" in name:
+            raise ValueError(f"Invalid artifact name: {name!r}")
+        if name.startswith(("/", "\\")) or "\\" in name:
+            raise ValueError(f"Artifact path escapes storage root: {name!r}")
+        parts = name.split("/")
+        if any(part in {"", ".", ".."} for part in parts):
+            raise ValueError(f"Artifact path escapes storage root: {name!r}")
+        top = parts[0].lower()
+        if top in _RESERVED_ARTIFACT_FILES or (
+            top.startswith(".artifacts-") and top.endswith(".tmp")
+        ):
+            raise ValueError(f"Artifact name is reserved for store metadata: {name!r}")
+        current = self.path
+        for part in parts:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError(f"Artifact path must not traverse a symlink: {name!r}")
+        resolved = current.resolve()
+        if (
+            not resolved.is_relative_to(self.path)
+            or resolved == self.path
+            or resolved in {self._index_path, self._lock_path}
+        ):
             raise ValueError(f"Artifact path escapes storage root: {name!r}")
         return resolved
 
@@ -141,7 +207,16 @@ class FileArtifactStore:
         return json.loads(self._index_path.read_text())
 
     def _save_index(self, index: dict[str, Any]) -> None:
-        self._index_path.write_text(json.dumps(index, indent=2))
+        payload = json.dumps(index, indent=2)
+        fd, temp_name = tempfile.mkstemp(dir=self.path, prefix=".artifacts-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            os.replace(temp_name, self._index_path)
+        except BaseException:
+            if os.path.exists(temp_name):
+                os.unlink(temp_name)
+            raise
 
 
 class MemoryArtifactStore:

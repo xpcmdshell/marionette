@@ -26,7 +26,7 @@ def _approval_file_lock(path: Path, *, timeout: float = 10.0) -> Generator[None]
     descriptor: int | None = None
     while descriptor is None:
         try:
-            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Timed out waiting for approval store lock: {path}") from None
@@ -247,7 +247,9 @@ class MemoryApprovalStore:
 class FileApprovalStore:
     def __init__(self, directory: Path | str) -> None:
         self.directory = Path(directory).resolve()
-        self.directory.mkdir(parents=True, exist_ok=True)
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(self.directory, 0o700)
         self._lock_path = self.directory / ".approvals.lock"
 
     def _path(self, approval_id: str) -> Path:

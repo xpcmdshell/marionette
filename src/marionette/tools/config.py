@@ -100,6 +100,7 @@ def _cli_provider_from_yaml(definition: dict[str, Any], definition_path: Path) -
         ).items()
     }
     cwd = _optional_interpolated_string(definition.get("cwd"), "cwd", definition_path)
+    end_of_options = bool(definition.get("end_of_options", False))
     tags = ("cli", "yaml", *tuple(definition.get("tags") or ()))
     timeout = float(definition.get("timeout") or 30.0)
     recipes = dict(definition.get("recipes") or {})
@@ -130,6 +131,7 @@ def _cli_provider_from_yaml(definition: dict[str, Any], definition_path: Path) -
                 positionals=schema_positionals,
                 env=env,
                 cwd=cwd,
+                end_of_options=bool(recipe.get("end_of_options", end_of_options)),
             )
     else:
         combined_schema = {
@@ -160,6 +162,7 @@ def _cli_provider_from_yaml(definition: dict[str, Any], definition_path: Path) -
             positionals=schema_positionals,
             env=env,
             cwd=cwd,
+            end_of_options=end_of_options,
         )
     return CLIToolProvider(
         namespace=name,

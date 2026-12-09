@@ -141,6 +141,8 @@ class Pyodide:
             "--no-prompt",
             "--cached-only",
             "--deny-env",
+            "--deny-ffi",
+            "--deny-sys",
         ]
         if self.sandbox.commands == "allow":
             argv.append("--allow-run")

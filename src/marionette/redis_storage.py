@@ -99,14 +99,14 @@ class RedisArtifactStore:
         encoded, data_type = _encode_data(data)
         created_at = datetime.now(UTC).isoformat()
         tracked_metadata = {**(metadata or {}), "_data_type": data_type}
-        self.client.hset(self._data_key, name, json.dumps(encoded))
-        self.client.hset(
-            self._index_key,
-            name,
-            json.dumps(
-                {"description": description, "created_at": created_at, "metadata": tracked_metadata}
-            ),
+        encoded_payload = json.dumps(encoded)
+        encoded_index = json.dumps(
+            {"description": description, "created_at": created_at, "metadata": tracked_metadata}
         )
+        pipe = self.client.pipeline(transaction=True)
+        pipe.hset(self._data_key, name, encoded_payload)
+        pipe.hset(self._index_key, name, encoded_index)
+        pipe.execute()
         return Artifact(
             name=name,
             path=name,
@@ -541,6 +541,7 @@ class RedisApprovalStore:
         *,
         action: str,
         arguments_hash: str,
+        rule_id: str | None = None,
         context: dict[str, Any] | Any = None,
         match_context_keys: Any = (),
     ) -> ApprovalRequest | None:
@@ -562,6 +563,8 @@ class RedisApprovalStore:
                     if item.status != "approved":
                         continue
                     if item.action != action or item.arguments_hash != arguments_hash:
+                        continue
+                    if rule_id is not None and item.rule_id != rule_id:
                         continue
                     if _is_expired(item, now):
                         expired_updates.append(replace(item, status="expired"))

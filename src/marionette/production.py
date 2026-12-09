@@ -454,6 +454,7 @@ def policy_middleware(
                 matched = approvals.consume_matching(
                     action=request.name,
                     arguments=request.arguments,
+                    rule_id=decision.rule_id,
                     context=context_meta,
                     match_context_keys=match_keys,
                 )

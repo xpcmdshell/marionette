@@ -4,36 +4,14 @@ import builtins
 import json
 import os
 import tempfile
-import time
-from collections.abc import Generator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from marionette._locks import file_lock
+
 _RESERVED_ARTIFACT_FILES = frozenset({".artifacts.json", ".artifacts.lock"})
-
-
-@contextmanager
-def _artifact_file_lock(path: Path, *, timeout: float = 10.0) -> Generator[None]:
-    deadline = time.monotonic() + timeout
-    descriptor: int | None = None
-    while descriptor is None:
-        try:
-            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Timed out waiting for artifact store lock: {path}") from None
-            time.sleep(0.01)
-    try:
-        os.close(descriptor)
-        descriptor = None
-        yield
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
-        path.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,15 +69,32 @@ class FileArtifactStore:
         description: str = "",
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        with _artifact_file_lock(self._lock_path):
+        with file_lock(self._lock_path):
             artifact_path = self._safe_path(name)
+            payload_bytes, data_type = self._serialize_data(data)
+            created_at = datetime.now(UTC).isoformat()
+            stored_metadata = {**(metadata or {}), "_data_type": data_type}
+            index = self._load_index()
+            index[name] = {
+                "description": description,
+                "created_at": created_at,
+                "metadata": stored_metadata,
+            }
+            # Validate and serialize index JSON before mutating data on disk so a
+            # serialization error never leaves a half-updated artifact behind.
+            serialized_index = json.dumps(index, indent=2)
             artifact_path.parent.mkdir(parents=True, exist_ok=True)
-            data_type = self._write_data(artifact_path, data)
-            return self._track(
-                name,
+            self._write_bytes_atomic(artifact_path, payload_bytes)
+            self._write_text_atomic(self._index_path, serialized_index, prefix=".artifacts-")
+            return Artifact(
+                name=name,
+                path=name,
                 description=description,
-                metadata={**(metadata or {}), "_data_type": data_type},
-            )
+                created_at=created_at,
+                metadata={
+                    key: value for key, value in stored_metadata.items() if not key.startswith("_")
+                },
+            ).to_dict()
 
     def load(self, name: str) -> Any:
         artifact_path = self._safe_path(name)
@@ -143,7 +138,7 @@ class FileArtifactStore:
         return items
 
     def delete(self, name: str) -> None:
-        with _artifact_file_lock(self._lock_path):
+        with file_lock(self._lock_path):
             artifact_path = self._safe_path(name)
             if artifact_path.exists():
                 artifact_path.unlink()
@@ -178,28 +173,37 @@ class FileArtifactStore:
             raise ValueError(f"Artifact path escapes storage root: {name!r}")
         return resolved
 
-    def _write_data(self, artifact_path: Path, data: Any) -> str:
+    @staticmethod
+    def _serialize_data(data: Any) -> tuple[bytes, str]:
         if isinstance(data, bytes):
-            artifact_path.write_bytes(data)
-            return "bytes"
+            return data, "bytes"
         if isinstance(data, dict | list):
-            artifact_path.write_text(json.dumps(data, indent=2))
-            return "json"
-        artifact_path.write_text(str(data))
-        return "text"
+            return json.dumps(data, indent=2).encode("utf-8"), "json"
+        return str(data).encode("utf-8"), "text"
 
-    def _track(self, name: str, *, description: str, metadata: dict[str, Any]) -> dict[str, Any]:
-        index = self._load_index()
-        created_at = datetime.now(UTC).isoformat()
-        index[name] = {"description": description, "created_at": created_at, "metadata": metadata}
-        self._save_index(index)
-        return Artifact(
-            name=name,
-            path=name,
-            description=description,
-            created_at=created_at,
-            metadata={key: value for key, value in metadata.items() if not key.startswith("_")},
-        ).to_dict()
+    @staticmethod
+    def _write_bytes_atomic(target: Path, payload: bytes) -> None:
+        fd, temp_name = tempfile.mkstemp(dir=target.parent, prefix=".artifact-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+            os.replace(temp_name, target)
+        except BaseException:
+            if os.path.exists(temp_name):
+                os.unlink(temp_name)
+            raise
+
+    @staticmethod
+    def _write_text_atomic(target: Path, payload: str, *, prefix: str) -> None:
+        fd, temp_name = tempfile.mkstemp(dir=target.parent, prefix=prefix, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            os.replace(temp_name, target)
+        except BaseException:
+            if os.path.exists(temp_name):
+                os.unlink(temp_name)
+            raise
 
     def _load_index(self) -> dict[str, Any]:
         if not self._index_path.exists():
@@ -207,16 +211,7 @@ class FileArtifactStore:
         return json.loads(self._index_path.read_text())
 
     def _save_index(self, index: dict[str, Any]) -> None:
-        payload = json.dumps(index, indent=2)
-        fd, temp_name = tempfile.mkstemp(dir=self.path, prefix=".artifacts-", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-            os.replace(temp_name, self._index_path)
-        except BaseException:
-            if os.path.exists(temp_name):
-                os.unlink(temp_name)
-            raise
+        self._write_text_atomic(self._index_path, json.dumps(index, indent=2), prefix=".artifacts-")
 
 
 class MemoryArtifactStore:

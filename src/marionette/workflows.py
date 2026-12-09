@@ -5,16 +5,16 @@ import builtins
 import hashlib
 import importlib
 import json
-import os
 import re
 import shutil
-import time
 from collections.abc import Sequence
-from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar, Protocol, runtime_checkable
+
+from marionette._locks import file_lock as _file_lock
+from marionette.wire import normalize_value
 
 _RESERVED_WORKFLOW_NAMES = {
     "call",
@@ -69,7 +69,7 @@ class Workflow:
         if not description:
             description = ast.get_docstring(tree) or ast.get_docstring(run) or ""
             description = description.strip().splitlines()[0] if description else ""
-        return cls(
+        workflow = cls(
             name=name,
             source=source,
             description=description,
@@ -80,6 +80,15 @@ class Workflow:
             tags=tuple(tags),
             provenance=provenance or {"source": "runtime", "created_by": "agent"},
         )
+        # Ensure the public catalog record can cross the worker wire codec so an
+        # unserializable literal default (e.g. complex) cannot poison future sessions.
+        try:
+            normalize_value(workflow.to_dict(include_source=False))
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise ValueError(
+                f"Workflow {name!r} schema contains a value that cannot cross the worker wire: {exc}"
+            ) from exc
+        return workflow
 
     def to_dict(self, *, include_source: bool = True) -> dict[str, Any]:
         value = {
@@ -856,27 +865,6 @@ def _validate_new_workflow_name(name: str) -> None:
         raise ValueError(f"Invalid workflow name: {name!r}")
     if name in _RESERVED_WORKFLOW_NAMES:
         raise ValueError(f"Reserved workflow name: {name!r}")
-
-
-@contextmanager
-def _file_lock(path: Path, *, timeout: float = 10.0):
-    deadline = time.monotonic() + timeout
-    descriptor: int | None = None
-    while descriptor is None:
-        try:
-            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Timed out waiting for workflow store lock: {path}") from None
-            time.sleep(0.01)
-    try:
-        os.close(descriptor)
-        descriptor = None
-        yield
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
-        path.unlink(missing_ok=True)
 
 
 def _fingerprint(text: str) -> str:

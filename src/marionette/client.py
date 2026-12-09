@@ -97,11 +97,13 @@ class RuntimeClient:
     async def close(self) -> None:
         if self._state == "closed":
             return
+        # Close admission before snapshotting so no concurrent open() registers
+        # a new server session after close() begins draining.
+        self._state = "closing"
         sessions = tuple(self._sessions)
         results = await asyncio.gather(
             *(session.close() for session in sessions), return_exceptions=True
         )
-        self._state = "closing"
         http = self._http
         self._http = None
         if http is not None:
@@ -195,8 +197,10 @@ class RuntimeClient:
     async def _request(
         self, method: str, path: str, payload: dict[str, Any] | None
     ) -> dict[str, Any]:
-        if not self.is_running or self._http is None:
+        if self._http is None or self._state not in {"open", "closing"}:
             raise RuntimeError("Enter RuntimeClient before using it")
+        if self._state == "closing" and method == "POST" and path == "/sessions":
+            raise RuntimeError("RuntimeClient is closing; cannot open a new session")
         body = None if payload is None else encode_wire(payload)
         response = await self._http.request(method, path, json=body)
         try:
@@ -248,10 +252,12 @@ class RemoteSession:
     _session_id: str | None = field(default=None, init=False, repr=False)
     _state: str = field(default="new", init=False, repr=False)
     _active: bool = field(default=False, init=False, repr=False)
+    _start_lock: asyncio.Lock = field(init=False, repr=False)
     tools: Tools = field(init=False)
 
     def __post_init__(self) -> None:
         self.context = validate_session_context(self.context)
+        self._start_lock = asyncio.Lock()
         self.tools = Tools(self._call_tools)
 
     async def _call_tools(self, target: str, method: str, arguments: dict[str, Any]) -> Any:
@@ -280,12 +286,15 @@ class RemoteSession:
 
     async def start(self) -> Self:
         """Open a server-owned interpreter and provision its configured dependencies."""
-        if self.is_running:
+        async with self._start_lock:
+            if self.is_running:
+                return self
+            if self._state != "new":
+                raise SessionClosedError(
+                    "A closed session cannot be reopened; create a new session"
+                )
+            await self.client._open_session(self)
             return self
-        if self._state != "new":
-            raise SessionClosedError("A closed session cannot be reopened; create a new session")
-        await self.client._open_session(self)
-        return self
 
     async def __aexit__(self, *_exc: object) -> None:
         await self.close()

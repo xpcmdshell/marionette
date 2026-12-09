@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fnmatch
+import http.cookiejar
 import inspect
 import json
 import keyword
@@ -353,6 +354,13 @@ class CLICommand:
         return self.parameters if self.required is None else self.required
 
 
+class _NoStoreCookieJar(http.cookiejar.CookieJar):
+    """Disable implicit response cookie persistence across multi-tenant HTTP tool calls."""
+
+    def extract_cookies(self, response: Any, request: Any) -> None:
+        del response, request
+
+
 class CLIToolProvider:
     def __init__(
         self,
@@ -387,6 +395,9 @@ class CLIToolProvider:
             command = self.commands[command_name]
         except KeyError as exc:
             raise LookupError(f"Tool not found: {request.name}") from exc
+        _validate_cli_request_arguments(command, request.arguments)
+        # Fixed operator presets (keys not exposed in command.parameters) cannot be
+        # overridden by callers; parameter defaults listed in parameters remain overridable.
         arguments = {**dict(command.preset), **request.arguments}
         argv = _build_cli_argv(command, arguments)
         process = await asyncio.create_subprocess_exec(
@@ -455,9 +466,11 @@ class HTTPToolProvider:
         self.auth = auth
         self.timeout = timeout
         self.tags = tuple(tags)
-        # Follow only same-origin redirects manually so custom auth headers
-        # (X-API-Key, Cookie, etc.) never leak across origins or pivot to internal hosts.
-        self._client = httpx.AsyncClient(timeout=timeout, follow_redirects=False)
+        # Follow only same-origin redirects manually and disable implicit cookie storage
+        # so neither custom auth headers nor upstream Set-Cookie sessions leak across principals.
+        self._client = httpx.AsyncClient(
+            timeout=timeout, follow_redirects=False, cookies=_NoStoreCookieJar()
+        )
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -1241,6 +1254,20 @@ def _local_tool_name(namespace: str, name: str) -> str:
     return name.removeprefix(prefix)
 
 
+def _validate_cli_request_arguments(
+    command: CLICommand,
+    request_arguments: Mapping[str, Any],
+) -> None:
+    """Validate caller-supplied arguments strictly against the command's public parameters."""
+    if command.parameters or command.preset or (not command.options and not command.positionals):
+        allowed = set(command.parameters)
+    else:
+        allowed = set(command.options) | {str(item["name"]) for item in command.positionals}
+    unexpected = sorted(str(key) for key in request_arguments if str(key) not in allowed)
+    if unexpected:
+        raise ValueError(f"Unexpected argument(s) for CLI tool: {', '.join(unexpected)}")
+
+
 def _validate_cli_arguments(
     command: CLICommand,
     arguments: Mapping[str, Any],
@@ -1397,17 +1424,29 @@ def _object_to_dict(value: Any) -> dict[str, Any]:
 def _normalize_mcp_result(result: Any) -> Any:
     if isinstance(result, dict | list | str | int | float | bool) or result is None:
         return result
-    if hasattr(result, "structuredContent"):
-        return result.structuredContent
+    is_error = bool(getattr(result, "isError", False))
+    structured = getattr(result, "structuredContent", None)
+    if is_error:
+        detail = _extract_mcp_content(result)
+        raise RuntimeError(f"MCP tool call failed: {detail if detail is not None else structured}")
+    if structured is not None:
+        return structured
     if hasattr(result, "content"):
-        content = result.content
-        if len(content) == 1 and hasattr(content[0], "text"):
-            try:
-                return json.loads(content[0].text)
-            except json.JSONDecodeError:
-                return content[0].text
-        return [_object_to_dict(item) for item in content]
+        return _extract_mcp_content(result)
     return _object_to_dict(result)
+
+
+def _extract_mcp_content(result: Any) -> Any:
+    content = getattr(result, "content", None)
+    if not content:
+        return None
+    if len(content) == 1 and hasattr(content[0], "text"):
+        text = content[0].text
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return text
+    return [item.text if hasattr(item, "text") else _object_to_dict(item) for item in content]
 
 
 def _merge_tags(*tag_groups: Sequence[str]) -> tuple[str, ...]:

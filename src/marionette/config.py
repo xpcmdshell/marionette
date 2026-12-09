@@ -145,6 +145,20 @@ def _require_list_of_strings(value: Any, *, field_name: str) -> tuple[str, ...]:
     return tuple(result)
 
 
+def _parse_bool(value: Any, *, field_name: str, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized == "true":
+            return True
+        if normalized == "false":
+            return False
+    raise ValueError(f"{field_name} must be a boolean (or 'true'/'false'), got {value!r}")
+
+
 def _check_section_keys(section_name: str, data: Mapping[str, Any], *, source: Path) -> None:
     allowed = _SECTION_KEYS[section_name]
     unknown = sorted(set(data) - allowed)
@@ -302,6 +316,11 @@ class WorkspaceConfig:
     def _validate_workspace(self) -> None:
         if not self.workspace:
             return
+        _parse_bool(
+            self.workspace.get("allow_runtime_deps"),
+            field_name="[workspace].allow_runtime_deps",
+            default=False,
+        )
         storage_kind = self.workspace.get("storage")
         if storage_kind is None:
             storage_kind = "file" if self.workspace.get("path") is not None else "memory"
@@ -324,12 +343,27 @@ class WorkspaceConfig:
                 raise ValueError("[workspace] layout='flat' only supports workspace_id='default'")
 
     def _validate_deps(self) -> None:
+        _parse_bool(
+            self.deps.get("sync_on_start"),
+            field_name="[deps].sync_on_start",
+            default=True,
+        )
         if "packages" in self.deps:
             _require_list_of_strings(self.deps.get("packages"), field_name="[deps].packages")
 
     def _validate_policy(self) -> None:
         if not self.policy:
             return
+        _parse_bool(
+            self.policy.get("audit_logging"),
+            field_name="[policy].audit_logging",
+            default=False,
+        )
+        _parse_bool(
+            self.policy.get("opentelemetry"),
+            field_name="[policy].opentelemetry",
+            default=False,
+        )
         default_effect = self.policy.get("default_effect", "allow")
         if default_effect not in ("allow", "deny"):
             raise ValueError(
@@ -347,7 +381,11 @@ class WorkspaceConfig:
 
     @property
     def sync_deps(self) -> bool:
-        return bool(self.deps.get("sync_on_start", True))
+        return _parse_bool(
+            self.deps.get("sync_on_start"),
+            field_name="[deps].sync_on_start",
+            default=True,
+        )
 
     @property
     def output_budget(self) -> OutputBudget | None:
@@ -409,7 +447,11 @@ class WorkspaceConfig:
         storage_kind = self.workspace.get("storage")
         if storage_kind is None:
             storage_kind = "file" if self.workspace.get("path") is not None else "memory"
-        allow_runtime_deps = bool(self.workspace.get("allow_runtime_deps", False))
+        allow_runtime_deps = _parse_bool(
+            self.workspace.get("allow_runtime_deps"),
+            field_name="[workspace].allow_runtime_deps",
+            default=False,
+        )
         workspace_id = str(self.workspace.get("workspace_id", "default"))
         if storage_kind == "memory":
             return None
@@ -447,7 +489,11 @@ class WorkspaceConfig:
         audit_jsonl = self.policy.get("audit_jsonl")
         if audit_jsonl:
             sinks.append(JsonlAuditSink(_resolve_path(audit_jsonl, base_dir=self.base_dir)))
-        if self.policy.get("audit_logging"):
+        if _parse_bool(
+            self.policy.get("audit_logging"),
+            field_name="[policy].audit_logging",
+            default=False,
+        ):
             sinks.append(LoggingAuditSink())
 
         audit_log: AuditLog | None = None
@@ -462,7 +508,11 @@ class WorkspaceConfig:
             audit_log = AuditLog(sink=fanout, retain_entries=False)
 
         middlewares: list[BoundaryMiddleware] = []
-        if self.policy.get("opentelemetry"):
+        if _parse_bool(
+            self.policy.get("opentelemetry"),
+            field_name="[policy].opentelemetry",
+            default=False,
+        ):
             middlewares.append(opentelemetry_middleware())
 
         parsed_rules = _parse_policy_rules(self.policy.get("rules"))
@@ -494,7 +544,11 @@ class WorkspaceConfig:
             packages = _require_list_of_strings(
                 self.deps.get("packages"), field_name="[deps].packages"
             )
-            allow_runtime_deps = bool(self.workspace.get("allow_runtime_deps", False))
+            allow_runtime_deps = _parse_bool(
+                self.workspace.get("allow_runtime_deps"),
+                field_name="[workspace].allow_runtime_deps",
+                default=False,
+            )
             deps: DependencyManager | Sequence[str] | None = None
             if packages:
                 if storage is not None:

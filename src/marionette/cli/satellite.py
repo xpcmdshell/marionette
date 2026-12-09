@@ -5,9 +5,10 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 from marionette.cli._shared import (
     LOCAL_STARTUP_TIMEOUT,
@@ -19,6 +20,7 @@ from marionette.cli._shared import (
 )
 from marionette.config import WorkspaceConfig
 from marionette.executors import ContainerRunPlan
+from marionette.executors.base import SubprocessWorkerConnection
 from marionette.executors.local import LocalPython
 from marionette.redis_storage import RedisStorage
 from marionette.runtime import Runtime
@@ -182,13 +184,43 @@ def validate_serve_args(args: argparse.Namespace) -> None:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _SatelliteLocalPython(LocalPython):
+    """LocalPython variant that owns and cleans up its satellite-generated workdir."""
+
+    work_root: Path | None = None
+
+    async def open(self, *, tools: ToolConfig | None = None) -> Any:
+        if self.work_root is None:
+            return await super().open(tools=tools)
+        root = self.work_root.expanduser().resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        owned_dir = Path(tempfile.mkdtemp(prefix="worker-", dir=root))
+        delegate = LocalPython(
+            workdir=owned_dir,
+            python=self.python,
+            venv_path=self.venv_path,
+            startup_timeout=self.startup_timeout,
+        )
+        try:
+            connection = await delegate.open(tools=tools)
+        except BaseException:
+            import shutil
+
+            shutil.rmtree(owned_dir, ignore_errors=True)
+            raise
+        if isinstance(connection, SubprocessWorkerConnection):
+            connection._cleanup_paths = (*connection._cleanup_paths, owned_dir)
+        return connection
+
+
 def _executor_from_args(args: argparse.Namespace, work_root: Path) -> Any:
     if args.executor == "pyodide":
         return build_pyodide_executor(args)
     if args.executor == "microsandbox":
         return build_microsandbox_executor(args)
-    return LocalPython(
-        workdir=work_root / f"worker-{uuid4().hex}",
+    return _SatelliteLocalPython(
+        work_root=work_root,
         python=args.python,
         startup_timeout=(
             LOCAL_STARTUP_TIMEOUT if args.startup_timeout is None else args.startup_timeout

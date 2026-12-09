@@ -5,6 +5,7 @@ import inspect
 import json
 import logging
 import math
+import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -121,8 +122,17 @@ class JsonlAuditSink:
 
     def write(self, entry: dict[str, Any]) -> None:
         line = json.dumps(entry, sort_keys=True, default=str) + "\n"
-        with self._lock, self.path.open("a", encoding="utf-8") as handle:
-            handle.write(line)
+        with self._lock:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+            fd = os.open(self.path, flags, 0o600)
+            try:
+                if os.name == "posix":
+                    os.fchmod(fd, 0o600)
+            except BaseException:
+                os.close(fd)
+                raise
+            with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                handle.write(line)
 
 
 class LoggingAuditSink:

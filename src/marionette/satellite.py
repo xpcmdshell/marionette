@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import inspect
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -46,6 +47,7 @@ class SatelliteServer:
     port: int = 0
     max_timeout: float | None = None
     health_metadata: dict[str, Any] | None = None
+    allowed_origins: Sequence[str] = ()
     _uvicorn: uvicorn.Server | None = field(default=None, init=False, repr=False)
     _serve_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _sessions: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
@@ -64,6 +66,11 @@ class SatelliteServer:
             raise ValueError("auth_token or authenticate is required unless insecure=True")
         if self.max_timeout is not None and self.max_timeout <= 0:
             raise ValueError("max_timeout must be positive")
+        if isinstance(self.allowed_origins, (str, bytes)) or not isinstance(
+            self.allowed_origins, Sequence
+        ):
+            raise TypeError("allowed_origins must be a sequence of origin strings")
+        self.allowed_origins = tuple(str(origin) for origin in self.allowed_origins)
         self._uvicorn: uvicorn.Server | None = None
         self._serve_task: asyncio.Task[None] | None = None
         self._sessions: dict[str, Any] = {}
@@ -201,16 +208,25 @@ class SatelliteServer:
                 value = await session._call_tools(target, method, arguments)
             else:
                 metadata = auth_context
-                if metadata is None and session_id is not None:
+                if session_id is not None:
                     existing = self._sessions.get(str(session_id))
-                    if existing is not None:
+                    if self.authenticate is not None:
+                        if existing is None:
+                            return JSONResponse(
+                                {"error": _error_info("not_found", "Session not found")},
+                                status_code=404,
+                            )
+                        if not self._principal_owns_session(auth_context, existing):
+                            return self._forbidden_response()
+                    elif metadata is None and existing is not None:
                         metadata = existing.context
+                # HTTP /call clients are always SDK callers, never the guest interpreter.
                 value = await self.runtime.call(
                     target,
                     method,
                     arguments,
                     session_id=str(session_id) if session_id is not None else None,
-                    caller=str(payload.get("caller") or "sdk"),
+                    caller="sdk",
                     metadata=metadata,
                 )
             return JSONResponse(encode_wire({"ok": True, "value": value}))
@@ -275,6 +291,9 @@ class SatelliteServer:
             return self._error_response(exc)
 
     async def _worker_endpoint(self, websocket: WebSocket) -> None:
+        if not self._origin_allowed(websocket.headers):
+            await websocket.close(code=4403)
+            return
         authorized, _ = await self._authenticate_headers(websocket.headers)
         if not authorized:
             await websocket.close(code=4401)
@@ -424,6 +443,9 @@ class SatelliteServer:
             await asyncio.gather(event_task, receive_task, return_exceptions=True)
 
     async def _stream_endpoint(self, websocket: WebSocket) -> None:
+        if not self._origin_allowed(websocket.headers):
+            await websocket.close(code=4403)
+            return
         authorized, auth_context = await self._authenticate_headers(websocket.headers)
         if not authorized:
             await websocket.close(code=4401)
@@ -487,9 +509,33 @@ class SatelliteServer:
         async with self._session_lock:
             return self._sessions.pop(session_id, None)
 
+    def _origin_allowed(self, headers: Any) -> bool:
+        if hasattr(headers, "getlist"):
+            origins = [str(value) for value in headers.getlist("origin")]
+        else:
+            raw = headers.get("origin")
+            origins = [] if raw is None else [str(raw)]
+        if not origins:
+            return True
+        if len(origins) > 1:
+            return False
+        return origins[0] in self.allowed_origins
+
     async def _authorize_http(
         self, request: Request
     ) -> tuple[JSONResponse | None, Mapping[str, Any] | None]:
+        if not self._origin_allowed(request.headers):
+            return (
+                JSONResponse(
+                    {
+                        "error": _error_info(
+                            "forbidden", "Cross-origin browser requests are not allowed"
+                        )
+                    },
+                    status_code=403,
+                ),
+                None,
+            )
         authorized, context = await self._authenticate_headers(request.headers)
         if authorized:
             return None, context
@@ -516,7 +562,11 @@ class SatelliteServer:
             if result is None:
                 return False, None
             return True, validate_session_context(result)
-        return headers.get("authorization") == f"Bearer {self.auth_token}", None
+        provided = headers.get("authorization")
+        expected = f"Bearer {self.auth_token}"
+        if not isinstance(provided, str):
+            return False, None
+        return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")), None
 
     def _principal_owns_session(self, auth_context: Mapping[str, Any] | None, session: Any) -> bool:
         if self.authenticate is None:

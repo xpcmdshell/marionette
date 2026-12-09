@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hmac
 import json
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -18,6 +20,48 @@ from marionette.client import RuntimeClient
 from marionette.guest import decode_wire, encode_wire
 
 
+class OriginGuardMiddleware:
+    """Reject cross-origin browser requests (CSRF / CSWSH protection even in local dev)."""
+
+    def __init__(self, app: Any, allowed_origins: Sequence[str] = ()) -> None:
+        if isinstance(allowed_origins, (str, bytes)) or not isinstance(allowed_origins, Sequence):
+            raise TypeError("allowed_origins must be a sequence of origin strings")
+        self.app = app
+        self.allowed_origins = frozenset(str(origin) for origin in allowed_origins)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+        origins = [
+            value.decode("latin-1")
+            for key, value in scope.get("headers", [])
+            if key.lower() == b"origin"
+        ]
+        if origins and (len(origins) > 1 or origins[0] not in self.allowed_origins):
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 4403})
+                return
+            body = json.dumps(
+                {
+                    "error": {
+                        "kind": "forbidden",
+                        "message": "Cross-origin browser requests are not allowed",
+                    }
+                }
+            ).encode()
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 403,
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+        await self.app(scope, receive, send)
+
+
 class BearerAuthMiddleware:
     """Small ASGI boundary for a static deployment bearer token."""
 
@@ -33,7 +77,8 @@ class BearerAuthMiddleware:
             return
         headers = {key.lower(): value for key, value in scope.get("headers", [])}
         expected = f"Bearer {self.token}".encode()
-        if headers.get(b"authorization") != expected:
+        provided = headers.get(b"authorization")
+        if provided is None or not hmac.compare_digest(provided, expected):
             if scope["type"] == "websocket":
                 await send({"type": "websocket.close", "code": 4401})
                 return
@@ -329,8 +374,12 @@ def _register_dependency_tools(server: FastMCP, runtime_or_client: Any) -> None:
         return encode_wire(await runtime_or_client.deps.remove(package))
 
 
-def streamable_http_app(server: FastMCP, *, token: str | None = None) -> Any:
-    """Return the official FastMCP Streamable HTTP ASGI app, optionally protected."""
+def streamable_http_app(
+    server: FastMCP, *, token: str | None = None, allowed_origins: Sequence[str] = ()
+) -> Any:
+    """Return the official FastMCP Streamable HTTP ASGI app, with Origin and optional Bearer guards."""
 
     app = server.streamable_http_app()
-    return app if not token else BearerAuthMiddleware(app, token)
+    if token:
+        app = BearerAuthMiddleware(app, token)
+    return OriginGuardMiddleware(app, allowed_origins=allowed_origins)

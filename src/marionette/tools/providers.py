@@ -347,6 +347,7 @@ class CLICommand:
     positionals: tuple[Mapping[str, Any], ...] = ()
     env: Mapping[str, str] = field(default_factory=dict)
     cwd: str | None = None
+    end_of_options: bool = False
 
     def required_parameters(self) -> tuple[str, ...]:
         return self.parameters if self.required is None else self.required
@@ -454,7 +455,9 @@ class HTTPToolProvider:
         self.auth = auth
         self.timeout = timeout
         self.tags = tuple(tags)
-        self._client = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
+        # Follow only same-origin redirects manually so custom auth headers
+        # (X-API-Key, Cookie, etc.) never leak across origins or pivot to internal hosts.
+        self._client = httpx.AsyncClient(timeout=timeout, follow_redirects=False)
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -533,7 +536,7 @@ class HTTPToolProvider:
             body = json.dumps(body_params).encode()
         if body is not None:
             headers.setdefault("content-type", "application/json")
-        response = await self._client.request(method, url, content=body, headers=headers)
+        response = await self._request_same_origin(method, url, content=body, headers=headers)
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
@@ -574,6 +577,58 @@ class HTTPToolProvider:
             return "path"
         return "query" if endpoint.method.upper() == "GET" else "body"
 
+    async def _request_same_origin(
+        self,
+        method: str,
+        url: str,
+        *,
+        content: bytes | None,
+        headers: httpx.Headers,
+    ) -> httpx.Response:
+        current_method = method
+        current_body = content
+        current_headers = httpx.Headers(headers)
+        try:
+            expected_origin = _httpx_origin(httpx.URL(self.base_url))
+            current_url = httpx.URL(url)
+        except httpx.InvalidURL as exc:
+            raise RuntimeError(
+                f"HTTP tool {self.namespace} constructed invalid URL: {exc}"
+            ) from exc
+        if current_url.userinfo or _httpx_origin(current_url) != expected_origin:
+            raise RuntimeError(
+                f"HTTP tool {self.namespace} refused request outside configured base_url origin"
+            )
+        for _ in range(10):
+            response = await self._client.request(
+                current_method, current_url, content=current_body, headers=current_headers
+            )
+            if response.status_code not in {301, 302, 303, 307, 308}:
+                return response
+            location = response.headers.get("location")
+            if not location:
+                return response
+            try:
+                next_url = current_url.join(location)
+            except httpx.InvalidURL as exc:
+                raise RuntimeError(
+                    f"HTTP tool {self.namespace} refused malformed redirect location {location!r}"
+                ) from exc
+            if next_url.userinfo or _httpx_origin(next_url) != expected_origin:
+                raise RuntimeError(
+                    f"HTTP tool {self.namespace} refused cross-origin redirect from "
+                    f"{current_url} to {next_url}"
+                )
+            if (response.status_code == 303 and current_method != "HEAD") or (
+                response.status_code in {301, 302} and current_method == "POST"
+            ):
+                current_method = "GET"
+                current_body = None
+                for drop_header in ("content-type", "content-length", "transfer-encoding"):
+                    current_headers.pop(drop_header, None)
+            current_url = next_url
+        raise RuntimeError(f"HTTP tool {self.namespace} exceeded maximum same-origin redirects")
+
     def _url(
         self, endpoint: HTTPEndpoint, arguments: dict[str, Any], query_params: Mapping[str, Any]
     ) -> str:
@@ -581,7 +636,24 @@ class HTTPToolProvider:
         for parameter in _path_parameters(path):
             if parameter not in arguments:
                 raise ValueError(f"Missing required path parameter: {parameter}")
-            path = path.replace("{" + parameter + "}", quote(str(arguments[parameter]), safe=""))
+            raw_value = str(arguments[parameter])
+            if (
+                raw_value in {".", ".."}
+                or "/" in raw_value
+                or "\\" in raw_value
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_value)
+            ):
+                raise ValueError(
+                    f"Invalid path parameter {parameter!r} for HTTP tool "
+                    f"{self.namespace}.{endpoint.name}: dot-segments, slashes, and control characters are not allowed"
+                )
+            path = path.replace("{" + parameter + "}", quote(raw_value, safe=""))
+        # Also validate post-substitution segments against compound dot-segments like /{a}.{b}/.
+        if any(segment in {".", ".."} for segment in path.split("/")):
+            raise ValueError(
+                f"Invalid path for HTTP tool {self.namespace}.{endpoint.name}: "
+                "dot-segments are not allowed"
+            )
         url = self.base_url + path
         if query_params:
             url += "?" + urlencode(query_params, doseq=True)
@@ -1184,6 +1256,24 @@ def _validate_cli_arguments(
             raise ValueError(f"Missing required argument for CLI tool: {required}")
 
 
+def _httpx_origin(url: httpx.URL) -> tuple[str, str, int | None]:
+    scheme = url.scheme.lower()
+    host = (url.host or "").lower()
+    port = url.port
+    if port is None:
+        if scheme == "http":
+            port = 80
+        elif scheme == "https":
+            port = 443
+    return (scheme, host, port)
+
+
+def _check_cli_value(name: str, value: str) -> str:
+    if "\x00" in value:
+        raise ValueError(f"CLI argument {name!r} must not contain NUL bytes")
+    return value
+
+
 def _append_default_cli_args(argv: list[str], arguments: Mapping[str, Any]) -> None:
     for key, value in arguments.items():
         if value is None or value is False:
@@ -1193,9 +1283,9 @@ def _append_default_cli_args(argv: list[str], arguments: Mapping[str, Any]) -> N
             argv.append(flag)
         elif isinstance(value, list | tuple):
             for item in value:
-                argv.extend([flag, str(item)])
+                argv.extend([flag, _check_cli_value(str(key), str(item))])
         else:
-            argv.extend([flag, str(value)])
+            argv.extend([flag, _check_cli_value(str(key), str(value))])
 
 
 def _cli_option_flag(name: str, spec: Mapping[str, Any]) -> str:
@@ -1226,9 +1316,9 @@ def _append_schema_cli_options(
             if not isinstance(value, list | tuple):
                 raise ValueError(f"CLI option {name!r} must be a list")
             for item in value:
-                argv.extend([flag, str(item)])
+                argv.extend([flag, _check_cli_value(name, str(item))])
         else:
-            argv.extend([flag, str(value)])
+            argv.extend([flag, _check_cli_value(name, str(value))])
 
 
 def _build_cli_argv(command: CLICommand, arguments: Mapping[str, Any]) -> list[str]:
@@ -1243,10 +1333,25 @@ def _build_cli_argv(command: CLICommand, arguments: Mapping[str, Any]) -> list[s
         return argv
 
     _append_schema_cli_options(argv, options, arguments)
+    positional_values: list[str] = []
     for positional in positionals:
         name = str(positional["name"])
         if name in arguments and arguments[name] is not None:
-            argv.append(str(arguments[name]))
+            rendered = _check_cli_value(name, str(arguments[name]))
+            if (
+                rendered.startswith("-")
+                and not command.end_of_options
+                and not bool(positional.get("allow_leading_dash", False))
+            ):
+                raise ValueError(
+                    f"CLI positional argument {name!r} cannot start with '-' "
+                    "(configure end_of_options=True or allow_leading_dash=True if intended)"
+                )
+            positional_values.append(rendered)
+    if positional_values:
+        if command.end_of_options:
+            argv.append("--")
+        argv.extend(positional_values)
     return argv
 
 

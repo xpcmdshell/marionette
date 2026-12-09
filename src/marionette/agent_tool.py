@@ -169,6 +169,51 @@ def _artifacts_facade(session: Any) -> Any:
     return None
 
 
+async def _save_spilled_artifact(session: Any, *, name: str, data: Any, description: str) -> None:
+    """Persist a spilled output while preserving the originating session's principal/context."""
+    inner = getattr(session, "session", None)
+    active_session = inner if inner is not None else session
+    session_id = getattr(active_session, "id", None) or None
+    context = getattr(active_session, "context", None) or getattr(session, "context", None)
+
+    runtime = getattr(session, "runtime", None)
+    if runtime is not None and hasattr(runtime, "call"):
+        from marionette.client import RuntimeClient
+
+        if isinstance(runtime, RuntimeClient):
+            await runtime.call(
+                "artifacts",
+                "save",
+                {"name": name, "data": data, "description": description, "metadata": {}},
+                session_id=session_id,
+                caller="sdk",
+            )
+            return
+        await runtime.call(
+            "artifacts",
+            "save",
+            {"name": name, "data": data, "description": description, "metadata": {}},
+            session_id=session_id,
+            caller="output_spill",
+            metadata=context,
+        )
+        return
+    client = getattr(session, "client", None)
+    if client is not None and hasattr(client, "call"):
+        await client.call(
+            "artifacts",
+            "save",
+            {"name": name, "data": data, "description": description, "metadata": {}},
+            session_id=session_id,
+            caller="sdk",
+        )
+        return
+    artifacts = _artifacts_facade(session)
+    if artifacts is None:
+        raise RuntimeError("No durable artifact store is available on this session")
+    await artifacts.save(name, data, description=description)
+
+
 async def _apply_output_budget(
     payload: dict[str, Any],
     result: RunResult,
@@ -176,7 +221,6 @@ async def _apply_output_budget(
     *,
     session: Any,
 ) -> dict[str, Any]:
-    artifacts = _artifacts_facade(session)
     run_tag = uuid4().hex[:12]
     spilled: dict[str, dict[str, Any]] = {}
 
@@ -184,16 +228,11 @@ async def _apply_output_budget(
         field_name: str, raw_data: Any, *, byte_size: int, extension: str
     ) -> str | None:
         artifact_name = f"{budget.artifact_prefix}/{run_tag}-{field_name}.{extension}"
-        if artifacts is None:
-            spilled[field_name] = {
-                "error": "No durable artifact store is available on this session",
-                "bytes": byte_size,
-            }
-            return None
         try:
-            await artifacts.save(
-                artifact_name,
-                raw_data,
+            await _save_spilled_artifact(
+                session,
+                name=artifact_name,
+                data=raw_data,
                 description=f"Auto-spilled {field_name} exceeding output budget ({byte_size} bytes)",
             )
         except Exception as exc:

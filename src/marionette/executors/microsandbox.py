@@ -7,7 +7,7 @@ import tarfile
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from uuid import uuid4
 
@@ -333,13 +333,22 @@ async def _prepare(
         .decode()
         .strip()
     )
-    if not purelib.startswith(f"{_GUEST_VENV}/"):
+    purelib_path = PurePosixPath(purelib)
+    if (
+        not purelib_path.is_absolute()
+        or ".." in purelib_path.parts
+        or not purelib.startswith(f"{_GUEST_VENV}/")
+    ):
         raise RuntimeError(f"Guest virtual environment reported an invalid package path: {purelib}")
 
     staging = Path(tempfile.mkdtemp(prefix="marionette-microsandbox-"))
     try:
-        target = staging / "target"
-        library = target / Path(purelib).relative_to(_GUEST_ROOT)
+        target = (staging / "target").resolve()
+        library = (target / Path(*purelib_path.relative_to(_GUEST_ROOT).parts)).resolve()
+        if not library.is_relative_to(target):
+            raise RuntimeError(
+                f"Guest virtual environment package path escapes staging root: {purelib}"
+            )
         await _call_before(
             deadline, lambda: prepare_host_packages(library, python_version, python_platform)
         )

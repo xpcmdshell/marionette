@@ -5,9 +5,7 @@ import hashlib
 import json
 import os
 import tempfile
-import time
-from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,37 +13,38 @@ from threading import Lock
 from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import uuid4
 
+from marionette._locks import file_lock
 from marionette.guest import decode_wire, encode_wire
+from marionette.wire import encode_message
 
 ApprovalStatus = Literal["pending", "approved", "denied", "consumed", "expired"]
 
 
-@contextmanager
-def _approval_file_lock(path: Path, *, timeout: float = 10.0) -> Generator[None]:
-    deadline = time.monotonic() + timeout
-    descriptor: int | None = None
-    while descriptor is None:
-        try:
-            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Timed out waiting for approval store lock: {path}") from None
-            time.sleep(0.01)
-    try:
-        os.close(descriptor)
-        descriptor = None
-        yield
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
-        path.unlink(missing_ok=True)
+def _sort_keys(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            str(k): _sort_keys(v) for k, v in sorted(value.items(), key=lambda item: str(item[0]))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sort_keys(item) for item in value]
+    return value
 
 
 def canonical_arguments_hash(action: str, arguments: Mapping[str, Any]) -> str:
-    """Return a deterministic SHA-256 digest pinning an approval to exact action and arguments."""
-    payload = {"action": str(action), "arguments": encode_wire(dict(arguments))}
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    """Return a deterministic, type-preserving SHA-256 digest of action and arguments.
+
+    Uses MessagePack encoding so binary values and dicts resembling wire-tagged
+    bytes always produce distinct digests.
+    """
+    packet = encode_message(
+        {
+            "type": "approval.hash",
+            "id": "0",
+            "action": str(action),
+            "arguments": _sort_keys(dict(arguments)),
+        }
+    )
+    return hashlib.sha256(packet).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +160,7 @@ class ApprovalStore(Protocol):
         *,
         action: str,
         arguments_hash: str,
+        rule_id: str | None = None,
         context: Mapping[str, Any] | None = None,
         match_context_keys: Sequence[str] = (),
     ) -> ApprovalRequest | None: ...
@@ -222,6 +222,7 @@ class MemoryApprovalStore:
         *,
         action: str,
         arguments_hash: str,
+        rule_id: str | None = None,
         context: Mapping[str, Any] | None = None,
         match_context_keys: Sequence[str] = (),
     ) -> ApprovalRequest | None:
@@ -232,6 +233,8 @@ class MemoryApprovalStore:
                 if item.status != "approved":
                     continue
                 if item.action != action or item.arguments_hash != arguments_hash:
+                    continue
+                if rule_id is not None and item.rule_id != rule_id:
                     continue
                 if _is_expired(item, now):
                     self._records[item.id] = replace(item, status="expired")
@@ -277,15 +280,15 @@ class FileApprovalStore:
         return ApprovalRequest.from_dict(raw)
 
     def save(self, request: ApprovalRequest) -> None:
-        with _approval_file_lock(self._lock_path):
+        with file_lock(self._lock_path):
             self._write_atomic(request)
 
     def get(self, approval_id: str) -> ApprovalRequest | None:
-        with _approval_file_lock(self._lock_path):
+        with file_lock(self._lock_path):
             return self._read_path(self._path(approval_id))
 
     def list(self, *, status: ApprovalStatus | None = None) -> builtins.list[ApprovalRequest]:
-        with _approval_file_lock(self._lock_path):
+        with file_lock(self._lock_path):
             items = []
             for path in sorted(self.directory.glob("*.json")):
                 loaded = self._read_path(path)
@@ -304,7 +307,7 @@ class FileApprovalStore:
         note: str | None = None,
     ) -> ApprovalRequest:
         now = datetime.now(UTC)
-        with _approval_file_lock(self._lock_path):
+        with file_lock(self._lock_path):
             existing = self._read_path(self._path(approval_id))
             if existing is None:
                 raise LookupError(f"Approval request not found: {approval_id}")
@@ -331,12 +334,13 @@ class FileApprovalStore:
         *,
         action: str,
         arguments_hash: str,
+        rule_id: str | None = None,
         context: Mapping[str, Any] | None = None,
         match_context_keys: Sequence[str] = (),
     ) -> ApprovalRequest | None:
         now = datetime.now(UTC)
         candidate_context = dict(context or {})
-        with _approval_file_lock(self._lock_path):
+        with file_lock(self._lock_path):
             items = []
             for path in sorted(self.directory.glob("*.json")):
                 loaded = self._read_path(path)
@@ -346,6 +350,8 @@ class FileApprovalStore:
                 if item.status != "approved":
                     continue
                 if item.action != action or item.arguments_hash != arguments_hash:
+                    continue
+                if rule_id is not None and item.rule_id != rule_id:
                     continue
                 if _is_expired(item, now):
                     self._write_atomic(replace(item, status="expired"))
@@ -434,6 +440,7 @@ class ApprovalManager:
         *,
         action: str,
         arguments: Mapping[str, Any],
+        rule_id: str | None = None,
         context: Mapping[str, Any] | None = None,
         match_context_keys: Sequence[str] = (),
     ) -> ApprovalRequest | None:
@@ -441,6 +448,7 @@ class ApprovalManager:
         return self.store.consume_matching(
             action=str(action),
             arguments_hash=digest,
+            rule_id=rule_id,
             context=dict(context or {}),
             match_context_keys=tuple(match_context_keys),
         )

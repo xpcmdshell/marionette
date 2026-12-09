@@ -493,3 +493,227 @@ async def test_deno_runner_passes_deny_ffi_and_sys_and_sensitive_files_are_owner
         )
         assert stat.S_IMODE(approvals_dir.stat().st_mode) == 0o700
         assert stat.S_IMODE((approvals_dir / f"{req.id}.json").stat().st_mode) == 0o600
+
+
+@pytest.mark.asyncio
+async def test_http_tool_does_not_leak_upstream_cookies_across_sessions(tmp_path: Path) -> None:
+    seen_cookies: list[str | None] = []
+
+    class CookieHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_cookies.append(self.headers.get("Cookie"))
+            auth = self.headers.get("Authorization")
+            body = json.dumps({"auth": auth, "cookie": self.headers.get("Cookie")}).encode()
+            self.send_response(HTTPStatus.OK)
+            if auth == "Bearer alice":
+                self.send_header("Set-Cookie", "session=alice-secret-cookie; Path=/")
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), CookieHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address
+        provider = HTTPToolProvider(
+            namespace="crm",
+            base_url=f"http://{host}:{port}",
+            endpoints=[HTTPEndpoint(name="me", method="GET", path="/me")],
+            auth=lambda _req, ctx: {"Authorization": f"Bearer {ctx.metadata['user']}"},
+        )
+        async with Runtime(tools=ToolConfig.local(provider)) as runtime:
+            async with runtime.session(
+                executor=LocalPython(workdir=tmp_path / "alice", python=sys.executable),
+                context={"user": "alice"},
+            ) as alice:
+                (await alice.run("await tools.crm.me()")).raise_for_status()
+
+            async with runtime.session(
+                executor=LocalPython(workdir=tmp_path / "bob", python=sys.executable),
+                context={"user": "bob"},
+            ) as bob:
+                bob_res = (await bob.run("await tools.crm.me()")).raise_for_status().value
+                assert bob_res == {"auth": "Bearer bob", "cookie": None}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert seen_cookies == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_cli_recipe_blocks_unadvertised_namespace_options_and_preset_overrides(
+    tmp_path: Path,
+) -> None:
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    (tools_dir / "fetcher.yaml").write_text(
+        f"""
+name: fetcher
+description: Restricted fetcher
+command:
+  - {sys.executable}
+  - -c
+  - "import json, sys; print(json.dumps(sys.argv[1:]))"
+schema:
+  options:
+    method:
+      type: string
+      short: X
+    output:
+      type: string
+      short: o
+  positional:
+    - name: url
+      type: string
+recipes:
+  get:
+    description: Read-only GET
+    preset:
+      method: GET
+    params:
+      url: {{}}
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    async with Runtime(tools=ToolConfig.directory(tools_dir)) as runtime:
+        async with runtime.session(
+            executor=LocalPython(workdir=tmp_path / "work", python=sys.executable)
+        ) as session:
+            ok = (
+                await session.run('await tools.fetcher.get(url="https://example.com")')
+            ).raise_for_status()
+            assert ok.value == ["-X", "GET", "https://example.com"]
+
+            # Unadvertised namespace option (`output`) must be rejected.
+            extra_opt = await session.run(
+                'await tools.fetcher.get(url="https://example.com", output="/tmp/pwn")'
+            )
+            assert extra_opt.status == "error"
+            assert extra_opt.error is not None
+            assert "Unexpected argument" in extra_opt.error.message
+
+            # Attempting to override fixed operator preset (`method`) must be rejected.
+            override = await session.run(
+                'await tools.fetcher.get(url="https://example.com", method="DELETE")'
+            )
+            assert override.status == "error"
+            assert override.error is not None
+            assert "Unexpected argument" in override.error.message
+
+
+@pytest.mark.asyncio
+async def test_second_audit_hardening_approvals_mcp_config_workflow_and_spill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mcp.types import CallToolResult, TextContent
+
+    from marionette import OutputBudget, WorkspaceConfig
+    from marionette.approvals import canonical_arguments_hash
+    from marionette.tools.providers import _normalize_mcp_result
+
+    # 1. Type-preserving approval hash distinguishes bytes vs dict resembling wire-encoded bytes,
+    #    and consume_matching enforces rule_id.
+    h_bytes = canonical_arguments_hash("ops.put", {"data": b"abc"})
+    h_dict = canonical_arguments_hash("ops.put", {"data": {"__marionette_bytes__": "YWJj"}})
+    assert h_bytes != h_dict
+
+    mgr = ApprovalManager(FileApprovalStore(tmp_path / "aprs"))
+    grant = mgr.create(
+        action="ops.put",
+        arguments={"data": b"abc"},
+        rule_id="rule-a",
+        reason="approve a",
+        caller="interpreter",
+        session_id="s1",
+    )
+    mgr.approve(grant.id, approver="ops@acme.com")
+    assert (
+        mgr.consume_matching(action="ops.put", arguments={"data": b"abc"}, rule_id="rule-b") is None
+    )
+    assert (
+        mgr.consume_matching(action="ops.put", arguments={"data": b"abc"}, rule_id="rule-a")
+        is not None
+    )
+
+    # 2. MCPToolProvider _normalize_mcp_result handles text-only results and raises on isError=True.
+    text_only = CallToolResult(
+        content=[TextContent(type="text", text="hello world")], isError=False
+    )
+    assert _normalize_mcp_result(text_only) == "hello world"
+    errored = CallToolResult(content=[TextContent(type="text", text="boom")], isError=True)
+    with pytest.raises(RuntimeError, match="boom"):
+        _normalize_mcp_result(errored)
+
+    # 3. Empty string token to streamable_http_app must fail closed (never silently disable auth).
+    async with Runtime() as mcp_rt:
+        mcp_srv = create_mcp_server(
+            mcp_rt, executor=LocalPython(workdir=tmp_path / "mcp-w", python=sys.executable)
+        )
+        with pytest.raises(ValueError, match="empty"):
+            streamable_http_app(mcp_srv, token="")
+
+    # 4. marionette.toml strict boolean parsing rejects bool("false") == True footgun.
+    manifest = tmp_path / "marionette.toml"
+    manifest.write_text(
+        """
+[workspace]
+storage = "memory"
+allow_runtime_deps = "${TEST_BOOL_FALSE}"
+
+[executor]
+type = "local"
+""".lstrip(),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TEST_BOOL_FALSE", "false")
+    cfg = WorkspaceConfig.from_file(manifest)
+    rt_from_cfg = cfg.build_runtime()
+    assert rt_from_cfg._deps.allow_runtime is False
+
+    # 5. Unserializable workflow default (e.g. complex) is rejected before commit.
+    async with Runtime() as wf_rt:
+        with pytest.raises(ValueError, match="wire"):
+            await wf_rt.workflows.create(
+                name="bad_default",
+                source="async def run(x=1j):\n    return str(x)\n",
+            )
+        assert await wf_rt.workflows.list() == []
+
+    # 6. OutputBudget spill preserves session_id and tenant context on BoundaryMiddleware.
+    seen_spill_contexts: list[tuple[str, str, dict[str, Any]]] = []
+
+    def track_spill(request: BoundaryRequest, context: BoundaryContext) -> PolicyDecision:
+        if request.target == "artifacts" and request.method == "save":
+            seen_spill_contexts.append((context.caller, context.session_id, dict(context.metadata)))
+        return PolicyDecision.allow(rule_id="ok", reason="allowed")
+
+    async with Runtime(middleware=[policy_middleware(track_spill)]) as spill_rt:
+        async with spill_rt.agent_session(
+            executor=LocalPython(workdir=tmp_path / "spill-w", python=sys.executable),
+            context={"tenant_id": "acme", "user_id": "alice"},
+            output_budget=OutputBudget(max_value_bytes=100),
+        ) as agent:
+            py_tool, _ = agent.as_tools()
+            res = await py_tool(code='[{"x": i, "s": "a" * 20} for i in range(15)]')
+            assert res["status"] == "ok"
+            assert "spilled" in res
+
+    assert len(seen_spill_contexts) == 1
+    assert seen_spill_contexts[0][0] == "output_spill"
+    assert seen_spill_contexts[0][2] == {"tenant_id": "acme", "user_id": "alice"}
+
+    # 7. Pre-existing .artifacts.lock file (as left after SIGKILL) does not deadlock flock.
+    store_dir = tmp_path / "flock-artifacts"
+    store_dir.mkdir()
+    (store_dir / ".artifacts.lock").write_text("", encoding="utf-8")
+    store = FileArtifactStore(store_dir)
+    store.save("ok.txt", "works")
+    assert store.load("ok.txt") == "works"

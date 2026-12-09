@@ -380,6 +380,6 @@ def streamable_http_app(
     """Return the official FastMCP Streamable HTTP ASGI app, with Origin and optional Bearer guards."""
 
     app = server.streamable_http_app()
-    if token:
+    if token is not None:
         app = BearerAuthMiddleware(app, token)
     return OriginGuardMiddleware(app, allowed_origins=allowed_origins)

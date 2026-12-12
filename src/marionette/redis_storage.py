@@ -27,8 +27,10 @@ from marionette.guest import decode_wire, encode_wire
 from marionette.storage import _validate_workspace_id
 from marionette.workflows import (
     Workflow,
+    WorkflowChange,
     WorkflowLibrary,
     WorkflowSearch,
+    _checked_replacement,
 )
 
 
@@ -186,45 +188,53 @@ class RedisWorkflowStore:
 
     def save(self, workflow: Workflow) -> None:
         self._validate_name(workflow.name)
-        self._save(workflow)
+        with self.client.pipeline(transaction=True) as pipe:
+            self._queue_save(pipe, workflow)
+            pipe.execute()
+
+    def modify(self, name: str, change: WorkflowChange) -> Workflow:
+        self._validate_name(name)
+
+        def publish(pipe: Any) -> Workflow:
+            current = self._decode(
+                name, pipe.hget(self._source_key, name), pipe.hget(self._metadata_key, name)
+            )
+            updated = change(current)
+            pipe.multi()
+            if updated is not current:
+                self._queue_save(pipe, updated)
+            return updated
+
+        # redis-py reruns the entire callback on a WATCH conflict, including version selection.
+        return self.client.transaction(
+            publish, self._source_key, self._metadata_key, value_from_callable=True
+        )
 
     def save_with_expected_version(self, workflow: Workflow, expected_version: int) -> None:
-        watch_errors = _redis_watch_errors()
-        while True:
-            with self.client.pipeline() as pipe:
-                try:
-                    pipe.watch(self._metadata_key)
-                    raw_metadata = pipe.hget(self._metadata_key, workflow.name)
-                    if raw_metadata is None:
-                        pipe.unwatch()
-                        raise ValueError(f"Workflow not found: {workflow.name}")
-                    current_version = int(json.loads(_text(raw_metadata)).get("version") or 1)
-                    if current_version != expected_version:
-                        pipe.unwatch()
-                        raise RuntimeError(
-                            f"Cannot update workflow {workflow.name!r}: expected version {expected_version}, "
-                            f"current version {current_version}"
-                        )
-                    pipe.multi()
-                    self._save(workflow, client=pipe)
-                    pipe.execute()
-                    return
-                except watch_errors:
-                    continue
+        self.modify(workflow.name, _checked_replacement(workflow, expected_version))
 
     def replace(self, workflow: Workflow) -> None:
         self.delete(workflow.name)
-        self._save(workflow)
+        self.save(workflow)
 
     def load(self, name: str, version: int | None = None) -> Workflow | None:
         self._validate_name(name)
         source_key = self._source_key if version is None else self._version_source_key
         metadata_key = self._metadata_key if version is None else self._version_metadata_key
         field = name if version is None else self._version_field(name, version)
-        source = self.client.hget(source_key, field)
+        with self.client.pipeline(transaction=True) as pipe:
+            pipe.hget(source_key, field)
+            pipe.hget(metadata_key, field)
+            source, metadata = pipe.execute()
+        return self._decode(name, source, metadata)
+
+    @staticmethod
+    def _decode(
+        name: str, source: bytes | str | None, raw_metadata: bytes | str | None
+    ) -> Workflow | None:
         if source is None:
             return None
-        metadata = json.loads(_text(self.client.hget(metadata_key, field) or b"{}"))
+        metadata = json.loads(_text(raw_metadata or b"{}"))
         return Workflow.from_source(
             name=name,
             source=_text(source),
@@ -295,8 +305,7 @@ class RedisWorkflowStore:
     def _version_metadata_key(self) -> str:
         return f"{self.prefix}:versions:metadata"
 
-    def _save(self, workflow: Workflow, *, client: Any | None = None) -> None:
-        target = client or self.client
+    def _queue_save(self, pipe: Any, workflow: Workflow) -> None:
         metadata = json.dumps(
             {
                 "description": workflow.description,
@@ -306,11 +315,11 @@ class RedisWorkflowStore:
                 "provenance": workflow.provenance or {},
             }
         )
-        target.hset(self._source_key, workflow.name, workflow.source)
-        target.hset(self._metadata_key, workflow.name, metadata)
+        pipe.hset(self._source_key, workflow.name, workflow.source)
+        pipe.hset(self._metadata_key, workflow.name, metadata)
         version_field = self._version_field(workflow.name, workflow.version)
-        target.hset(self._version_source_key, version_field, workflow.source)
-        target.hset(self._version_metadata_key, version_field, metadata)
+        pipe.hset(self._version_source_key, version_field, workflow.source)
+        pipe.hset(self._version_metadata_key, version_field, metadata)
 
     def _version_field(self, name: str, version: int) -> str:
         return f"{name}:{version}"

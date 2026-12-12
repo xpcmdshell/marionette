@@ -10,9 +10,10 @@ from urllib.parse import urlsplit, urlunsplit
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
+from marionette._websocket import receive_packet, send_packet
 from marionette.executors._process import _finish_cleanup
 from marionette.tool_config import ToolConfig
-from marionette.wire import CHUNK_BYTES, FrameDecoder, frame_header
+from marionette.wire import CHUNK_BYTES, FrameDecoder
 
 
 class RemoteError(RuntimeError):
@@ -81,9 +82,7 @@ class RemoteWorkerConnection:
             if self._closed:
                 raise EOFError("Remote worker connection is closed")
             try:
-                await self.websocket.send(frame_header(len(packet)))
-                for offset in range(0, len(packet), CHUNK_BYTES):
-                    await self.websocket.send(packet[offset : offset + CHUNK_BYTES])
+                await send_packet(self.websocket.send, packet)
             except BaseException as exc:
                 await _finish_cleanup(asyncio.create_task(self.close()))
                 if isinstance(exc, ConnectionClosed):
@@ -93,26 +92,17 @@ class RemoteWorkerConnection:
     async def receive(self) -> bytes:
         if self._closed:
             raise EOFError("Remote worker connection is closed")
-        while True:
+        try:
+            return await receive_packet(self.websocket.recv, self._decoder)
+        except ValueError as exc:
+            raise RemoteError(f"Invalid worker frame: {exc}") from exc
+        except ConnectionClosed as exc:
+            self._closed = True
             try:
-                packet = self._decoder.pop()
-            except ValueError as exc:
-                raise RemoteError(f"Invalid worker frame: {exc}") from exc
-            if packet is not None:
-                return packet
-            try:
-                chunk = await self.websocket.recv()
-            except ConnectionClosed as exc:
-                self._closed = True
-                try:
-                    self._decoder.eof()
-                except EOFError as record_error:
-                    raise EOFError(f"Remote worker connection closed: {record_error}") from exc
-                raise EOFError("Remote worker connection closed") from exc
-            if not isinstance(chunk, bytes):
-                raise RemoteError("Raw worker WebSocket requires binary messages")
-            self._decoder.feed(chunk)
-            del chunk
+                self._decoder.eof()
+            except EOFError as record_error:
+                raise EOFError(f"Remote worker connection closed: {record_error}") from exc
+            raise EOFError("Remote worker connection closed") from exc
 
     async def close(self) -> None:
         self._decoder.clear()

@@ -45,7 +45,8 @@ def wait_for_health(url: str) -> dict[str, object]:
 class FakeRedisServer:
     def __init__(self) -> None:
         self.port = free_port()
-        self.url = f"redis://127.0.0.1:{self.port}/0"
+        # TcpFakeServer sends RESP3 nulls for missing fields, including the initial workflow read.
+        self.url = f"redis://127.0.0.1:{self.port}/0?protocol=3"
         self._server = fakeredis.TcpFakeServer(("127.0.0.1", self.port))
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
@@ -404,7 +405,7 @@ def test_satellite_cli_requires_bearer_token_when_auth_enabled(tmp_path: Path) -
     try:
         wait_for_health(url)
         request = Request(
-            url + "/sessions", data=json.dumps({"session_id": "blocked"}).encode(), method="POST"
+            url + "/call", data=json.dumps({"session_id": "blocked"}).encode(), method="POST"
         )
         with pytest.raises(HTTPError) as exc_info:
             urlopen(request, timeout=5)
@@ -445,7 +446,7 @@ def test_satellite_cli_reads_auth_token_from_container_environment(tmp_path: Pat
         health = wait_for_health(url)
         assert health["auth"] == "bearer-token"
         request = Request(
-            url + "/sessions", data=json.dumps({"session_id": "blocked"}).encode(), method="POST"
+            url + "/call", data=json.dumps({"session_id": "blocked"}).encode(), method="POST"
         )
         with pytest.raises(HTTPError) as exc_info:
             urlopen(request, timeout=5)

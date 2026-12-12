@@ -238,10 +238,24 @@ await artifacts.save_file(Path(artifacts.path) / "summary.pdf", name="reports/su
 
 Editing a staged file does not update its stored artifact. Call `save_file()` after the edit to
 persist the new bytes, or `save()` with a new value. A later `load()` stages the stored version again.
-On Pyodide-based executors, working copies are session-local, not the durable store. A replacement
-session must load saved artifacts again. Ordinary file edits outside staging are not automatically
-saved as artifacts either. See [filesystem modes](execution.md#share-files-with-native-tools) for sharing
+Working copies belong to the session, even when multiple `LocalPython` sessions use the same
+`workdir`. A replacement session must load saved artifacts again. Ordinary file edits outside
+staging are not automatically saved as artifacts either. See [filesystem modes](execution.md#share-files-with-native-tools) for sharing
 and permission boundaries.
+
+The `artifacts.save.*` events include the artifact name but omit `arguments.data`. To inspect
+the value before storage, use boundary middleware on the Runtime.
+
+## Publish workflow versions
+
+`await workflows.create(name, source, description=..., tags=...)` publishes a complete definition.
+The first version is 1. Repeating the current source, effective description, and tags returns the
+same version. Changing any of them creates the next version, even when restoring an older definition.
+Use `await workflows.history(name)` to list versions and `await workflows.export(name, version=1)`
+to read a specific version.
+
+To change only some fields, use `await workflows.update(name, description="...", expected_version=n)`.
+The update fails if another writer has changed the workflow since you read version `n`.
 
 ## Use shared storage
 

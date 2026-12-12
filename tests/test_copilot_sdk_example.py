@@ -41,7 +41,8 @@ def wait_for_health(url: str) -> dict[str, object]:
 class FakeRedisServer:
     def __init__(self) -> None:
         self.port = free_port()
-        self.url = f"redis://127.0.0.1:{self.port}/0"
+        # TcpFakeServer sends RESP3 nulls for missing fields, including the initial workflow read.
+        self.url = f"redis://127.0.0.1:{self.port}/0?protocol=3"
         self._server = fakeredis.TcpFakeServer(("127.0.0.1", self.port))
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 

@@ -324,17 +324,18 @@ async def test_satellite_and_mcp_http_reject_browser_origin_and_caller_or_sessio
         try:
             async with httpx.AsyncClient(base_url=dev_sat.url) as http:
                 resp = await http.post(
-                    "/sessions",
+                    "/call",
                     json={},
                     headers={"Origin": "https://evil.example"},
                 )
                 assert resp.status_code == 403
 
-            ws_url = dev_sat.url.replace("http://", "ws://") + "/worker"
-            with pytest.raises(InvalidStatus) as rejected:
-                async with connect(ws_url, origin="https://evil.example"):
-                    pass
-            assert rejected.value.response.status_code == 403
+            for endpoint in ("/worker", "/sessions"):
+                ws_url = dev_sat.url.replace("http://", "ws://") + endpoint
+                with pytest.raises(InvalidStatus) as rejected:
+                    async with connect(ws_url, origin="https://evil.example"):
+                        pass
+                assert rejected.value.response.status_code == 403
         finally:
             await dev_sat.close()
 
@@ -412,7 +413,7 @@ async def test_satellite_and_mcp_http_reject_browser_origin_and_caller_or_sessio
         try:
             async with httpx.AsyncClient(base_url=static_sat.url) as http:
                 non_ascii = await http.post(
-                    "/sessions",
+                    "/call",
                     json={},
                     headers=[(b"Authorization", b"Bearer caf\xe9")],
                 )
@@ -420,7 +421,7 @@ async def test_satellite_and_mcp_http_reject_browser_origin_and_caller_or_sessio
 
                 # Duplicate Origin headers (evil + allowed) must be rejected with 403.
                 dup_origin = await http.post(
-                    "/sessions",
+                    "/call",
                     json={},
                     headers=[
                         ("Authorization", "Bearer ascii-token"),

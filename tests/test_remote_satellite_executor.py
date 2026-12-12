@@ -15,6 +15,7 @@ from websockets.exceptions import ConnectionClosedError
 from marionette import (
     FileStorage,
     LocalPython,
+    OutputBudget,
     PythonToolProvider,
     RemotePython,
     Runtime,
@@ -25,6 +26,97 @@ from marionette import (
 )
 from marionette.client import RemoteRuntimeError, RemoteRuntimeUnauthorizedError
 from marionette.executors.remote import RemoteUnauthorizedError
+
+
+@pytest.mark.asyncio
+async def test_hosted_agent_saves_and_reuses_large_reports(tmp_path: Path) -> None:
+    async with (
+        SatelliteServer(
+            Runtime.from_base(tmp_path),
+            executor_factory=lambda: LocalPython(python=sys.executable),
+            auth_token="secret",
+        ) as server,
+        RuntimeClient.connect(server.url, token="secret") as client,
+        client.session() as session,
+    ):
+        report = bytes(range(256)) * 8192
+        saved = await session.run("""
+report = bytes(range(256)) * 8192
+await artifacts.save("report.bin", report)
+len(report)
+""")
+        assert saved.raise_for_status().value == len(report)
+        saves = [event for event in saved.events if event.kind.startswith("artifacts.save.")]
+        assert [event.kind for event in saves] == [
+            "artifacts.save.started",
+            "artifacts.save.completed",
+        ]
+        for event in saves:
+            assert event.data["arguments"]["name"] == "report.bin"
+            assert "data" not in event.data["arguments"]
+        assert (await session.run("report")).raise_for_status().value == report
+
+        tool = session.as_tool(output_budget=OutputBudget(max_value_bytes=1024))
+        output = await tool(code="await artifacts.load('report.bin')")
+        spilled = output["spilled"]["value"]["artifact"]
+        check = await session.run(f"await artifacts.load({spilled!r}) == report")
+        assert check.raise_for_status().value is True
+
+
+@pytest.mark.asyncio
+async def test_hosted_client_departure_reclaims_provisioning_and_idle_workers() -> None:
+    provisioning = asyncio.Event()
+    reclaimed = asyncio.Event()
+
+    class ProvisioningLocal(LocalPython):
+        async def open(self, *, tools: ToolConfig | None = None):
+            worker = await super().open(tools=tools)
+            try:
+                provisioning.set()
+                await asyncio.Event().wait()
+            finally:
+                await worker.close()
+                reclaimed.set()
+
+    def executor() -> LocalPython:
+        if not provisioning.is_set():
+            return ProvisioningLocal(python=sys.executable)
+        return LocalPython(python=sys.executable)
+
+    async with SatelliteServer(Runtime(), executor_factory=executor, auth_token="secret") as server:
+        async with RuntimeClient.connect(server.url, token="secret") as client:
+            opening = asyncio.create_task(client.session().start())
+            await asyncio.wait_for(provisioning.wait(), 10)
+            opening.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await opening
+            await asyncio.wait_for(reclaimed.wait(), 5)
+
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            """
+import asyncio, os, sys
+from marionette import RuntimeClient
+
+async def main():
+    async with RuntimeClient.connect(sys.argv[1], token="secret") as client:
+        async with client.session() as session:
+            result = await session.run("import os; os.getcwd()")
+            print(result.raise_for_status().value, flush=True)
+            os._exit(0)
+
+asyncio.run(main())
+""",
+            server.url,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await process.communicate()
+        assert process.returncode == 0
+        workspace = Path(stdout.decode().strip())
+        async with httpx.AsyncClient(base_url=server.url) as http, asyncio.timeout(10):
+            while (await http.get("/health")).json()["sessions"] or workspace.exists():
+                await asyncio.sleep(0.01)
 
 
 class _RawWorkerConnection:

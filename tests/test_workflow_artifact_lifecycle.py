@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
 
@@ -8,6 +9,66 @@ import pytest
 
 from marionette import LocalPython, RedisStorage, Runtime
 from marionette.workflows import FileWorkflowStore, WorkflowLibrary
+
+
+@pytest.mark.asyncio
+async def test_shared_project_sessions_edit_and_publish_artifacts(tmp_path: Path) -> None:
+    base = tmp_path / ".marionette"
+    executor = LocalPython(workdir=tmp_path, python=sys.executable)
+    async with (
+        Runtime.from_base(base) as runtime,
+        runtime.session(executor=executor) as first,
+        runtime.session(executor=executor) as second,
+    ):
+        await runtime.artifacts.save("report.txt", "original")
+        edit = """
+from pathlib import Path
+await artifacts.load("report.txt")
+report = Path(artifacts.path) / "report.txt"
+report.write_text(draft)
+str(report)
+"""
+        paths = await asyncio.gather(
+            first.run("draft = 'one'\n" + edit),
+            second.run("draft = 'two'\n" + edit),
+        )
+        one, two = (Path(result.raise_for_status().value) for result in paths)
+        assert one.read_text() == "one"
+        assert two.read_text() == "two"
+        assert await runtime.artifacts.load("report.txt") == "original"
+        (await second.run("await artifacts.save_file(report)")).raise_for_status()
+        assert one.read_text() == "one"
+
+    assert not one.exists() and not two.exists()
+    async with Runtime.from_base(base) as reopened:
+        assert await reopened.artifacts.load("report.txt") == b"two"
+
+
+@pytest.mark.asyncio
+async def test_publish_and_replay_versioned_workflows_in_a_shared_workspace(tmp_path: Path) -> None:
+    original = "async def run(): return 'original'"
+    async with Runtime.from_base(tmp_path) as runtime:
+        first = await runtime.workflows.create("report", original)
+        await runtime.workflows.update(
+            "report", source="async def run(): return 'edit'", expected_version=1
+        )
+        async with runtime.session(executor=LocalPython(python=sys.executable)) as session:
+            result = await session.run(f"""
+published = await workflows.create("report", {original!r})
+replayed = await workflows.create("report", {original!r})
+[published, replayed, await workflows.report()]
+""")
+            published, replayed, value = result.raise_for_status().value
+            assert value == "original"
+            assert published == replayed
+            assert published["created_at"] == first["created_at"]
+            assert published["version"] == 3
+
+    async with Runtime.from_base(tmp_path) as reopened:
+        with pytest.raises(RuntimeError, match="current version 3"):
+            await reopened.workflows.update("report", description="stale", expected_version=1)
+        assert (await reopened.workflows.export("report", version=2))["source"].endswith("'edit'")
+        assert (await reopened.workflows.export("report", version=1))["source"] == original
 
 
 @pytest.mark.asyncio

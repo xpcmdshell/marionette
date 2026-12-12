@@ -7,7 +7,9 @@ import importlib
 import json
 import re
 import shutil
-from collections.abc import Sequence
+import threading
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -117,36 +119,78 @@ class WorkflowStore(Protocol):
     def list(self) -> builtins.list[Workflow]: ...
 
 
+type WorkflowChange = Callable[[Workflow | None], Workflow]
+
+
+def _require_version(name: str, current: Workflow | None, expected: int | None) -> Workflow:
+    if current is None:
+        raise ValueError(f"Workflow not found: {name}")
+    if expected is not None and current.version != expected:
+        raise RuntimeError(
+            f"Cannot update workflow {name!r}: expected version {expected}, "
+            f"current version {current.version}"
+        )
+    return current
+
+
+def _checked_replacement(workflow: Workflow, expected: int) -> WorkflowChange:
+    def change(current: Workflow | None) -> Workflow:
+        _require_version(workflow.name, current, expected)
+        return workflow
+
+    return change
+
+
+def _modify(store: WorkflowStore, name: str, change: WorkflowChange) -> Workflow:
+    """Built-in stores apply the change under their own lock or Redis transaction."""
+    modify = getattr(store, "modify", None)
+    if callable(modify):
+        return modify(name, change)
+
+    current = store.load(name)
+    updated = change(current)
+    if updated is not current:
+        checked_save = getattr(store, "save_with_expected_version", None)
+        if current is not None and callable(checked_save):
+            checked_save(updated, current.version)
+        else:
+            store.save(updated)
+    return updated
+
+
 class MemoryWorkflowStore:
     def __init__(self) -> None:
         self._workflows: dict[str, Workflow] = {}
         self._history: dict[str, list[Workflow]] = {}
+        self._lock = threading.RLock()
+
+    def modify(self, name: str, change: WorkflowChange) -> Workflow:
+        with self._lock:
+            current = self.load(name)
+            updated = change(current)
+            if updated is not current:
+                self.save(updated)
+            return updated
 
     def save(self, workflow: Workflow) -> None:
-        self._workflows[workflow.name] = workflow
-        versions = [
-            item
-            for item in self._history.get(workflow.name, [])
-            if item.version != workflow.version
-        ]
-        versions.append(workflow)
-        versions.sort(key=lambda item: item.version)
-        self._history[workflow.name] = versions
+        with self._lock:
+            self._workflows[workflow.name] = workflow
+            versions = [
+                item
+                for item in self._history.get(workflow.name, [])
+                if item.version != workflow.version
+            ]
+            versions.append(workflow)
+            versions.sort(key=lambda item: item.version)
+            self._history[workflow.name] = versions
 
     def save_with_expected_version(self, workflow: Workflow, expected_version: int) -> None:
-        current = self.load(workflow.name)
-        if current is None:
-            raise ValueError(f"Workflow not found: {workflow.name}")
-        if current.version != expected_version:
-            raise RuntimeError(
-                f"Cannot update workflow {workflow.name!r}: expected version {expected_version}, "
-                f"current version {current.version}"
-            )
-        self.save(workflow)
+        self.modify(workflow.name, _checked_replacement(workflow, expected_version))
 
     def replace(self, workflow: Workflow) -> None:
-        self.delete(workflow.name)
-        self.save(workflow)
+        with self._lock:
+            self.delete(workflow.name)
+            self.save(workflow)
 
     def load(self, name: str) -> Workflow | None:
         return self._workflows.get(name)
@@ -159,9 +203,10 @@ class MemoryWorkflowStore:
         return current if current is not None and current.version == version else None
 
     def delete(self, name: str) -> bool:
-        deleted = self._workflows.pop(name, None) is not None
-        self._history.pop(name, None)
-        return deleted
+        with self._lock:
+            deleted = self._workflows.pop(name, None) is not None
+            self._history.pop(name, None)
+            return deleted
 
     def list(self) -> builtins.list[Workflow]:
         return list(self._workflows.values())
@@ -178,29 +223,33 @@ class FileWorkflowStore:
     def __init__(self, directory: str | Path) -> None:
         self.directory = Path(directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
+        self._lock_path = self.directory / ".workflow-history.lock"
         self.versions_directory = self.directory / ".versions"
         self.versions_directory.mkdir(parents=True, exist_ok=True)
 
     def save(self, workflow: Workflow) -> None:
         self._validate_name(workflow.name)
-        self._save_unlocked(workflow)
+        with _file_lock(self._lock_path):
+            self._save_unlocked(workflow)
+
+    def modify(self, name: str, change: WorkflowChange) -> Workflow:
+        self._validate_name(name)
+        with _file_lock(self._lock_path):
+            current = self._load_unlocked(name)
+            updated = change(current)
+            if updated is not current:
+                # A catalog can start as a plain Python file with no archived version.
+                if current is not None and not self._source_path(name, current.version).exists():
+                    self._archive(current)
+                self._save_unlocked(updated)
+            return updated
 
     def save_with_expected_version(self, workflow: Workflow, expected_version: int) -> None:
-        self._validate_name(workflow.name)
-        with _file_lock(self.directory / ".workflow-history.lock"):
-            current = self.load(workflow.name)
-            if current is None:
-                raise ValueError(f"Workflow not found: {workflow.name}")
-            if current.version != expected_version:
-                raise RuntimeError(
-                    f"Cannot update workflow {workflow.name!r}: expected version {expected_version}, "
-                    f"current version {current.version}"
-                )
-            self._save_unlocked(workflow)
+        self.modify(workflow.name, _checked_replacement(workflow, expected_version))
 
     def replace(self, workflow: Workflow) -> None:
         self._validate_name(workflow.name)
-        with _file_lock(self.directory / ".workflow-history.lock"):
+        with _file_lock(self._lock_path):
             self._delete_unlocked(workflow.name)
             self._save_unlocked(workflow)
 
@@ -209,20 +258,36 @@ class FileWorkflowStore:
         (self.directory / f"{workflow.name}.json").write_text(
             json.dumps(_workflow_metadata(workflow), indent=2)
         )
-        version_directory = self.versions_directory / workflow.name
-        version_directory.mkdir(parents=True, exist_ok=True)
-        (version_directory / f"v{workflow.version}.py").write_text(workflow.source)
-        (version_directory / f"v{workflow.version}.json").write_text(
-            json.dumps(_workflow_metadata(workflow), indent=2)
-        )
+        self._archive(workflow)
+
+    def _source_path(self, name: str, version: int | None) -> Path:
+        if version is None:
+            return self.directory / f"{name}.py"
+        return self.versions_directory / name / f"v{version}.py"
+
+    def _archive(self, workflow: Workflow) -> None:
+        path = self._source_path(workflow.name, workflow.version)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(workflow.source)
+        path.with_suffix(".json").write_text(json.dumps(_workflow_metadata(workflow), indent=2))
 
     def load(self, name: str, version: int | None = None) -> Workflow | None:
         self._validate_name(name)
-        path = (
-            self.directory / f"{name}.py"
-            if version is None
-            else self.versions_directory / name / f"v{version}.py"
-        )
+        # A publisher creates the lock before the first source file.
+        if not self._source_path(name, version).exists():
+            return None
+        with self._read_lock():
+            return self._load_unlocked(name, version)
+
+    def _read_lock(self) -> AbstractContextManager[None]:
+        # A read-only catalog of Python files has no publisher or lock file.
+        # Published source and metadata must be read under the same lock.
+        if self._lock_path.exists():
+            return _file_lock(self._lock_path, shared=True)
+        return nullcontext()
+
+    def _load_unlocked(self, name: str, version: int | None = None) -> Workflow | None:
+        path = self._source_path(name, version)
         if not path.exists():
             return None
         metadata = self._load_metadata(name, version=version)
@@ -241,12 +306,13 @@ class FileWorkflowStore:
 
     def delete(self, name: str) -> bool:
         self._validate_name(name)
-        path = self.directory / f"{name}.py"
-        metadata_path = self.directory / f"{name}.json"
-        if not path.exists() and not metadata_path.exists():
-            return False
-        self._delete_unlocked(name)
-        return True
+        with _file_lock(self._lock_path):
+            path = self.directory / f"{name}.py"
+            metadata_path = self.directory / f"{name}.json"
+            if not path.exists() and not metadata_path.exists():
+                return False
+            self._delete_unlocked(name)
+            return True
 
     def _delete_unlocked(self, name: str) -> None:
         path = self.directory / f"{name}.py"
@@ -274,6 +340,10 @@ class FileWorkflowStore:
 
     def history(self, name: str) -> builtins.list[Workflow]:
         self._validate_name(name)
+        with self._read_lock():
+            return self._history_unlocked(name)
+
+    def _history_unlocked(self, name: str) -> builtins.list[Workflow]:
         history: list[Workflow] = []
         version_directory = self.versions_directory / name
         if version_directory.exists():
@@ -281,10 +351,10 @@ class FileWorkflowStore:
                 version = _workflow_version_from_path(path)
                 if version is None:
                     continue
-                loaded = self.load(name, version=version)
+                loaded = self._load_unlocked(name, version=version)
                 if loaded is not None:
                     history.append(loaded)
-        current = self.load(name)
+        current = self._load_unlocked(name)
         if current is not None and all(item.version != current.version for item in history):
             history.append(current)
         return sorted(history, key=lambda item: item.version)
@@ -294,11 +364,7 @@ class FileWorkflowStore:
             raise ValueError(f"Invalid workflow name: {name!r}")
 
     def _load_metadata(self, name: str, *, version: int | None = None) -> dict[str, Any]:
-        metadata_path = (
-            self.directory / f"{name}.json"
-            if version is None
-            else self.versions_directory / name / f"v{version}.json"
-        )
+        metadata_path = self._source_path(name, version).with_suffix(".json")
         if not metadata_path.exists():
             return {}
         return json.loads(metadata_path.read_text())
@@ -330,21 +396,12 @@ class LayeredWorkflowStore:
         self._reject_if_in_base(workflow.name)
         self.overlay.save(workflow)
 
+    def modify(self, name: str, change: WorkflowChange) -> Workflow:
+        self._reject_if_in_base(name)
+        return _modify(self.overlay, name, change)
+
     def save_with_expected_version(self, workflow: Workflow, expected_version: int) -> None:
-        self._reject_if_in_base(workflow.name)
-        updater = getattr(self.overlay, "save_with_expected_version", None)
-        if callable(updater):
-            updater(workflow, expected_version)
-            return
-        current = self.overlay.load(workflow.name)
-        if current is None:
-            raise ValueError(f"Workflow not found: {workflow.name}")
-        if current.version != expected_version:
-            raise RuntimeError(
-                f"Cannot update workflow {workflow.name!r}: expected version {expected_version}, "
-                f"current version {current.version}"
-            )
-        self.overlay.save(workflow)
+        self.modify(workflow.name, _checked_replacement(workflow, expected_version))
 
     def replace(self, workflow: Workflow) -> None:
         self._reject_if_in_base(workflow.name)
@@ -645,6 +702,15 @@ class SentenceTransformerEmbedder:
         return self._model
 
 
+def _next_version(current: Workflow, definition: Workflow) -> Workflow:
+    return replace(
+        definition,
+        version=current.version + 1,
+        created_at=current.created_at,
+        provenance={**(current.provenance or {}), "updated_at": datetime.now(UTC).isoformat()},
+    )
+
+
 class WorkflowLibrary:
     def __init__(self, *, store: WorkflowStore, search: WorkflowSearch | None = None) -> None:
         self.store = store
@@ -658,11 +724,23 @@ class WorkflowLibrary:
         description: str = "",
         tags: Sequence[str] = (),
     ) -> dict[str, Any]:
-        workflow = Workflow.from_source(
+        """Publish the full definition, reusing the current version on identical retries."""
+        definition = Workflow.from_source(
             name=name, source=source, description=description, tags=tags
         )
-        self.store.save(workflow)
-        return workflow.to_dict(include_source=False)
+
+        def publish(current: Workflow | None) -> Workflow:
+            if current is None:
+                return definition
+            if (
+                definition.source == current.source
+                and definition.description == current.description
+                and definition.tags == current.tags
+            ):
+                return current
+            return _next_version(current, definition)
+
+        return _modify(self.store, name, publish).to_dict(include_source=False)
 
     def update(
         self,
@@ -673,32 +751,17 @@ class WorkflowLibrary:
         tags: Sequence[str] | None = None,
         expected_version: int | None = None,
     ) -> dict[str, Any]:
-        current = self.store.load(name)
-        if current is None:
-            raise ValueError(f"Workflow not found: {name}")
-        updated = Workflow.from_source(
-            name=name,
-            source=source if source is not None else current.source,
-            description=description if description is not None else current.description,
-            tags=tags if tags is not None else current.tags,
-            version=current.version + 1,
-            created_at=current.created_at,
-            provenance={**(current.provenance or {}), "updated_at": datetime.now(UTC).isoformat()},
-        )
-        if expected_version is not None:
-            save_with_expected_version = getattr(self.store, "save_with_expected_version", None)
-            if callable(save_with_expected_version):
-                save_with_expected_version(updated, expected_version)
-            elif current.version != expected_version:
-                raise RuntimeError(
-                    f"Cannot update workflow {name!r}: expected version {expected_version}, "
-                    f"current version {current.version}"
-                )
-            else:
-                self.store.save(updated)
-        else:
-            self.store.save(updated)
-        return updated.to_dict(include_source=False)
+        def revise(current: Workflow | None) -> Workflow:
+            previous = _require_version(name, current, expected_version)
+            definition = Workflow.from_source(
+                name=name,
+                source=source if source is not None else previous.source,
+                description=description if description is not None else previous.description,
+                tags=tags if tags is not None else previous.tags,
+            )
+            return _next_version(previous, definition)
+
+        return _modify(self.store, name, revise).to_dict(include_source=False)
 
     def get(self, name: str) -> dict[str, Any] | None:
         workflow = self.store.load(name)

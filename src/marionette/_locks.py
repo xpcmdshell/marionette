@@ -8,24 +8,28 @@ from pathlib import Path
 
 
 @contextmanager
-def file_lock(path: Path, *, timeout: float = 10.0) -> Generator[None]:
-    """Acquire an OS-released exclusive lock on ``path``.
+def file_lock(path: Path, *, timeout: float = 10.0, shared: bool = False) -> Generator[None]:
+    """Acquire an OS-released lock on ``path``, exclusive unless reading on POSIX.
 
     Uses ``fcntl.flock`` on POSIX and ``msvcrt.locking`` on Windows so the
     kernel automatically releases the lock if a holder crashes or receives
     SIGKILL, avoiding permanently stuck lockfiles.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    if shared and os.name == "posix":
+        fd = os.open(path, os.O_RDONLY)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     acquired = False
     try:
         if os.name == "posix":
             import fcntl
 
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
             deadline = time.monotonic() + timeout
             while True:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
                     acquired = True
                     break
                 except BlockingIOError:

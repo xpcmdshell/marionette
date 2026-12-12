@@ -42,17 +42,16 @@ class LocalPython:
         if self.python is not None and self.venv_path is not None:
             raise ValueError("python and venv_path are mutually exclusive")
 
-        temporary_workdir: Path | None = None
+        # The caller's workdir may be shared or contain the Runtime's durable store.
+        # Keep staged files in an owned directory even when the workdir is borrowed.
+        session_dir = Path(tempfile.mkdtemp(prefix="marionette-work-")).resolve()
         owned_venv: Path | None = None
-        if self.workdir is None:
-            temporary_workdir = Path(tempfile.mkdtemp(prefix="marionette-work-"))
-            workdir = temporary_workdir
-        else:
-            workdir = Path(self.workdir).expanduser().resolve()
-            workdir.mkdir(parents=True, exist_ok=True)
-
         process: asyncio.subprocess.Process | None = None
         try:
+            workdir = session_dir / "work"
+            if self.workdir is not None:
+                workdir = Path(self.workdir).expanduser().resolve()
+            workdir.mkdir(parents=True, exist_ok=True)
             if self.python is None:
                 if self.venv_path is None:
                     owned_venv = Path(tempfile.mkdtemp(prefix="marionette-venv-"))
@@ -82,6 +81,7 @@ class LocalPython:
             process = await asyncio.create_subprocess_exec(
                 str(python),
                 str(worker_script),
+                str(session_dir / "artifacts"),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -89,11 +89,11 @@ class LocalPython:
                 env={**os.environ, "PYTHONUNBUFFERED": "1"},
                 start_new_session=os.name != "nt",
             )
-            cleanup = tuple(path for path in (temporary_workdir, owned_venv) if path is not None)
+            cleanup = tuple(path for path in (session_dir, owned_venv) if path is not None)
             return SubprocessWorkerConnection(process, cleanup_paths=cleanup)
         except BaseException:
             cleanup_task = asyncio.create_task(
-                _cleanup_failed_open(process, temporary_workdir, owned_venv)
+                _cleanup_failed_open(process, session_dir, owned_venv)
             )
             await _finish_cleanup(cleanup_task)
             raise
@@ -172,12 +172,12 @@ async def _install_worker_packages(python: Path) -> None:
 
 async def _cleanup_failed_open(
     process: asyncio.subprocess.Process | None,
-    temporary_workdir: Path | None,
+    session_dir: Path,
     owned_venv: Path | None,
 ) -> None:
     if process is not None:
         await _terminate_process(process)
-    for path in (temporary_workdir, owned_venv):
+    for path in (session_dir, owned_venv):
         if path is not None:
             shutil.rmtree(path, ignore_errors=True)
 

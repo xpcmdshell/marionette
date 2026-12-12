@@ -649,13 +649,13 @@ async def test_satellite_enforces_session_ownership_and_rejects_worker_with_auth
                         assert call_resp.status_code == 403
 
                     ws_base = satellite.url.replace("http://", "ws://")
-                    with pytest.raises(InvalidStatus) as stream_rejected:
-                        async with connect(
-                            f"{ws_base}/sessions/{alice_session.id}/stream",
-                            additional_headers={"Authorization": "Bearer tok-bob"},
-                        ):
-                            pass
-                    assert stream_rejected.value.response.status_code == 403
+                    # Executions now run only on the socket that acquired the interpreter.
+                    (await alice_session.run("private = 42")).raise_for_status()
+                    async with RuntimeClient.connect(satellite.url, token="tok-bob") as bob_client:
+                        async with bob_client.session() as bob_session:
+                            state = await bob_session.run("'private' in globals()")
+                            assert state.raise_for_status().value is False
+                    assert (await alice_session.run("private")).raise_for_status().value == 42
 
                     # /worker must be rejected when per-principal authenticate is configured.
                     with pytest.raises(InvalidStatus) as worker_rejected:

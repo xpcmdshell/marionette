@@ -33,6 +33,15 @@ async with server_runtime:
 
 `RemotePython` uses the authenticated `/worker` WebSocket channel. Hosted Runtime operations and client sessions use the server's authenticated HTTP/WebSocket API; `/health` is the public health probe. The server generates session IDs and never maps an untrusted ID directly to a filesystem path.
 
+Each hosted session uses one persistent WebSocket at `/sessions` for startup and execution.
+Configure proxies to support WebSocket upgrades and keep the connection open between runs.
+If the connection drops, the server reclaims the interpreter, including during startup.
+Open a new session and reload any saved artifacts you need. The client does not
+replay interrupted code.
+
+Upgrade `RuntimeClient` and the satellite together. The hosted session protocol uses chunked
+binary messages and is incompatible with the previous HTTP session creation and per-run streams.
+
 ### Configure tools for remote workers
 
 With `RemotePython`, tool configuration belongs to the satellite operator. For example, the

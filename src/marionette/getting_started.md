@@ -88,6 +88,8 @@ await workflows.create(
 await workflows.invoke("summarize", values=[10, 20, 30])
 ```
 
+Repeating `workflows.create` with the current definition keeps its version. Changing the source, description, or tags publishes a new version. For partial edits, use `await workflows.update(name, source=..., expected_version=...)`.
+
 Workflow source has access to `tools`, `artifacts`, `workflows`, and `deps`, but **does not capture your session variables or imports**. Pass inputs explicitly and include imports in the source.
 
 ## Use Python packages

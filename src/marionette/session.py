@@ -735,6 +735,10 @@ class Session:
             "arguments": arguments,
             "request_id": message["id"],
         }
+        if target == "artifacts" and method == "save":
+            # Report the write without duplicating the artifact in every lifecycle event.
+            # Middleware and storage still receive the complete arguments.
+            data["arguments"] = {key: value for key, value in arguments.items() if key != "data"}
         if target == "tools" and method == "call":
             data["name"] = arguments.get("name")
         self._emit(RunEvent(f"{target}.{method}.started", data))

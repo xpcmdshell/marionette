@@ -4,7 +4,6 @@ import asyncio
 import contextlib
 import hmac
 import inspect
-import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -18,12 +17,13 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from marionette._websocket import receive_packet, send_packet
 from marionette.boundary import validate_session_context
 from marionette.executors.base import Executor, WorkerConnection
 from marionette.guest import decode_wire, encode_wire
 from marionette.runtime import Runtime
-from marionette.session import SessionBusyError
-from marionette.wire import CHUNK_BYTES, FrameDecoder, frame_header
+from marionette.session import Session, SessionBusyError
+from marionette.wire import FrameDecoder, decode_message, encode_message
 
 logger = logging.getLogger(__name__)
 
@@ -50,8 +50,7 @@ class SatelliteServer:
     allowed_origins: Sequence[str] = ()
     _uvicorn: uvicorn.Server | None = field(default=None, init=False, repr=False)
     _serve_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
-    _sessions: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
-    _session_lock: asyncio.Lock = field(init=False, repr=False)
+    _sessions: dict[str, Session] = field(default_factory=dict, init=False, repr=False)
     # Connections need not be hashable or use identity-based equality.
     _workers: dict[int, WorkerConnection] = field(default_factory=dict, init=False, repr=False)
     _runtime_owned: bool = field(default=False, init=False, repr=False)
@@ -73,8 +72,6 @@ class SatelliteServer:
         self.allowed_origins = tuple(str(origin) for origin in self.allowed_origins)
         self._uvicorn: uvicorn.Server | None = None
         self._serve_task: asyncio.Task[None] | None = None
-        self._sessions: dict[str, Any] = {}
-        self._session_lock = asyncio.Lock()
         self._workers = {}
         self._runtime_owned = False
         self.app = Starlette(routes=self._routes(), lifespan=self._lifespan)
@@ -129,6 +126,9 @@ class SatelliteServer:
             raise
 
     async def close(self) -> None:
+        server = self._uvicorn
+        if server is not None:
+            server.should_exit = True
         sessions = list(self._sessions.values())
         self._sessions.clear()
         workers = tuple(self._workers.values())
@@ -137,10 +137,7 @@ class SatelliteServer:
             *(worker.close() for worker in workers),
             return_exceptions=True,
         )
-        server = self._uvicorn
         task = self._serve_task
-        if server is not None:
-            server.should_exit = True
         if task is not None:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
@@ -154,11 +151,10 @@ class SatelliteServer:
         return [
             Route("/health", self._health_endpoint, methods=["GET"]),
             Route("/call", self._call_endpoint, methods=["POST"]),
-            Route("/sessions", self._create_session_endpoint, methods=["POST"]),
+            WebSocketRoute("/sessions", self._session_endpoint),
             Route("/sessions/{session_id}", self._delete_session_endpoint, methods=["DELETE"]),
             Route("/sessions/{session_id}/cancel", self._cancel_endpoint, methods=["POST"]),
             WebSocketRoute("/worker", self._worker_endpoint),
-            WebSocketRoute("/sessions/{session_id}/stream", self._stream_endpoint),
         ]
 
     @asynccontextmanager
@@ -233,27 +229,6 @@ class SatelliteServer:
         except Exception as exc:
             return self._error_response(exc)
 
-    async def _create_session_endpoint(self, request: Request) -> JSONResponse:
-        denied, auth_context = await self._authorize_http(request)
-        if denied is not None:
-            return denied
-        try:
-            payload = await self._json_body(request)
-            timeout = self._request_timeout(payload.get("timeout"))
-            session_context = auth_context if auth_context is not None else payload.get("context")
-            session = self.runtime.session(
-                executor=self.executor_factory(),
-                timeout=timeout,
-                sync_deps=bool(payload.get("sync_deps", True)),
-                context=session_context,
-            )
-            await session.start()
-            async with self._session_lock:
-                self._sessions[session.id] = session
-            return JSONResponse(encode_wire({"session_id": session.id}))
-        except Exception as exc:
-            return self._error_response(exc)
-
     async def _delete_session_endpoint(self, request: Request) -> JSONResponse:
         denied, auth_context = await self._authorize_http(request)
         if denied is not None:
@@ -270,7 +245,7 @@ class SatelliteServer:
             await session.close()
         except Exception as exc:
             return self._error_response(exc)
-        await self._pop_session(session_id)
+        self._sessions.pop(session_id, None)
         return JSONResponse({"closed": True})
 
     async def _cancel_endpoint(self, request: Request) -> JSONResponse:
@@ -350,28 +325,14 @@ class SatelliteServer:
         async def to_worker() -> None:
             decoder = FrameDecoder()
             while True:
-                packet = decoder.pop()
-                if packet is not None:
-                    await connection.send(packet)
-                    del packet
-                    continue
-                message = await websocket.receive()
-                if message.get("type") == "websocket.disconnect":
-                    decoder.eof()
-                chunk = message.get("bytes")
-                if chunk is None:
-                    if message.get("text") is not None:
-                        raise ValueError("raw worker endpoint requires binary messages")
-                    continue
-                decoder.feed(chunk)
-                del chunk, message
+                packet = await receive_packet(websocket.receive_bytes, decoder)
+                await connection.send(packet)
+                del packet
 
         async def from_worker() -> None:
             while True:
                 packet = await connection.receive()
-                await websocket.send_bytes(frame_header(len(packet)))
-                for offset in range(0, len(packet), CHUNK_BYTES):
-                    await websocket.send_bytes(packet[offset : offset + CHUNK_BYTES])
+                await send_packet(websocket.send_bytes, packet)
                 del packet
 
         tasks = {asyncio.create_task(to_worker()), asyncio.create_task(from_worker())}
@@ -383,110 +344,123 @@ class SatelliteServer:
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _receive_exec_request(self, websocket: WebSocket) -> dict[str, Any] | None:
-        request = await websocket.receive()
-        if request.get("type") == "websocket.disconnect":
-            return None
-        payload = request.get("text")
-        if payload is None:
-            payload = request.get("bytes")
-        if isinstance(payload, bytes):
-            payload = payload.decode()
-        message = decode_wire(json.loads(payload) if isinstance(payload, str) else payload or {})
-        if not isinstance(message, dict) or message.get("type") != "exec":
-            raise ValueError("stream requires an exec message")
-        return message
-
-    async def _forward_stream_events(
-        self, websocket: WebSocket, events: Any, request_id: str
-    ) -> bool:
-        completed = False
-        event_iterator = events.__aiter__()
-        event_task = asyncio.create_task(event_iterator.__anext__())
-        receive_task = asyncio.create_task(websocket.receive())
+    async def _session_endpoint(self, websocket: WebSocket) -> None:
+        if not self._origin_allowed(websocket.headers):
+            await websocket.close(code=4403)
+            return
+        authorized, principal = await self._authenticate_headers(websocket.headers)
+        if not authorized:
+            await websocket.close(code=4401)
+            return
+        await websocket.accept()
+        decoder = FrameDecoder()
+        session = None
         try:
-            while True:
-                done, _ = await asyncio.wait(
-                    {event_task, receive_task},
-                    return_when=asyncio.FIRST_COMPLETED,
+            opening = decode_message(await receive_packet(websocket.receive_bytes, decoder))
+            if opening["type"] != "open":
+                raise ValueError("Expected a session open request")
+            if self._uvicorn is not None and self._uvicorn.should_exit:
+                raise RuntimeError("Satellite is shutting down")
+            session = self.runtime.session(
+                executor=self.executor_factory(),
+                timeout=self._request_timeout(opening.get("timeout")),
+                sync_deps=bool(opening["sync_deps"]),
+                context=principal if principal is not None else opening.get("context"),
+            )
+            # Register before provisioning so shutdown owns even an unfinished acquisition.
+            self._sessions[session.id] = session
+            await self._serve_session(websocket, decoder, session)
+        except WebSocketDisconnect:
+            pass
+        except Exception as exc:
+            if session is None:
+                with contextlib.suppress(WebSocketDisconnect):
+                    await send_packet(websocket.send_bytes, _error_packet("open", exc))
+            else:
+                logger.exception("Hosted session failed")
+        finally:
+            try:
+                if session is not None:
+                    await session.close()
+                    self._sessions.pop(session.id, None)
+            finally:
+                with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                    await websocket.close()
+
+    async def _serve_session(
+        self, websocket: WebSocket, decoder: FrameDecoder, session: Session
+    ) -> None:
+        # A single reader watches the owner even while startup or execution is blocked.
+        # The protocol is sequential: one request, then one complete response stream.
+        async def start() -> bytes:
+            try:
+                await session.start()
+            except Exception as exc:
+                return _error_packet("open", exc)
+            return encode_message({"type": "ready", "id": "open", "session_id": session.id})
+
+        async def respond(operation: asyncio.Task[bytes], incoming: asyncio.Task[bytes]) -> None:
+            try:
+                await asyncio.wait((incoming, operation), return_when=asyncio.FIRST_COMPLETED)
+                if incoming.done():
+                    incoming.result()  # Propagate disconnect before cancelling the operation.
+                    raise ValueError("Session already has a request in progress")
+                # Only signal completion once the stream has released the interpreter.
+                await send_packet(websocket.send_bytes, operation.result())
+            finally:
+                operation.cancel()
+                await asyncio.gather(operation, return_exceptions=True)
+
+        response = start()
+        while True:
+            incoming = asyncio.create_task(receive_packet(websocket.receive_bytes, decoder))
+            try:
+                await respond(asyncio.create_task(response), incoming)
+                if not session.is_running:
+                    return
+                request = decode_message(await incoming)
+            finally:
+                incoming.cancel()
+                await asyncio.gather(incoming, return_exceptions=True)
+            if request["type"] != "exec":
+                raise ValueError("Expected an execution request")
+            response = self._execute(websocket, session, request)
+            del request
+
+    async def _execute(
+        self, websocket: WebSocket, session: Session, request: dict[str, Any]
+    ) -> bytes:
+        request_id = request["id"]
+        if self.authenticate is not None:
+            authorized, principal = await self._authenticate_headers(websocket.headers)
+            if not authorized or not self._principal_owns_session(principal, session):
+                await session.close()
+                return _error_packet(
+                    request_id, PermissionError("Authenticated principal does not own session")
                 )
-                if receive_task in done:
-                    incoming = receive_task.result()
-                    if incoming.get("type") == "websocket.disconnect":
-                        raise WebSocketDisconnect()
-                    receive_task = asyncio.create_task(websocket.receive())
-                    continue
-                try:
-                    event = event_task.result()
-                except StopAsyncIteration:
-                    return completed
-                if event.kind == "run.completed":
-                    completed = True
-                await websocket.send_text(
-                    _wire_text(
+        try:
+            requested = request.get("timeout")
+            timeout = self._request_timeout(session.timeout if requested is None else requested)
+        except (ValueError, TypeError, TimeoutError) as exc:
+            return _error_packet(request_id, exc)
+        try:
+            async with session.stream(request["code"], timeout=timeout) as events:
+                async for event in events:
+                    packet = encode_message(
                         {
                             "type": "event",
                             "id": request_id,
                             "kind": event.kind,
-                            "data": dict(event.data),
+                            "data": event.data,
                             "timestamp": event.timestamp,
                         }
                     )
-                )
-                if completed:
-                    return True
-                event_task = asyncio.create_task(event_iterator.__anext__())
-        finally:
-            for task in (event_task, receive_task):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(event_task, receive_task, return_exceptions=True)
-
-    async def _stream_endpoint(self, websocket: WebSocket) -> None:
-        if not self._origin_allowed(websocket.headers):
-            await websocket.close(code=4403)
-            return
-        authorized, auth_context = await self._authenticate_headers(websocket.headers)
-        if not authorized:
-            await websocket.close(code=4401)
-            return
-        session = self._sessions.get(websocket.path_params["session_id"])
-        if session is None:
-            await websocket.close(code=4404)
-            return
-        if not self._principal_owns_session(auth_context, session):
-            await websocket.close(code=4403)
-            return
-        await websocket.accept()
-        completed = False
-        try:
-            message = await self._receive_exec_request(websocket)
-            if message is None:
-                return
-            timeout = self._request_timeout(
-                session.timeout if message.get("timeout") is None else message["timeout"]
-            )
-            async with session.stream(str(message.get("code") or ""), timeout=timeout) as events:
-                completed = await self._forward_stream_events(
-                    websocket, events, str(message.get("id") or "")
-                )
-        except SessionBusyError as exc:
-            with contextlib.suppress(Exception):
-                await websocket.send_text(
-                    _wire_text({"type": "error", "error": _error_info("busy", str(exc))})
-                )
-        except WebSocketDisconnect:
-            pass
-        except Exception as exc:
-            if not completed:
-                with contextlib.suppress(Exception):
-                    kind = "resource_limit" if isinstance(exc, TimeoutError) else type(exc).__name__
-                    await websocket.send_text(
-                        _wire_text({"type": "error", "error": _error_info(kind, str(exc))})
-                    )
-        finally:
-            with contextlib.suppress(Exception):
-                await websocket.close()
+                    if event.kind == "run.completed":
+                        return packet
+                    await send_packet(websocket.send_bytes, packet)
+        except (ValueError, SessionBusyError) as exc:
+            return _error_packet(request_id, exc)
+        raise RuntimeError("Execution ended without a completion event")
 
     async def _json_body(self, request: Request) -> dict[str, Any]:
         value = decode_wire(await request.json())
@@ -504,10 +478,6 @@ class SatelliteServer:
             if requested is None:
                 return self.max_timeout
         return requested
-
-    async def _pop_session(self, session_id: str) -> Any | None:
-        async with self._session_lock:
-            return self._sessions.pop(session_id, None)
 
     def _origin_allowed(self, headers: Any) -> bool:
         if hasattr(headers, "getlist"):
@@ -582,21 +552,19 @@ class SatelliteServer:
 
     @staticmethod
     def _error_response(exc: Exception) -> JSONResponse:
-        kind = (
-            "resource_limit"
-            if isinstance(exc, TimeoutError)
-            else str(getattr(exc, "kind", type(exc).__name__))
-        )
-        return JSONResponse({"error": _error_info(kind, str(exc))}, status_code=400)
+        return JSONResponse({"error": _exception_info(exc)}, status_code=400)
 
 
-def _wire_text(value: dict[str, Any]) -> str:
-    payload = encode_wire(value)
-    if isinstance(payload, str):
-        return payload
-    if isinstance(payload, bytes):
-        return payload.decode()
-    return json.dumps(payload, separators=(",", ":"))
+def _error_packet(request_id: str, exc: Exception) -> bytes:
+    return encode_message({"type": "error", "id": request_id, "error": _exception_info(exc)})
+
+
+def _exception_info(exc: Exception) -> dict[str, Any]:
+    if isinstance(exc, TimeoutError):
+        return _error_info("resource_limit", str(exc))
+    if isinstance(exc, SessionBusyError):
+        return _error_info("busy", str(exc))
+    return _error_info(str(getattr(exc, "kind", type(exc).__name__)), str(exc))
 
 
 def _error_info(kind: str, message: str, traceback: str | None = None) -> dict[str, Any]:

@@ -182,6 +182,7 @@ class Session:
         self._sync_deps = sync_deps
         self._state = "new"
         self._start_lock = asyncio.Lock()
+        self._borrowed_tool_lock = asyncio.Lock()
         self._connection: WorkerConnection | None = None
         self._opening: asyncio.Task[WorkerConnection] | None = None
         self._reader: asyncio.Task[None] | None = None
@@ -840,13 +841,15 @@ class Session:
         *,
         name: str = "python_code",
         description: str | None = None,
-        timeout: float = 60.0,
+        timeout: float | None = None,
         include_events: bool = False,
         output_budget: OutputBudget | None = None,
     ) -> CodeExecutionTool:
         """Borrow this session as an agent tool with a host-controlled time limit."""
-        from marionette.agent_tool import CodeExecutionTool
+        from marionette.agent_tool import TOOL_TIMEOUT_SECONDS, CodeExecutionTool
 
+        if timeout is None:
+            timeout = self.timeout if self.timeout is not None else TOOL_TIMEOUT_SECONDS
         return CodeExecutionTool(
             self,
             name=name,

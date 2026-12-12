@@ -23,10 +23,12 @@ uv run --extra copilot --extra redis \
 
 ## Run with GitHub Copilot SDK
 
+This command makes billable model calls and runs generated code in unsandboxed `LocalPython`, so only run it in a trusted environment. For a shorter Copilot example backed by locked `Pyodide`, see [`examples/agents/copilot_agent.py`](../agents/copilot_agent.py).
+
 Install and authenticate the GitHub Copilot CLI, then run:
 
 ```bash
-uv run --extra copilot python examples/copilot_sdk_agent/agent.py
+uv run --extra copilot python examples/copilot_sdk_agent/agent.py --model gpt-6.2-sol
 ```
 
 The agent uses `marionette_python` to fetch incidents and runbooks, call the CLI slugifier, save artifacts, create and invoke a workflow, and return a structured summary.

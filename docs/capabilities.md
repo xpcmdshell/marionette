@@ -26,15 +26,20 @@ for service in services:
 
 ## Configure tools
 
-Pass a `ToolConfig` to `Runtime(tools=...)`. For ordinary local code, decorate Python
-functions with `@tool` (default namespace `"app"`, or `@tool("ops", tags=("read",))`) and
-pass them directly to `ToolConfig.local`:
+Pass a `ToolConfig` to `Runtime(tools=...)`. For local executors, you can pass ordinary Python functions directly to `ToolConfig.local` without a decorator: a list puts them under `tools.app`, and a dict groups them under custom namespaces:
+
+```python
+tools = ToolConfig.local([current_status])           # await tools.app.current_status(...)
+tools = ToolConfig.local({"ops": [current_status]})  # await tools.ops.current_status(...)
+```
+
+Each function's docstring becomes its tool description. Use `@tool` when you want to attach tags, set a namespace on the function itself, or [override the description](integrations.md#overriding-descriptions-and-parameter-docs):
 
 ```python
 from marionette import LocalPython, Runtime, ToolConfig, tool
 
 
-@tool("ops")
+@tool("ops", tags=("read",))
 async def current_status(service: str) -> dict:
     """Return service health."""
     return {"service": service, "state": "healthy"}
@@ -47,7 +52,11 @@ async with runtime:
 ```
 
 Decorated functions remain ordinary Python callables and are grouped automatically by
-namespace. When you want namespace-level descriptions or shared tags across many functions,
+namespace (if you pass a `@tool` function inside a namespace dict, don't set a conflicting
+namespace on the decorator). Pass plain Python functions rather than framework-wrapped tool
+objects, and [bind clients or credentials in your application](integrations.md#binding-clients-and-credentials).
+
+For namespace-level descriptions or shared tags across many functions,
 use `PythonToolProvider("ops", description="...", tags=(...))` with `@provider.tool` or a
 sequence/mapping of functions.
 

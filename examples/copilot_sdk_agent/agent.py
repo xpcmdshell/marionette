@@ -383,29 +383,30 @@ def copilot_turn_failure(data: Any) -> str | None:
 
 async def run_copilot(session: Any, *, model: str) -> None:
     try:
-        from copilot import CopilotClient, define_tool
+        from copilot import (
+            CopilotClient,
+            PermissionHandler,
+            PermissionRequest,
+            PermissionRequestResult,
+        )
+        from copilot.generated.rpc import PermissionDecisionReject
         from copilot.generated.session_events import (
             AssistantMessageDeltaData,
+            PermissionRequestCustomTool,
             SessionErrorData,
             SessionIdleData,
             SessionShutdownData,
             ToolExecutionStartData,
         )
-        from copilot.session import PermissionHandler
-        from copilot.tools import ToolResult
-        from pydantic import BaseModel
+        from copilot.session import PermissionInvocation
+
+        from marionette.integrations.copilot import copilot_tools
     except ImportError as exc:
         raise SystemExit(
             "Copilot SDK example requires the copilot extra: "
             "uv run --extra copilot python examples/copilot_sdk_agent/agent.py"
         ) from exc
 
-    class MarionettePythonParams(BaseModel):
-        code: str
-
-    # The host owns the execution deadline: as_tool applies its 60-second default
-    # and the tool input accepts only code. include_events is the deliberate
-    # opt-in; this adapter reports the event count as tool telemetry.
     tool = session.as_tool(
         name="marionette_python",
         description=(
@@ -415,27 +416,21 @@ async def run_copilot(session: Any, *, model: str) -> None:
         include_events=True,
     )
 
-    @define_tool(
-        name="marionette_python",
-        description=tool.description,
-        skip_permission=True,
-    )
-    async def marionette_python(params: MarionettePythonParams) -> ToolResult:
-        result = await tool(code=params.code)
-        return ToolResult(
-            text_result_for_llm=json.dumps(result, indent=2, sort_keys=True),
-            result_type="success" if result["status"] == "ok" else "failure",
-            error=None if result["error"] is None else json.dumps(result["error"]),
-            session_log=f"Marionette run status={result['status']} events={len(result['events'])}",
-            tool_telemetry={"marionette_event_count": len(result["events"])},
-        )
+    def allow_python(
+        request: PermissionRequest, invocation: PermissionInvocation
+    ) -> PermissionRequestResult:
+        if isinstance(request, PermissionRequestCustomTool) and request.tool_name == tool.name:
+            return PermissionHandler.approve_all(request, invocation)
+        return PermissionDecisionReject()
 
     async with CopilotClient() as client:
         async with await client.create_session(
-            on_permission_request=PermissionHandler.approve_all,
+            on_permission_request=allow_python,
             model=model,
             streaming=True,
-            tools=[marionette_python],
+            tools=copilot_tools(tool),
+            available_tools=[tool.name],
+            system_message={"mode": "append", "content": tool.instructions},
         ) as copilot_session:
             done = asyncio.Event()
             failure: str | None = None

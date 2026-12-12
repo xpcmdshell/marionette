@@ -7,7 +7,7 @@ uv = "latest"
 [tasks.setup]
 description = "Sync locked Python dependencies and install Git prek hooks"
 run = [
-  "uv sync --locked --extra testing --extra redis --extra modal --extra sprites --extra copilot --extra microsandbox",
+  "uv sync --locked --extra testing --extra redis --extra modal --extra sprites --extra copilot --extra microsandbox --extra langchain --extra pydantic-ai --extra openai-agents",
   "uv run --no-sync prek install -f --prepare-hooks",
 ]
 

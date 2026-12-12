@@ -15,19 +15,16 @@ the session. See [tool configuration](capabilities.md#configure-tools) for `Tool
 
 ```python
 from marionette import LocalPython, Runtime
-from marionette.results import collect_events
 
 
 async def stream_once(runtime: Runtime) -> str:
-    events = []
     async with runtime.session(executor=LocalPython()) as session:
         async with session.stream("print('progress')\n42") as stream:
             async for event in stream:
-                events.append(event)
+                if event.kind == "stdout":
+                    print(event.data["text"], end="")
 
-    result = collect_events(events)
-    result.raise_for_status()
-    return result.stdout
+    return stream.result.raise_for_status().stdout
 ```
 
 `session.run()` collects the same event stream and returns a `RunResult` with `status`, `value`, `stdout`, `stderr`, `error`, and `events`. `session.stream()` is a context manager so that leaving it early or cancelling its caller cancels the execution.
@@ -50,7 +47,7 @@ performing side effects. Completed tool calls are not rolled back.
 
 ## Handle results and failures
 
-`result.raise_for_status()` is the concise success gate. It returns `None` when `status == "ok"` and raises `marionette.RunError` otherwise. The exception retains the entire outcome, including `exc.result.value`, `exc.result.stdout`, and `exc.result.events`, as well as `exc.kind`, `exc.message`, and `exc.traceback`. Failure handling therefore does not need to rerun code to recover diagnostics.
+`result.raise_for_status()` is the concise success gate. It returns the result when `status == "ok"` and raises `marionette.RunError` otherwise. The exception retains the entire outcome, including `exc.result.value`, `exc.result.stdout`, and `exc.result.events`, as well as `exc.kind`, `exc.message`, and `exc.traceback`. Failure handling therefore does not need to rerun code to recover diagnostics.
 
 ```python
 from marionette import RunError
@@ -76,11 +73,17 @@ async with runtime.agent_session(executor=LocalPython(), timeout=120.0) as agent
     payload = await python_tool(code="await tools.ops.current_status(service='api')")
 ```
 
+To plug an `AgentSession` directly into LangChain, Deep Agents, Pydantic AI, OpenAI Agents SDK,
+or GitHub Copilot SDK, see [agent framework integrations](integrations.md). From application code,
+`AgentSession` also exposes the same `tools` facade (`list()`, `search()`, `call()`), plus
+`run()`, `stream()`, `invoke_workflow()`, and `cancel()`, all serialized against the active
+interpreter. Exit any active `stream()` context before starting another call or resetting.
+
 `AgentSession` still retires the underlying interpreter on timeout rather than silently resetting state; callers or agents call `await agent.reset()` or `await reset_tool()` explicitly to start a fresh interpreter.
 
 To borrow a single unmanaged session directly instead, use `session.as_tool()` (or `RemoteSession.as_tool()`). The borrowed `CodeExecutionTool`:
 
-- Accepts only `code` in its input schema. The deadline is a host property: one timeout for every call, `60.0` seconds by default, and it must be a finite positive number. Agent input cannot extend it.
+- Accepts only `code` in its input schema. The deadline is a host property: if omitted, it inherits the session's configured timeout (or defaults to `60.0` seconds if neither is set), and agent input cannot extend it.
 - Returns a compact serialized result containing `status`, `value`, `stdout`, `stderr`, and `error`. Pass `include_events=True` when the caller needs the event log. Host code can produce the same payload with `marionette.agent_tool.serialize_run_result(result, include_events=True)`.
 - Exposes `tool.instructions` (and standalone `marionette.agent_instructions(tool_name=..., reset_tool_name=...)`) for embedding Marionette's namespace guide in your agent's prompt.
 - Never owns the session. Closing the session invalidates every borrowed tool. A call that exhausts the deadline retires the session like any other timeout, so the host must open a new session before making more tool calls.
@@ -89,8 +92,6 @@ To borrow a single unmanaged session directly instead, use `session.as_tool()` (
 python_tool = session.as_tool(name="marionette_python", timeout=120.0)
 payload = await python_tool(code="await tools.ops.current_status(service='api')")
 ```
-
-When streaming execution with `async with session.stream(code) as stream:`, iterate `RunEvent` objects with `async for event in stream:` and read the completed `RunResult` from `stream.result` once iteration finishes. `result.raise_for_status()` returns `result` on success, so `(await session.run("1 + 1")).raise_for_status().value` chains directly.
 
 ### Opt-in output budgeting with artifact auto-spill
 

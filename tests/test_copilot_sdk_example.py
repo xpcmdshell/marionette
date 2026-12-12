@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.request import urlopen
@@ -261,8 +262,7 @@ async def test_copilot_terminal_failure_survives_idle_and_closes_resources(termi
                     ),
                     model_metrics={},
                     session_start_time=0,
-                    total_api_duration_ms=0,
-                    total_premium_requests=0,
+                    total_api_duration=timedelta(),
                 )
             else:
                 data = SessionIdleData(aborted=True)

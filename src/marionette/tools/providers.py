@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
-from typing import Annotated, Any, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, get_args, get_origin, get_type_hints, overload
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 import httpx
@@ -117,10 +117,31 @@ _TOOL_METADATA_ATTR = "__marionette_tool__"
 
 @dataclass(frozen=True, slots=True)
 class _ToolMetadata:
-    namespace: str
+    namespace: str | None
     name: str | None = None
     description: str | None = None
     tags: tuple[str, ...] = ()
+
+
+@overload
+def tool[F: Callable[..., Any]](
+    function_or_namespace: F,
+    *,
+    name: str | None = None,
+    description: str | None = None,
+    tags: Sequence[str] = (),
+) -> F: ...
+
+
+@overload
+def tool[**P, R](
+    function_or_namespace: str | None = None,
+    *,
+    namespace: str | None = None,
+    name: str | None = None,
+    description: str | None = None,
+    tags: Sequence[str] = (),
+) -> Callable[[Callable[P, R]], Callable[P, R]]: ...
 
 
 def tool(
@@ -133,8 +154,10 @@ def tool(
 ) -> Any:
     """Mark a Python function as an agent-callable tool for ``ToolConfig.local(...)``.
 
-    Use as ``@tool`` (default namespace ``"app"``), ``@tool("ops")``, or
+    Use as ``@tool``, ``@tool("ops")``, or
     ``@tool(namespace="ops", name="status", description="...", tags=("read",))``.
+    Without an explicit namespace, the function uses the group supplied to
+    ``ToolConfig.local`` or ``"app"`` for an ungrouped function.
     The decorated function remains an ordinary Python callable.
     """
     if callable(function_or_namespace):
@@ -142,7 +165,7 @@ def tool(
             raise TypeError("Pass namespace as a decorator argument, e.g. @tool('ops')")
         return _attach_tool_metadata(
             function_or_namespace,
-            namespace="app",
+            namespace=None,
             name=name,
             description=description,
             tags=tags,
@@ -151,12 +174,10 @@ def tool(
     if function_or_namespace is not None and namespace is not None:
         raise TypeError("Specify namespace positionally or by keyword, not both")
 
-    resolved_namespace = (
-        function_or_namespace
-        if isinstance(function_or_namespace, str)
-        else ("app" if namespace is None else namespace)
-    )
-    if not isinstance(resolved_namespace, str) or not resolved_namespace.isidentifier():
+    resolved_namespace = function_or_namespace if function_or_namespace is not None else namespace
+    if resolved_namespace is not None and (
+        not isinstance(resolved_namespace, str) or not resolved_namespace.isidentifier()
+    ):
         raise ValueError(f"Tool namespace {resolved_namespace!r} must be a valid Python identifier")
 
     def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -174,7 +195,7 @@ def tool(
 def _attach_tool_metadata(
     fn: Callable[..., Any],
     *,
-    namespace: str,
+    namespace: str | None,
     name: str | None,
     description: str | None,
     tags: Sequence[str],

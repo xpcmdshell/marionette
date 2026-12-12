@@ -3,14 +3,24 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from importlib.resources import files
-from typing import Any, Protocol, Self
+from typing import TYPE_CHECKING, Any, Protocol, Self
 from uuid import uuid4
 
 from marionette.guest import encode_wire
-from marionette.results import ErrorInfo, RunEvent, RunResult
+from marionette.results import ErrorInfo, RunEvent, RunResult, RunStream
+from marionette.services import Tools
+from marionette.session import Session, SessionBusyError
+
+if TYPE_CHECKING:
+    from marionette.client import RemoteSession, RuntimeClient
+    from marionette.executors.base import Executor
+    from marionette.runtime import Runtime
+
+_CODE_DESCRIPTION = "Python code to execute."
 
 TOOL_TIMEOUT_SECONDS: float = 60.0
 """Default host-side deadline for every CodeExecutionTool run; agents cannot change it."""
@@ -292,7 +302,8 @@ async def _apply_output_budget(
 class CodeExecutionTool:
     """A framework adapter borrowing an already-open session; it never owns resources.
 
-    The deadline is a host property: one timeout applies to every run and stays
+    Tools borrowed from the same session queue concurrent calls. The deadline
+    is a host property: one timeout applies to every run and stays
     out of the agent-facing input schema, so callers cannot extend it.
     """
 
@@ -313,7 +324,7 @@ class CodeExecutionTool:
         return {
             "type": "object",
             "properties": {
-                "code": {"type": "string", "description": "Python code to execute."},
+                "code": {"type": "string", "description": _CODE_DESCRIPTION},
             },
             "required": ["code"],
             "additionalProperties": False,
@@ -328,7 +339,16 @@ class CodeExecutionTool:
         return await self.call(code=code)
 
     async def call(self, *, code: str) -> dict[str, Any]:
-        result = await self.session.run(code, timeout=self.timeout)
+        from marionette.client import RemoteSession
+
+        # Frameworks can dispatch several calls in one turn. All tools borrowing
+        # the same interpreter must queue together. AgentSession already serializes
+        # execution with reset, while direct Session.run() still rejects overlap.
+        if isinstance(self.session, (Session, RemoteSession)):
+            async with self.session._borrowed_tool_lock:
+                result = await self.session.run(code, timeout=self.timeout)
+        else:
+            result = await self.session.run(code, timeout=self.timeout)
         payload = serialize_run_result(result, include_events=self.include_events)
         if self.output_budget is not None:
             payload = await _apply_output_budget(
@@ -378,9 +398,9 @@ class AgentSession:
 
     def __init__(
         self,
-        runtime_or_client: Any,
+        runtime_or_client: Runtime | RuntimeClient,
         *,
-        executor: Any | None = None,
+        executor: Executor | None = None,
         timeout: float = TOOL_TIMEOUT_SECONDS,
         sync_deps: bool = True,
         include_events: bool = False,
@@ -420,7 +440,9 @@ class AgentSession:
         self._tool_description = tool_description
         self._reset_tool_name = reset_tool_name
         self._lock = asyncio.Lock()
-        self._session: Any = None
+        self._owner: asyncio.Task[Any] | None = None
+        self._session: Session | RemoteSession | None = None
+        self.tools = Tools(self._call_tools)
         self._execution_tool = CodeExecutionTool(
             self,
             name=tool_name,
@@ -432,7 +454,7 @@ class AgentSession:
         self._reset_tool = ResetSessionTool(self, name=reset_tool_name)
 
     @property
-    def session(self) -> Any:
+    def session(self) -> Session | RemoteSession | None:
         return self._session
 
     @property
@@ -454,6 +476,20 @@ class AgentSession:
     def as_tools(self) -> tuple[CodeExecutionTool, ResetSessionTool]:
         return (self._execution_tool, self._reset_tool)
 
+    @asynccontextmanager
+    async def _serialized(self) -> AsyncGenerator[None]:
+        # A stream yields control to its caller while still holding the lock.
+        # Waiting for that same caller to exit the stream would deadlock.
+        task = asyncio.current_task()
+        if task is not None and task is self._owner:
+            raise SessionBusyError("Exit the current operation before reusing the agent session")
+        async with self._lock:
+            self._owner = task
+            try:
+                yield
+            finally:
+                self._owner = None
+
     async def __aenter__(self) -> Self:
         return await self.start()
 
@@ -461,50 +497,77 @@ class AgentSession:
         await self.close()
 
     async def start(self) -> Self:
-        async with self._lock:
+        async with self._serialized():
             if self._session is None:
                 await self._open_unlocked()
         return self
 
     async def reset(self) -> None:
         """Close the active session (if any) and start a fresh interpreter."""
-        async with self._lock:
+        async with self._serialized():
             await self._close_unlocked()
             await self._open_unlocked()
 
-    async def run(self, code: str, *, timeout: float | None = None) -> RunResult:
-        async with self._lock:
+    @asynccontextmanager
+    async def _operation(self) -> AsyncGenerator[Session | RemoteSession]:
+        async with self._serialized():
             if self._session is None:
                 raise RuntimeError(
                     "No interpreter is available; start or reset the AgentSession first"
                 )
-            budget = self.timeout if timeout is None else _validated_timeout(timeout)
-            return await self._session.run(code, timeout=budget)
+            yield self._session
 
-    async def call_tools(self, method: str, **arguments: Any) -> Any:
-        async with self._lock:
-            if self._session is None:
-                raise RuntimeError(
-                    "No interpreter is available; start or reset the AgentSession first"
-                )
-            return await getattr(self._session.tools, method)(**arguments)
+    def _deadline(self, timeout: float | None) -> float:
+        return self.timeout if timeout is None else _validated_timeout(timeout)
+
+    async def run(self, code: str, *, timeout: float | None = None) -> RunResult:
+        async with self._operation() as session:
+            return await session.run(code, timeout=self._deadline(timeout))
+
+    @asynccontextmanager
+    async def stream(self, code: str, *, timeout: float | None = None) -> AsyncGenerator[RunStream]:
+        """Hold the interpreter until the stream is exhausted or closed."""
+        async with self._operation() as session:
+            async with session.stream(code, timeout=self._deadline(timeout)) as stream:
+                yield stream
+
+    async def invoke_workflow(
+        self,
+        name: str,
+        arguments: Mapping[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> RunResult:
+        async with self._operation() as session:
+            return await session.invoke_workflow(
+                name, arguments, timeout=self._deadline(timeout), **kwargs
+            )
+
+    async def cancel(self) -> None:
+        """Interrupt the active run without waiting behind it or resetting the interpreter."""
+        session = self._session
+        if session is not None:
+            await session.cancel()
+
+    async def _call_tools(self, target: str, method: str, arguments: dict[str, Any]) -> Any:
+        async with self._operation() as session:
+            return await session._call_tools(target, method, arguments)
 
     async def close(self) -> None:
-        async with self._lock:
+        async with self._serialized():
             await self._close_unlocked()
 
     async def _open_unlocked(self) -> None:
         from marionette.client import RuntimeClient
 
-        session = (
-            self.runtime.session(context=self.context or None)
-            if isinstance(self.runtime, RuntimeClient)
-            else self.runtime.session(
-                executor=self.executor,
-                sync_deps=self.sync_deps,
-                context=self.context or None,
+        if isinstance(self.runtime, RuntimeClient):
+            session = self.runtime.session(context=self.context or None)
+        else:
+            assert self.executor is not None
+            session = self.runtime.session(
+                executor=self.executor, sync_deps=self.sync_deps, context=self.context or None
             )
-        )
         await session.start()
         self._session = session
 

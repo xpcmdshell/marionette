@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,38 +16,56 @@ from marionette.tools import (
 )
 from marionette.tools.providers import _tool_metadata
 
+type LocalTool = ToolProvider | Callable[..., Any]
+type LocalTools = LocalTool | Sequence[LocalTool] | Mapping[str, Sequence[Callable[..., Any]]]
 
-def _normalize_local_providers(
-    providers: ToolProvider | Callable[..., Any] | Sequence[ToolProvider | Callable[..., Any]],
-) -> tuple[ToolProvider, ...]:
-    if isinstance(providers, ToolProvider) or _tool_metadata(providers) is not None:
-        items: Sequence[Any] = (providers,)
-    elif isinstance(providers, (str, bytes)) or not isinstance(providers, Sequence):
-        raise TypeError(
-            "providers must be a ToolProvider, a @tool-decorated function, "
-            "or a sequence of providers and @tool-decorated functions"
-        )
-    else:
+
+def _normalize_local_providers(providers: LocalTools) -> tuple[ToolProvider, ...]:
+    if isinstance(providers, Mapping):
+        groups = []
+        for namespace, functions in providers.items():
+            if not isinstance(namespace, str) or not namespace.isidentifier():
+                raise ValueError(f"Invalid tool namespace: {namespace!r}")
+            if isinstance(functions, (str, bytes)) or not isinstance(functions, Sequence):
+                raise TypeError(f"Expected a sequence of functions for namespace {namespace!r}")
+            for function in functions:
+                metadata = _tool_metadata(function)
+                if metadata is None or metadata.namespace is None:
+                    continue
+                if metadata.namespace != namespace:
+                    raise ValueError(
+                        f"Tool {metadata.name!r} declares namespace {metadata.namespace!r}, "
+                        f"not {namespace!r}"
+                    )
+            groups.append(PythonToolProvider(namespace, functions))
+        return tuple(groups)
+
+    if isinstance(providers, ToolProvider) or callable(providers):
+        items = (providers,)
+    elif isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)):
         items = providers
+    else:
+        raise TypeError("Expected a provider, a function, a sequence or a namespace mapping")
 
     resolved: list[ToolProvider] = []
     grouped: dict[str, PythonToolProvider] = {}
     for item in items:
-        meta = _tool_metadata(item)
-        if meta is not None and callable(item):
-            provider = grouped.get(meta.namespace)
-            if provider is None:
-                provider = PythonToolProvider(meta.namespace)
-                grouped[meta.namespace] = provider
-                resolved.append(provider)
-            provider._register(meta.name, item, description=meta.description, tags=meta.tags)
-        elif isinstance(item, ToolProvider):
+        if isinstance(item, ToolProvider):
             resolved.append(item)
-        else:
+            continue
+        if not callable(item):
             raise TypeError(
-                f"ToolConfig.local() entries must be ToolProvider instances or @tool-decorated "
-                f"functions, got {type(item).__name__}"
+                f"Expected a Python function or Marionette provider, got {type(item).__name__}. "
+                "Pass the original function before a framework converts it to a tool."
             )
+        metadata = _tool_metadata(item)
+        namespace = metadata.namespace if metadata is not None else None
+        if namespace is None:
+            namespace = "app"
+        if namespace not in grouped:
+            grouped[namespace] = PythonToolProvider(namespace)
+            resolved.append(grouped[namespace])
+        grouped[namespace].tool(item)
     return tuple(resolved)
 
 
@@ -67,13 +85,15 @@ class ToolConfig:
     @classmethod
     def local(
         cls,
-        providers: ToolProvider
-        | Callable[..., Any]
-        | Sequence[ToolProvider | Callable[..., Any]] = (),
+        providers: LocalTools = (),
         *,
         middleware: Sequence[ToolMiddleware] = (),
     ) -> ToolConfig:
-        """Keep live providers, @tool functions, and middleware in the application process."""
+        """Keep tools in the application process.
+
+        Plain functions use tools.app. Group functions by passing a mapping of
+        namespace to functions, or mix @tool functions and providers in a list.
+        """
         normalized_providers = _normalize_local_providers(providers)
         if isinstance(middleware, (str, bytes)) or not isinstance(middleware, Sequence):
             raise TypeError("middleware must be a sequence of ToolMiddleware callables")

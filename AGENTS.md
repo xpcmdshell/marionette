@@ -9,7 +9,7 @@ Use Python 3.13 or newer and `uv`. If you use [`mise`](https://mise.jdx.dev/), `
 Directly from the repository root:
 
 ```sh
-uv sync --locked --extra testing --extra redis --extra modal --extra sprites --extra copilot --extra microsandbox
+uv sync --locked --extra testing --extra redis --extra modal --extra sprites --extra copilot --extra microsandbox --extra langchain --extra pydantic-ai --extra openai-agents
 uv run --no-sync prek install -f --prepare-hooks
 ```
 

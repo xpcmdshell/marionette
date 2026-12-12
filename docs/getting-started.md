@@ -28,7 +28,12 @@ Marionette requires Python 3.13 or newer. Install the core package plus any opti
 | `marionette[sprites]` | Ephemeral Sprite VMs via `SpritePython` |
 | `marionette[semantic]` | Local sentence-transformer embeddings for `EmbeddingWorkflowSearch` |
 | `marionette[otel]` | OpenTelemetry span tracing (`opentelemetry_middleware`, `OpenTelemetryAuditSink`) |
-| `marionette[copilot]` | GitHub Copilot SDK agent example (`examples/copilot_sdk_agent/`) |
+| `marionette[langchain]` | LangChain / Deep Agents `CodeMode` middleware |
+| `marionette[pydantic-ai]` | Pydantic AI `code_toolset` |
+| `marionette[openai-agents]` | OpenAI Agents SDK `openai_tools` |
+| `marionette[copilot]` | GitHub Copilot SDK `copilot_tools` |
+
+See [agent integrations](integrations.md) for registration and [examples](../examples/README.md) for runnable commands.
 
 ## Run the quickstart
 
@@ -66,15 +71,14 @@ A run's `value` is the value of its final expression; printed output arrives sep
 
 ## Add a Python tool and dependencies
 
-Keep ordinary Python callables inline with `@tool` (default namespace `"app"`, or `@tool("ops")` for a custom namespace) and pass them to `ToolConfig.local` for `LocalPython` or local `Pyodide` sessions.
+Pass ordinary Python functions directly to `ToolConfig.local` for `LocalPython` or local `Pyodide` sessions: pass a list for the default `app` namespace, or a dict to group them under custom namespaces.
 
 ```python
 import asyncio
 
-from marionette import LocalPython, Runtime, ToolConfig, tool
+from marionette import LocalPython, Runtime, ToolConfig
 
 
-@tool("ops")
 async def current_status(service: str) -> dict:
     """Return current health for a service."""
     return {"service": service, "state": "healthy"}
@@ -82,7 +86,7 @@ async def current_status(service: str) -> dict:
 
 async def main() -> None:
     runtime = Runtime(
-        tools=ToolConfig.local([current_status]),
+        tools=ToolConfig.local({"ops": [current_status]}),
         deps=["packaging"],  # installed into the interpreter when the session starts
     )
     async with runtime:

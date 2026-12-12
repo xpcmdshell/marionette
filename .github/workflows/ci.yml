@@ -40,7 +40,7 @@ jobs:
         with:
           deno-version: v2.9.6
       - name: Install dependencies and development tools
-        run: uv sync --locked --python 3.13 --extra testing --extra redis --extra modal --extra sprites --extra copilot --extra microsandbox
+        run: uv sync --locked --python 3.13 --extra testing --extra redis --extra modal --extra sprites --extra copilot --extra microsandbox --extra langchain --extra pydantic-ai --extra openai-agents
       - name: Run quality checks
         run: uv run --no-sync prek run --all-files
 
@@ -68,7 +68,7 @@ jobs:
       - name: Install ripgrep
         run: sudo apt-get update && sudo apt-get install --yes ripgrep
       - name: Install dependencies
-        run: uv sync --locked --python 3.13 --extra testing --extra redis --extra modal --extra sprites --extra copilot --extra microsandbox
+        run: uv sync --locked --python 3.13 --extra testing --extra redis --extra modal --extra sprites --extra copilot --extra microsandbox --extra langchain --extra pydantic-ai --extra openai-agents
       - name: Cache Deno/Pyodide test runtime
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:

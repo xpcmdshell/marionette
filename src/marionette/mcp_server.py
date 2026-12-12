@@ -215,12 +215,12 @@ def _register_session_tools(server: FastMCP) -> None:
     )
     async def list_tools(context: Context) -> list[dict[str, Any]]:
         execution: AgentSession = context.request_context.lifespan_context["execution"]
-        return encode_wire(await execution.call_tools("list"))
+        return encode_wire(await execution.tools.list())
 
     @server.tool(name="search_tools", description="Search the current session's tools by query.")
     async def search_tools(query: str, context: Context, limit: int = 10) -> list[dict[str, Any]]:
         execution: AgentSession = context.request_context.lifespan_context["execution"]
-        return encode_wire(await execution.call_tools("search", query=query, limit=limit))
+        return encode_wire(await execution.tools.search(query, limit=limit))
 
     @server.tool(
         name="call_tool", description="Call a tool on the current session's execution host."
@@ -229,9 +229,7 @@ def _register_session_tools(server: FastMCP) -> None:
         name: str, context: Context, arguments: dict[str, Any] | None = None
     ) -> Any:
         execution: AgentSession = context.request_context.lifespan_context["execution"]
-        return encode_wire(
-            await execution.call_tools("call", name=name, arguments=decode_wire(arguments))
-        )
+        return encode_wire(await execution.tools.call(name, decode_wire(arguments)))
 
 
 def _register_workflow_tools(server: FastMCP, runtime_or_client: Any) -> None:

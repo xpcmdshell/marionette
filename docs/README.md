@@ -10,6 +10,8 @@ configuration behind the examples on the project landing page.
 
 - [Python getting started](getting-started.md): create a runtime, open a session,
   expose tools, and keep results across executions.
+- [Agent frameworks](integrations.md): bind an interpreter to an existing agent
+  (LangChain / Deep Agents, Pydantic AI, OpenAI Agents SDK, GitHub Copilot SDK).
 - [Use with a coding agent](mcp.md): launch the MCP server, connect an agent, and
   configure execution deadlines and dependency permissions.
 - [Agent getting-started resource](../src/marionette/getting_started.md): the concise
@@ -23,8 +25,6 @@ configuration behind the examples on the project landing page.
   dependencies, Redis storage, policy, and audit.
 - [Declarative tool definitions](tool-definitions.md): YAML/JSON schemas for CLI, HTTP,
   and MCP tools plus `marionette-tools` validation.
-- [Agent integrations](integrations.md): the Copilot SDK example and its supported
-  execution modes.
 
 ## Choose an execution environment
 
@@ -40,6 +40,8 @@ configuration behind the examples on the project landing page.
 Run example commands from the repository root. Each example's guide or command
 help describes its prerequisites and available options.
 
+- [Examples index](../examples/README.md): framework integrations, a plain ReAct loop,
+  quickstart, policy/audit, and hosted deployment.
 - [Quickstart](../examples/quickstart.py): a declarative tool, workflow, artifact,
   and local Python session.
 - [Policy and audit](../examples/production_policy.py): tool middleware and audit

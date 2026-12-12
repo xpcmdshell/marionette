@@ -16,6 +16,7 @@ from marionette import (
     Runtime,
     RuntimeClient,
     SatelliteServer,
+    SessionBusyError,
     SessionClosedError,
     ToolConfig,
     agent_instructions,
@@ -25,6 +26,62 @@ from marionette import (
 from marionette.boundary import BoundaryContext, BoundaryRequest
 from marionette.executors import LocalPython, Pyodide
 from marionette.tools import ToolContext, ToolRequest
+
+
+@pytest.mark.asyncio
+async def test_on_call_session_handoff_and_recovery(tmp_path: Path) -> None:
+    async def owner(service: str, region: str = "west") -> str:
+        """Resolve the owning team."""
+        return f"{service}-{region}"
+
+    @tool("schedule")
+    def shift() -> int:
+        return 42
+
+    tools = ToolConfig.local([owner, shift])
+    async with Runtime.from_base(tmp_path, tools=tools) as runtime:
+        async with runtime.agent_session(executor=LocalPython(python=sys.executable)) as agent:
+            assert await agent.tools.call("app.owner", {"service": "api"}) == "api-west"
+            async with agent.stream("""
+team = await tools.app.owner(service='api')
+await artifacts.save('handoff', team)
+await tools.schedule.shift()
+""") as stream:
+                async for _ in stream:
+                    pass
+            assert stream.result.raise_for_status().value == 42
+            await runtime.workflows.create(
+                "handoff", "async def run(): return await artifacts.load('handoff')"
+            )
+            await agent.reset()
+            assert (await agent.run("'team' in globals()")).raise_for_status().value is False
+            assert (await agent.invoke_workflow("handoff")).raise_for_status().value == "api-west"
+            assert await agent.tools.call("schedule.shift") == 42
+
+            async with agent.stream("import asyncio; await asyncio.Event().wait()") as stream:
+                async for event in stream:
+                    if event.kind == "run.started":
+                        with pytest.raises(SessionBusyError):
+                            await agent.reset()
+                        await agent.cancel()
+            assert stream.result.status == "interrupted"
+            assert not agent.is_running
+            await agent.reset()
+            assert (await agent.invoke_workflow("handoff")).raise_for_status().value == "api-west"
+
+    async with (
+        SatelliteServer(
+            Runtime(tools=ToolConfig.local({"ops": [owner]})),
+            executor_factory=lambda: LocalPython(python=sys.executable),
+            auth_token="session-test",
+            max_timeout=5,
+        ) as server,
+        RuntimeClient.connect(server.url, token="session-test") as client,
+    ):
+        async with client.session(timeout=5) as session:
+            result = await session.as_tool()(code="await tools.ops.owner(service='search')")
+            assert result["status"] == "ok"
+            assert result["value"] == "search-west"
 
 
 @pytest.mark.asyncio
@@ -108,12 +165,8 @@ async def test_standalone_tool_decorator_groups_namespaces_and_stays_callable(
     # Single @tool function directly to ToolConfig.local(...)
     assert ToolConfig.local(health).local_only
 
-    # Plain undecorated functions are rejected cleanly.
-    def plain() -> int:
-        return 1
-
-    with pytest.raises(TypeError, match="@tool"):
-        ToolConfig.local([plain])
+    with pytest.raises(ValueError, match="namespace"):
+        ToolConfig.local({"other": [version]})
 
     notes = PythonToolProvider("notes", {"upper": lambda text: text.upper()})
 

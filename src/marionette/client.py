@@ -5,7 +5,7 @@ import json
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 from urllib.parse import quote, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -18,9 +18,12 @@ from marionette.boundary import validate_session_context
 from marionette.executors._process import _finish_cleanup
 from marionette.guest import decode_wire, encode_wire
 from marionette.results import RunEvent, RunResult, RunStream
-from marionette.services import Tools, make_services
+from marionette.services import Artifacts, Dependencies, Tools, Workflows, make_services
 from marionette.session import SessionBusyError, SessionClosedError, _workflow_invoke_code
 from marionette.wire import DecodeError, FrameDecoder, decode_message, encode_message
+
+if TYPE_CHECKING:
+    from marionette.agent_tool import AgentSession, CodeExecutionTool, OutputBudget
 
 
 class RemoteRuntimeError(RuntimeError):
@@ -47,9 +50,9 @@ class RuntimeClient:
     _http: httpx.AsyncClient | None = field(default=None, init=False, repr=False)
     _state: str = field(default="new", init=False, repr=False)
     _sessions: set[RemoteSession] = field(default_factory=set, init=False, repr=False)
-    artifacts: Any = field(init=False)
-    workflows: Any = field(init=False)
-    deps: Any = field(init=False)
+    artifacts: Artifacts = field(init=False)
+    workflows: Workflows = field(init=False)
+    deps: Dependencies = field(init=False)
 
     def __post_init__(self) -> None:
         self.base_url = _http_url(self.base_url).rstrip("/")
@@ -133,8 +136,8 @@ class RuntimeClient:
         tool_description: str | None = None,
         reset_tool_name: str = "reset_session",
         context: Mapping[str, Any] | None = None,
-        output_budget: Any | None = None,
-    ) -> Any:
+        output_budget: OutputBudget | None = None,
+    ) -> AgentSession:
         """Configure a serialized, resettable remote session handle with agent tool adapters."""
         from marionette.agent_tool import AgentSession
 
@@ -247,6 +250,7 @@ class RemoteSession:
     _state: str = field(default="new", init=False, repr=False)
     _active: bool = field(default=False, init=False, repr=False)
     _start_lock: asyncio.Lock = field(init=False, repr=False)
+    _borrowed_tool_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _socket: ClientConnection | None = field(default=None, init=False, repr=False)
     _opening: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _closing: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
@@ -486,12 +490,14 @@ class RemoteSession:
         *,
         name: str = "python_code",
         description: str | None = None,
-        timeout: float = 60.0,
+        timeout: float | None = None,
         include_events: bool = False,
-        output_budget: Any | None = None,
-    ) -> Any:
-        from marionette.agent_tool import CodeExecutionTool
+        output_budget: OutputBudget | None = None,
+    ) -> CodeExecutionTool:
+        from marionette.agent_tool import TOOL_TIMEOUT_SECONDS, CodeExecutionTool
 
+        if timeout is None:
+            timeout = self.timeout if self.timeout is not None else TOOL_TIMEOUT_SECONDS
         return CodeExecutionTool(
             self,
             name=name,

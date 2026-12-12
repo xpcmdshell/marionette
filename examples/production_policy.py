@@ -11,7 +11,6 @@ from marionette import (
     AuditLog,
     LocalPython,
     PolicyDecision,
-    PythonToolProvider,
     Runtime,
     ToolConfig,
     policy_middleware,
@@ -49,12 +48,7 @@ async def run(workspace: Path) -> dict[str, object]:
         workspace,
         allow_runtime_deps=False,
         tools=ToolConfig.local(
-            [
-                PythonToolProvider(
-                    namespace="ops",
-                    functions={"status": status, "secret": secret},
-                )
-            ],
+            {"ops": [status, secret]},
             middleware=[make_policy(audit_log)],
         ),
     )

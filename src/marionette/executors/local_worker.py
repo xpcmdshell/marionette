@@ -242,10 +242,11 @@ async def _serve(artifact_path: str) -> None:
             message_type = message.get("type")
             if message_type == "init":
                 manifest = dict(message.get("manifest") or {})
+                namespaces = set(manifest.get("namespaces") or ())
                 guest = Guest(
                     manifest,
                     host_call=_host_call,
-                    install_packages=_install_packages,
+                    install_packages=_install_packages if "deps" in namespaces else None,
                     prepare_result=prepare_result,
                     emit=lambda _kind, _data: None,
                     artifact_path=artifact_path,

@@ -397,7 +397,14 @@ class SatelliteServer:
                 await session.start()
             except Exception as exc:
                 return _error_packet("open", exc)
-            return encode_message({"type": "ready", "id": "open", "session_id": session.id})
+            return encode_message(
+                {
+                    "type": "ready",
+                    "id": "open",
+                    "session_id": session.id,
+                    "namespaces": sorted(session.namespaces),
+                }
+            )
 
         async def respond(operation: asyncio.Task[bytes], incoming: asyncio.Task[bytes]) -> None:
             try:

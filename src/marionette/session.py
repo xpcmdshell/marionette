@@ -203,6 +203,10 @@ class Session:
         self.tools = Tools(self._call_tools)
 
     @property
+    def namespaces(self) -> frozenset[str]:
+        return self.runtime.namespaces
+
+    @property
     def is_running(self) -> bool:
         return self._state == "open"
 
@@ -251,7 +255,10 @@ class Session:
                                 "tools": self.runtime._tool_manifest
                                 if self.executor.tool_host == "application"
                                 else [],
-                                "workflows": self.runtime._workflows.list(),
+                                "namespaces": sorted(self.namespaces),
+                                "workflows": self.runtime._workflows.list()
+                                if self.runtime._workflows is not None
+                                else [],
                             },
                         }
                     )
@@ -267,7 +274,11 @@ class Session:
                     if self._state != "starting":
                         raise SessionClosedError("Session was closed during initialization")
                     self._state = "open"
-                    if self._sync_deps and self.runtime._deps.list():
+                    if (
+                        self._sync_deps
+                        and self.runtime._deps is not None
+                        and self.runtime._deps.list()
+                    ):
                         self._startup_sync_active = True
                         try:
                             result = await self.run(
@@ -420,6 +431,10 @@ class Session:
         **kwargs: Any,
     ) -> RunResult:
         """Invoke a persisted workflow deterministically without an LLM in the loop."""
+        if not self.is_running:
+            raise SessionClosedError("Session is not running; open a new session")
+        if "workflows" not in self.namespaces:
+            raise PermissionError("The workflows namespace is disabled")
         merged = {**dict(arguments or {}), **kwargs}
         return await self.run(_workflow_invoke_code(name, merged), timeout=timeout)
 

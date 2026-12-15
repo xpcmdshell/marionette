@@ -24,6 +24,33 @@ for service in services:
     await artifacts.save(f"handoffs/{service}.json", status)
 ```
 
+### Give an agent only your tools
+
+Set `artifacts`, `workflows`, and `deps` to `False` on the runtime to give the agent a
+persistent Python interpreter with just the `tools` namespace:
+
+```python
+runtime = Runtime(
+    tools=ToolConfig.local([search_customers, get_orders]),
+    artifacts=False,
+    workflows=False,
+    deps=False,
+)
+```
+
+You can disable each namespace independently. For example, leave out `artifacts=False`
+if the agent should be able to save reports. Omitting an option or passing `None` uses
+the configured storage backend, or in-memory storage by default.
+
+The settings apply to every session on the runtime, including code inside workflows.
+Marionette leaves disabled namespaces out of the interpreter, agent instructions, and MCP
+tool list. The runtime also rejects direct calls to those services. If you disable
+artifacts, omit `output_budget` because it saves oversized results as artifacts.
+
+These settings control Marionette's APIs. They don't restrict Python's own file access,
+imports, or what your tools can do. Choose an [executor and sandbox](execution.md)
+that fit your application's permissions.
+
 ## Configure tools
 
 Pass a `ToolConfig` to `Runtime(tools=...)`. For local executors, you can pass ordinary Python functions directly to `ToolConfig.local` without a decorator: a list puts them under `tools.app`, and a dict groups them under custom namespaces:

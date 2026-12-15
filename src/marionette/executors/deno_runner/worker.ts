@@ -12,6 +12,8 @@ const noop = () => {};
 let pyodide: PyodideInterface | null = null;
 let initialization: Promise<PyodideInterface> | null = null;
 let micropipLoaded = false;
+let depsEnabled = false;
+let depsConfigured = false;
 const attemptedInstalls = new Set<string>();
 const pendingRpc = new Map<string, PendingRpc>();
 
@@ -139,14 +141,19 @@ async def __marionette_handle_packet(packet):
     message_type = message.get("type")
     request_id = str(message.get("id") or "")
     if message_type == "init":
+        manifest = message.get("manifest") or {"tools": []}
+        namespaces = set(manifest.get("namespaces") or ())
+        __marionette_configure_deps_js("deps" in namespaces)
         __marionette_guest = Guest(
-            message.get("manifest") or {"tools": []},
+            manifest,
             host_call=__marionette_host_call,
-            install_packages=__marionette_install_packages,
+            install_packages=__marionette_install_packages if "deps" in namespaces else None,
             emit=__marionette_emit,
             prepare_result=prepare_result,
             artifact_path=__MARIONETTE_ARTIFACT_PATH__,
         )
+        if "deps" not in namespaces:
+            globals().pop("__marionette_install_packages", None)
         __marionette_post({"id": request_id, "type": "ready"})
         return
     if message_type == "exec":
@@ -381,6 +388,7 @@ async function initialize(): Promise<PyodideInterface> {
     await runtime.loadPackage("msgpack");
     runtime.globals.set("__marionette_host_call_js", hostCall);
     runtime.globals.set("__marionette_post_packet_js", postPythonPacket);
+    runtime.globals.set("__marionette_configure_deps_js", configureDeps);
     runtime.globals.set("__marionette_install_packages_js", installPackages);
     runtime.globals.set(
       "__MARIONETTE_GUEST_SOURCE__",
@@ -480,9 +488,63 @@ async function installPackage(spec: string): Promise<Record<string, unknown>> {
   }
 }
 
+function disablePyodidePackageLoader(runtime: PyodideInterface): void {
+  const blocked = (): Promise<never> =>
+    Promise.reject(new Error("The deps namespace is disabled"));
+  const lock = (target: object, key: string): void => {
+    try {
+      Object.defineProperty(target, key, {
+        value: blocked,
+        writable: false,
+        configurable: false,
+      });
+    } catch {
+      // Already non-configurable.
+    }
+  };
+  lock(runtime, "loadPackage");
+  lock(runtime, "loadPackagesFromImports");
+  // deno-lint-ignore no-explicit-any
+  const pm = (runtime as any)._api?.packageManager;
+  if (pm && typeof pm === "object") {
+    const methods = [
+      "loadPackage",
+      "loadPackageInner",
+      "downloadPackage",
+      "installPackage",
+      "downloadAndInstall",
+    ];
+    for (const method of methods) {
+      lock(pm, method);
+    }
+    const proto = Object.getPrototypeOf(pm);
+    if (proto && proto !== Object.prototype) {
+      for (const method of methods) {
+        lock(proto, method);
+      }
+    }
+  }
+}
+
+function configureDeps(enabled: boolean): void {
+  if (depsConfigured) {
+    throw new Error("Dependency configuration is already locked");
+  }
+  depsEnabled = Boolean(enabled);
+  depsConfigured = true;
+  if (!depsEnabled && pyodide) {
+    pyodide.globals.delete("__marionette_install_packages_js");
+    disablePyodidePackageLoader(pyodide);
+  }
+  pyodide?.globals.delete("__marionette_configure_deps_js");
+}
+
 async function installPackages(
   specs: string[],
 ): Promise<Record<string, unknown>> {
+  if (!depsEnabled) {
+    throw new Error("The deps namespace is disabled");
+  }
   const installed: string[] = [];
   const already_present: string[] = [];
   const failed: string[] = [];
@@ -538,6 +600,9 @@ self.onmessage = async (event: MessageEvent) => {
     await runtime.runPythonAsync(
       "await __marionette_handle_packet(globals().pop('__MARIONETTE_PACKET__'))",
     );
+    if (type === "init" && !depsConfigured) {
+      configureDeps(false);
+    }
   } catch (error) {
     try {
       runtime.globals.set("__MARIONETTE_ERROR_ID__", requestId);

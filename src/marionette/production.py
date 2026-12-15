@@ -630,19 +630,21 @@ async def check_runtime_health(
             probe = await session.run(probe_code, timeout=10)
             if probe.status == "ok":
                 tools = await session.tools.list()
+                namespaces = session.namespaces
         if probe.status != "ok":
             return {
                 "status": "unhealthy",
                 "error": None if probe.error is None else probe.error.to_dict(),
             }
-        workflows = await runtime.workflows.list()
-        dependencies = await runtime.deps.status()
-        return {
+        report = {
             "status": "healthy",
             "tools": {"count": len(tools), "namespaces": [tool["name"] for tool in tools]},
-            "workflows": {"count": len(workflows)},
-            "dependencies": dependencies,
         }
+        if "workflows" in namespaces:
+            report["workflows"] = {"count": len(await runtime.workflows.list())}
+        if "deps" in namespaces:
+            report["dependencies"] = await runtime.deps.status()
+        return report
     except Exception as exc:
         return {"status": "unhealthy", "error": {"kind": type(exc).__name__, "message": str(exc)}}
     finally:

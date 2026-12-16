@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Mapping, Set
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import cache
 from importlib.resources import files
+from string import Template
 from typing import TYPE_CHECKING, Any, Protocol, Self
 from uuid import uuid4
 
@@ -25,7 +27,8 @@ _CODE_DESCRIPTION = "Python code to execute."
 TOOL_TIMEOUT_SECONDS: float = 60.0
 """Default host-side deadline for every CodeExecutionTool run; agents cannot change it."""
 
-_GETTING_STARTED_TEMPLATE: str | None = None
+_OPTIONAL_NAMESPACES = ("artifacts", "workflows", "deps")
+_DEFAULT_NAMESPACES = frozenset(("tools", *_OPTIONAL_NAMESPACES))
 
 
 class CodeSession(Protocol):
@@ -42,23 +45,26 @@ def _validated_timeout(timeout: float) -> float:
     return seconds
 
 
-def _load_getting_started_template() -> str:
-    global _GETTING_STARTED_TEMPLATE
-    if _GETTING_STARTED_TEMPLATE is None:
-        _GETTING_STARTED_TEMPLATE = (
-            files("marionette").joinpath("getting_started.md").read_text(encoding="utf-8")
-        )
-    return _GETTING_STARTED_TEMPLATE
+@cache
+def _load_guide(path: str) -> str:
+    return files("marionette").joinpath(path).read_text(encoding="utf-8")
 
 
 def agent_instructions(
-    *, tool_name: str = "python_code", reset_tool_name: str | None = None
+    *,
+    tool_name: str = "python_code",
+    reset_tool_name: str | None = None,
+    namespaces: Set[str] = _DEFAULT_NAMESPACES,
 ) -> str:
     """Return the Markdown usage guide for agents calling Marionette.
 
     Suitable for appending to an agent's system prompt or serving as an MCP
     resource, parameterized with the execution and optional reset tool names.
     """
+    if not isinstance(namespaces, Set):
+        raise TypeError("namespaces must be a set of namespace names")
+    if not namespaces <= _DEFAULT_NAMESPACES:
+        raise ValueError(f"Unknown namespaces: {namespaces - _DEFAULT_NAMESPACES}")
     if not isinstance(tool_name, str) or not tool_name.strip():
         raise ValueError("tool_name must be a non-empty string")
     if reset_tool_name is not None and (
@@ -69,20 +75,25 @@ def agent_instructions(
         reset_guidance = (
             f"Call `{reset_tool_name}` after a timeout, or for a deliberate reset, "
             "to close the old session and start a fresh interpreter; variables "
-            "and imports are lost, while persisted artifacts and workflows remain. "
+            "and imports are lost. "
             "For Microsandbox, Modal, and Sprite, reset also replaces the "
             "VM/container, native tool processes, and guest disk."
         )
     else:
         reset_guidance = (
             "Open a replacement session after a timeout to start a fresh "
-            "interpreter; variables and imports are lost, while persisted "
-            "artifacts and workflows remain. For Microsandbox, Modal, and "
+            "interpreter; variables and imports are lost. For Microsandbox, Modal, and "
             "Sprite, a new session also provisions a fresh VM/container, "
             "native tool processes, and guest disk."
         )
-    template = _load_getting_started_template()
-    return template.replace("{tool_name}", tool_name).replace("{reset_guidance}", reset_guidance)
+    enabled = [name for name in _OPTIONAL_NAMESPACES if name in namespaces]
+    guides = "".join(_load_guide(f"guides/{name}.md") + "\n" for name in enabled)
+    return Template(_load_guide("getting_started.md")).substitute(
+        tool_name=tool_name,
+        namespaces=", ".join(f"`{name}`" for name in ["tools", *enabled]),
+        namespace_guides=guides,
+        reset_guidance=reset_guidance,
+    )
 
 
 def _positive_int(value: int | None, *, name: str) -> int | None:
@@ -112,6 +123,10 @@ class OutputBudget:
         if not prefix or ".." in prefix.split("/"):
             raise ValueError("artifact_prefix must be a non-empty relative path without '..'")
         object.__setattr__(self, "artifact_prefix", prefix)
+
+    def _validate_namespaces(self, namespaces: frozenset[str]) -> None:
+        if "artifacts" not in namespaces:
+            raise ValueError("OutputBudget requires artifacts to store oversized results")
 
 
 def _truncate_text(text: str, *, max_chars: int, max_bytes: int) -> str:
@@ -316,8 +331,23 @@ class CodeExecutionTool:
 
     def __post_init__(self) -> None:
         if self.description is None:
-            self.description = "Execute Python in a persistent session with approved tools, artifacts, workflows, and dependencies."
+            self.description = (
+                "Execute Python in a persistent session with access to approved tools."
+            )
         self.timeout = _validated_timeout(self.timeout)
+        # A hosted agent learns its namespaces on the first successful open.
+        if isinstance(self.session, AgentSession) and self.session._namespaces is None:
+            return
+        if self.output_budget is not None:
+            self.output_budget._validate_namespaces(self._namespaces)
+
+    @property
+    def _namespaces(self) -> frozenset[str]:
+        from marionette.client import RemoteSession
+
+        if isinstance(self.session, (Session, RemoteSession, AgentSession)):
+            return self.session.namespaces
+        return _DEFAULT_NAMESPACES
 
     @property
     def input_schema(self) -> dict[str, Any]:
@@ -333,13 +363,16 @@ class CodeExecutionTool:
     @property
     def instructions(self) -> str:
         """Markdown guide describing Marionette's namespaces for this tool."""
-        return agent_instructions(tool_name=self.name)
+        return agent_instructions(tool_name=self.name, namespaces=self._namespaces)
 
     async def __call__(self, *, code: str) -> dict[str, Any]:
         return await self.call(code=code)
 
     async def call(self, *, code: str) -> dict[str, Any]:
         from marionette.client import RemoteSession
+
+        if self.output_budget is not None:
+            self.output_budget._validate_namespaces(self._namespaces)
 
         # Frameworks can dispatch several calls in one turn. All tools borrowing
         # the same interpreter must queue together. AgentSession already serializes
@@ -365,7 +398,7 @@ class ResetSessionTool:
     name: str = "reset_session"
     description: str = (
         "Close the current Python interpreter and start a fresh session, including after a timeout. "
-        "Session variables and imports are discarded; persisted artifacts and workflows remain."
+        "Session variables and imports are discarded."
     )
 
     @property
@@ -416,6 +449,7 @@ class AgentSession:
         self.timeout = _validated_timeout(timeout)
         self.context = validate_session_context(context)
         self.output_budget = output_budget
+        self._namespaces: frozenset[str] | None = None
         if isinstance(runtime_or_client, RuntimeClient):
             if executor is not None:
                 raise ValueError(
@@ -432,6 +466,8 @@ class AgentSession:
                 "AgentSession requires an explicit executor for a local Runtime "
                 "(for example executor=LocalPython())"
             )
+        else:
+            self._namespaces = runtime_or_client.namespaces
         self.runtime = runtime_or_client
         self.executor = executor
         self.sync_deps = sync_deps
@@ -470,8 +506,18 @@ class AgentSession:
         return self._reset_tool
 
     @property
+    def namespaces(self) -> frozenset[str]:
+        if self._namespaces is None:
+            raise RuntimeError("Start the agent session to discover the satellite's namespaces")
+        return self._namespaces
+
+    @property
     def instructions(self) -> str:
-        return agent_instructions(tool_name=self._tool_name, reset_tool_name=self._reset_tool_name)
+        return agent_instructions(
+            tool_name=self._tool_name,
+            reset_tool_name=self._reset_tool_name,
+            namespaces=self.namespaces,
+        )
 
     def as_tools(self) -> tuple[CodeExecutionTool, ResetSessionTool]:
         return (self._execution_tool, self._reset_tool)
@@ -569,6 +615,13 @@ class AgentSession:
                 executor=self.executor, sync_deps=self.sync_deps, context=self.context or None
             )
         await session.start()
+        if self.output_budget is not None:
+            try:
+                self.output_budget._validate_namespaces(session.namespaces)
+            except ValueError:
+                await session.close()
+                raise
+        self._namespaces = session.namespaces
         self._session = session
 
     async def _close_unlocked(self) -> None:

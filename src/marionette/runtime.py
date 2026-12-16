@@ -5,7 +5,7 @@ import glob
 import re
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 from uuid import uuid4
 
 from marionette.approvals import ApprovalManager, ApprovalStore
@@ -38,17 +38,24 @@ if TYPE_CHECKING:
     from marionette.session import Session
 
 
+_OPTIONAL_NAMESPACES = frozenset({"artifacts", "workflows", "deps"})
+
+
 class Runtime:
-    """Application-owned capabilities and durable workspace, independent of execution location."""
+    """Application-owned capabilities and workspace shared by all sessions.
+
+    Pass False for artifacts, workflows, or deps to disable that namespace.
+    None selects the configured storage backend or the in-memory default.
+    """
 
     def __init__(
         self,
         *,
         tools: ToolConfig | None = None,
         storage: Storage | None = None,
-        artifacts: ArtifactStore | None = None,
-        workflows: WorkflowLibrary | None = None,
-        deps: DependencyManager | Sequence[str] | None = None,
+        artifacts: ArtifactStore | Literal[False] | None = None,
+        workflows: WorkflowLibrary | Literal[False] | None = None,
+        deps: DependencyManager | Sequence[str] | Literal[False] | None = None,
         approvals: ApprovalManager | ApprovalStore | None = None,
         middleware: Sequence[BoundaryMiddleware] = (),
     ) -> None:
@@ -58,21 +65,33 @@ class Runtime:
                 "ToolConfig.directory(path), or ToolConfig.factory('module:factory')"
             )
         self.storage = storage
-        self._artifacts = (
-            artifacts
-            if artifacts is not None
-            else storage.artifact_store()
-            if storage is not None
-            else MemoryArtifactStore()
-        )
-        self._workflows = (
-            workflows
-            if workflows is not None
-            else storage.workflow_library()
-            if storage is not None
-            else WorkflowLibrary(store=MemoryWorkflowStore())
-        )
-        if deps is None:
+        if artifacts is False:
+            self._artifacts: ArtifactStore | None = None
+        elif artifacts is None:
+            self._artifacts = (
+                storage.artifact_store() if storage is not None else MemoryArtifactStore()
+            )
+        elif isinstance(artifacts, ArtifactStore):
+            self._artifacts = artifacts
+        else:
+            raise TypeError("artifacts must be an ArtifactStore, None, or False")
+
+        if workflows is False:
+            self._workflows: WorkflowLibrary | None = None
+        elif workflows is None:
+            self._workflows = (
+                storage.workflow_library()
+                if storage is not None
+                else WorkflowLibrary(store=MemoryWorkflowStore())
+            )
+        elif isinstance(workflows, WorkflowLibrary):
+            self._workflows = workflows
+        else:
+            raise TypeError("workflows must be a WorkflowLibrary, None, or False")
+
+        if deps is False:
+            self._deps = None
+        elif deps is None:
             self._deps = (
                 storage.dependency_manager() if storage is not None else DependencyManager()
             )
@@ -82,7 +101,7 @@ class Runtime:
             self._deps = DependencyManager(store=MemoryDependencyStore(tuple(deps)))
         else:
             raise TypeError(
-                "deps must be a sequence of package requirements or a DependencyManager"
+                "deps must be a sequence of package requirements, a DependencyManager, or False"
             )
         self._tool_config = tools
         self._registry: ToolRegistry | None = None
@@ -103,6 +122,18 @@ class Runtime:
         self._state = "new"
         self._close_task: asyncio.Task[None] | None = None
         self._tool_manifest: list[dict[str, Any]] = []
+
+    @property
+    def namespaces(self) -> frozenset[str]:
+        """Python namespaces available to every session on this runtime."""
+        names = {"tools"}
+        if self._artifacts is not None:
+            names.add("artifacts")
+        if self._workflows is not None:
+            names.add("workflows")
+        if self._deps is not None:
+            names.add("deps")
+        return frozenset(names)
 
     @classmethod
     def from_base(
@@ -267,6 +298,9 @@ class Runtime:
             raise TypeError(
                 "Executors must declare tool_host as 'application', 'executor', or 'remote'"
             )
+        sandbox = getattr(executor, "sandbox", None)
+        if self._deps is None and getattr(sandbox, "network", None) == "deps-only":
+            raise ValueError("Sandbox(network='deps-only') cannot be used when deps is disabled")
         config = self._tool_config
         if config is None:
             return
@@ -335,6 +369,10 @@ class Runtime:
         self._require_open()
         if target == "tools":
             raise ValueError("Tool operations require a session; use session.tools")
+        if target not in _OPTIONAL_NAMESPACES:
+            raise ValueError(f"Unsupported operation: {target}.{method}")
+        if target not in self.namespaces:
+            raise PermissionError(f"The {target} namespace is disabled")
         request = BoundaryRequest(target, method, dict(arguments), request_id=str(uuid4()))
         context = BoundaryContext(
             caller=caller,
@@ -383,6 +421,8 @@ class Runtime:
 
     def _artifact_call(self, method: str, args: dict[str, Any]) -> Any:
         store = self._artifacts
+        if store is None:
+            raise PermissionError("The artifacts namespace is disabled")
         if method == "save":
             return store.save(
                 str(args["name"]),
@@ -429,6 +469,8 @@ class Runtime:
 
     def _workflow_call(self, method: str, args: dict[str, Any]) -> Any:
         library = self._workflows
+        if library is None:
+            raise PermissionError("The workflows namespace is disabled")
         if method == "create":
             return library.create(
                 name=str(args["name"]),
@@ -463,6 +505,8 @@ class Runtime:
         raise ValueError(f"Unsupported workflow operation: {method}")
 
     def _dependency_call(self, method: str, args: dict[str, Any]) -> Any:
+        if self._deps is None:
+            raise PermissionError("The deps namespace is disabled")
         if method in {"list", "sync"}:
             return self._deps.list()
         if method == "status":

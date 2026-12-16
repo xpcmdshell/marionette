@@ -131,8 +131,11 @@ def create_mcp_server(
             "connect to a hosted satellite with RuntimeClient.connect(...) instead of defaulting to one"
         )
 
+    registered_namespaces: frozenset[str] | None = None
+
     @asynccontextmanager
     async def lifespan(_server: FastMCP):
+        nonlocal registered_namespaces
         if not runtime_or_client.is_running:
             raise RuntimeError("Runtime must be opened before creating an MCP transport")
         execution = AgentSession(
@@ -146,6 +149,13 @@ def create_mcp_server(
         )
         try:
             await execution.start()
+            # A hosted runtime reports its namespaces when the session opens.
+            # FastMCP shares one tool registry across client connections.
+            if registered_namespaces is None:
+                _register_workspace_tools(_server, runtime_or_client, execution.namespaces)
+                registered_namespaces = execution.namespaces
+            elif registered_namespaces != execution.namespaces:
+                raise RuntimeError("Runtime namespaces changed. Restart the MCP server.")
             yield {"execution": execution}
         finally:
             await execution.close()
@@ -153,30 +163,42 @@ def create_mcp_server(
     server = FastMCP(
         "marionette",
         instructions=(
-            "Marionette provides persistent Python execution with top-level await, "
-            "host tools, artifacts, and reusable workflows. Start with run_code. "
+            "Marionette provides persistent Python execution with top-level await "
+            "and host tools. Start with run_code. "
             "For namespaces and usage examples, read the marionette_getting_started "
             "MCP resource (marionette://docs/getting-started)."
         ),
         lifespan=lifespan,
     )
-    _register_resources(server)
     _register_session_tools(server)
-    _register_workflow_tools(server, runtime_or_client)
-    _register_artifact_tools(server, runtime_or_client)
-    _register_dependency_tools(server, runtime_or_client)
+    if not isinstance(runtime_or_client, RuntimeClient):
+        registered_namespaces = runtime_or_client.namespaces
+        if output_budget is not None:
+            output_budget._validate_namespaces(registered_namespaces)
+        _register_workspace_tools(server, runtime_or_client, registered_namespaces)
     return server
 
 
-def _register_resources(server: FastMCP) -> None:
+def _register_workspace_tools(
+    server: FastMCP, runtime_or_client: Any, namespaces: frozenset[str]
+) -> None:
+    if "workflows" in namespaces:
+        _register_workflow_tools(server, runtime_or_client)
+    if "artifacts" in namespaces:
+        _register_artifact_tools(server, runtime_or_client)
+    if "deps" in namespaces:
+        _register_dependency_tools(server, runtime_or_client)
+
     @server.resource(
         "marionette://docs/getting-started",
         name="marionette_getting_started",
-        description="Python execution, available namespaces, and short examples for tools, artifacts, workflows, and dependencies.",
+        description="Python execution, available namespaces, and usage examples.",
         mime_type="text/markdown",
     )
     def getting_started() -> str:
-        return agent_instructions(tool_name="run_code", reset_tool_name="reset_session")
+        return agent_instructions(
+            tool_name="run_code", reset_tool_name="reset_session", namespaces=namespaces
+        )
 
 
 def _register_session_tools(server: FastMCP) -> None:
@@ -201,7 +223,7 @@ def _register_session_tools(server: FastMCP) -> None:
         name="reset_session",
         description=(
             "Close the current Python interpreter and start a fresh session, including after a timeout. "
-            "Variables and imports are lost; persisted artifacts and workflows are retained. "
+            "Variables and imports are lost. "
             "Waits for any active run to finish. Does not retry prior code."
         ),
     )

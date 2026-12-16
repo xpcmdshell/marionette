@@ -516,10 +516,7 @@ class _Workflows:
         if not source:
             raise ValueError(f"Workflow has no source: {workflow_name}")
         namespace = {
-            "tools": self._guest.tools,
-            "artifacts": self._guest.artifacts,
-            "workflows": self,
-            "deps": self._guest.deps,
+            **self._guest._bindings,
             "__name__": f"__marionette_workflow_{_identifier(workflow_name)}__",
         }
         exec(str(source), namespace, namespace)
@@ -558,44 +555,41 @@ class Guest:
 
     def __init__(
         self,
-        manifest: Mapping[str, Any] | None = None,
+        manifest: Mapping[str, Any],
         *,
         host_call: Callable[[str, str, dict[str, Any]], Any],
-        install_packages: Callable[[list[str]], Any],
+        install_packages: Callable[[list[str]], Any] | None = None,
         prepare_result: Callable[[Any], Any],
         emit: Callable[[str, dict[str, Any]], Any] | None = None,
         artifact_path: str | pathlib.Path | None = None,
         propagate_fatal_task_exceptions: bool = False,
     ) -> None:
-        manifest = dict(manifest or {})
+        namespaces = frozenset(manifest["namespaces"])
         self._host_call = host_call
-        self._install_packages_callback = install_packages
+        self._install_packages_callback = install_packages if "deps" in namespaces else None
         self._prepare_result = prepare_result
         self._emit_callback = emit or (lambda _kind, _data: None)
         # Only native workers can fail-stop at an isolated process boundary.
         # Pyodide keeps its existing behavior by leaving this disabled.
         self._propagate_fatal_task_exceptions = bool(propagate_fatal_task_exceptions)
-        self._globals: dict[str, Any] = {"__name__": "__marionette_guest__"}
-        root = pathlib.Path(artifact_path or (pathlib.Path.cwd() / ".marionette" / "artifacts"))
-        self.tools = _Tools(self, [dict(record) for record in list(manifest.get("tools") or [])])
-        self.artifacts = _Artifacts(self, root)
-        self.workflows = _Workflows(
-            self, [dict(record) for record in list(manifest.get("workflows") or [])]
-        )
-        self.deps = _Deps(self)
-        self._globals.update(
-            {
-                "tools": self.tools,
-                "artifacts": self.artifacts,
-                "workflows": self.workflows,
-                "deps": self.deps,
-            }
-        )
+        self.tools = _Tools(self, [dict(record) for record in manifest["tools"]])
+        # Workflows get fresh globals with the same bindings, not session variables.
+        self._bindings: dict[str, Any] = {"tools": self.tools}
+        if "artifacts" in namespaces:
+            root = pathlib.Path(artifact_path or (pathlib.Path.cwd() / ".marionette" / "artifacts"))
+            self._bindings["artifacts"] = _Artifacts(self, root)
+        if "workflows" in namespaces:
+            self._bindings["workflows"] = _Workflows(self, manifest["workflows"])
+        if "deps" in namespaces:
+            self._bindings["deps"] = _Deps(self)
+        self._globals = {"__name__": "__marionette_guest__", **self._bindings}
 
     async def call_host(self, target: str, method: str, kwargs: dict[str, Any]) -> Any:
         return await _await_if_needed(self._host_call(str(target), str(method), dict(kwargs)))
 
     async def install_packages(self, packages: list[str]) -> Any:
+        if self._install_packages_callback is None:
+            raise PermissionError("The deps namespace is disabled")
         return await _await_if_needed(self._install_packages_callback(list(packages)))
 
     def _emit(self, kind: str, data: dict[str, Any]) -> None:

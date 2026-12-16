@@ -247,6 +247,7 @@ class RemoteSession:
     sync_deps: bool = True
     context: Mapping[str, Any] | None = None
     _session_id: str | None = field(default=None, init=False, repr=False)
+    _namespaces: frozenset[str] | None = field(default=None, init=False, repr=False)
     _state: str = field(default="new", init=False, repr=False)
     _active: bool = field(default=False, init=False, repr=False)
     _start_lock: asyncio.Lock = field(init=False, repr=False)
@@ -274,6 +275,12 @@ class RemoteSession:
             # Retire its server-owned session before releasing ownership.
             await _finish_cleanup(asyncio.create_task(self.close()))
             raise
+
+    @property
+    def namespaces(self) -> frozenset[str]:
+        if self._namespaces is None:
+            raise RuntimeError("Start the session to discover the satellite's namespaces")
+        return self._namespaces
 
     @property
     def id(self) -> str:
@@ -351,6 +358,7 @@ class RemoteSession:
             if response["type"] != "ready":
                 raise RemoteRuntimeError("Expected a ready response from the satellite")
             self._session_id = response["session_id"]
+            self._namespaces = frozenset(response["namespaces"])
 
     async def _receive(self, socket: ClientConnection, request_id: str) -> dict[str, Any]:
         try:
@@ -416,6 +424,10 @@ class RemoteSession:
         **kwargs: Any,
     ) -> RunResult:
         """Invoke a persisted workflow deterministically on the hosted satellite."""
+        if not self.is_running:
+            raise SessionClosedError("Remote session is not running; open a new session")
+        if "workflows" not in self.namespaces:
+            raise PermissionError("The workflows namespace is disabled")
         merged = {**dict(arguments or {}), **kwargs}
         return await self.run(_workflow_invoke_code(name, merged), timeout=timeout)
 
